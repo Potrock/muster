@@ -1,0 +1,138 @@
+/// The API end to end, through the same generated client the Mac app uses.
+namespace muster.tests
+
+fn api() -> muster.wire.Api.Client { muster.wire.Api.Client { base: "http://local" } }
+
+/// Signs in with a new key for `handle` and returns what goes in the Authorization header.
+fn pass_for(handle: str) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.Call } fails { sql.Error, muster.Refused, std.os.Errno, http.ClientError }
+{
+    let key: str = muster.rekey_member(handle)?
+    "Bearer ${api().sign_in(muster.wire.SignIn { key })?.token}"
+}
+
+/// The status a refused call answered with, and what it told the person.
+fn refusal(e: http.ClientError) -> (u16, str) {
+    match e {
+        .Response { status, body, .. } => {
+            let text: str = std.bytes.to_str(body.view_of()) ?? ""
+            let why: str = (std.json.decode<http.ProblemDetails>(text) ?? http.ProblemDetails {}).detail
+            (status, why)
+        },
+        _ => (0, "no answer"),
+    }
+}
+
+test "a thread opened over the API shows up on its owner's desk with everything in it" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, http.Call.Loopback } {
+        let c: Crew = crew()?
+        let ana: str = pass_for("ana")?
+        let made: muster.wire.Made = api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Tidy the footer" })?
+        let desk: muster.wire.Desk = api().desk(ana, made.id)?
+        assert desk.me.handle == "ana"
+        assert desk.projects.len() == 1
+        assert desk.cards.len() == 1
+        assert desk.cards[0].title == "Tidy the footer" && !desk.cards[0].private
+        assert desk.thread.len() == 1
+        assert desk.thread[0].entries[0].body == "Tidy the footer"
+        assert api().beat(ana)?.beat == desk.beat
+        api().mark(made.id, "pin", ana)?
+        assert api().beat(ana)?.beat > desk.beat
+        assert api().desk(ana, 0)?.cards[0].pinned
+    }
+}
+
+test "a private thread is missing for everyone else, in every call" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, http.Call.Loopback } {
+        let c: Crew = crew()?
+        let ana: str = pass_for("ana")?
+        let ben: str = pass_for("ben")?
+        let made: muster.wire.Made = api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Salary review zebra", private: true })?
+        let desk: muster.wire.Desk = api().desk(ben, made.id)?
+        assert desk.cards.len() == 0 && desk.thread.len() == 0
+        assert api().search(ben, "zebra")?.found.len() == 0
+        assert api().search(ana, "zebra")?.found.len() == 1
+        let said: u16 = try { api().say(made.id, ben, muster.wire.Say { body: "hello" })?; 200 } catch { e => refusal(e).0 }
+        assert said == 404
+        let marked: u16 = try { api().mark(made.id, "stop", ben)?; 200 } catch { e => refusal(e).0 }
+        assert marked == 404
+    }
+}
+
+test "calls without a good session are turned away, and signing out ends one" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, http.Call.Loopback } {
+        let _ = crew()?
+        let ana: str = pass_for("ana")?
+        let wrong: u16 = try { let _ = api().sign_in(muster.wire.SignIn { key: "nope" })?; 200 } catch { e => refusal(e).0 }
+        assert wrong == 403
+        let stranger: u16 = try { let _ = api().desk("Bearer nope", 0)?; 200 } catch { e => refusal(e).0 }
+        assert stranger == 401
+        let bare: u16 = try { let _ = api().beat("nope")?; 200 } catch { e => refusal(e).0 }
+        assert bare == 401
+        api().sign_out(ana)?
+        let after: u16 = try { let _ = api().beat(ana)?; 200 } catch { e => refusal(e).0 }
+        assert after == 401
+    }
+}
+
+test "a refusal says why in words the app can show" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, http.Call.Loopback } {
+        let c: Crew = crew()?
+        let ana: str = pass_for("ana")?
+        let (code, why): (u16, str) = try { let _ = api().add_project(ana, muster.wire.NewProject { slug: "Not Good", name: "x" })?; (200, "") } catch { e => refusal(e) }
+        assert code == 400
+        assert why.contains("lowercase letters")
+        let made: muster.wire.Made = api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Go" })?
+        let odd: u16 = try { api().mark(made.id, "explode", ana)?; 200 } catch { e => refusal(e).0 }
+        assert odd == 404
+        let early: u16 = try { api().step(made.id, ana, muster.wire.TakeStep { turn: 1, position: 1 })?; 200 } catch { e => refusal(e).0 }
+        assert early == 409
+    }
+}
+
+test "the board works over the API: a task is handed out, asked about, answered and finished" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front([known("claude"), known("codex")]), muster.wire.Api.App, http.Call.Loopback } {
+        let c: Crew = crew()?
+        muster.enlist([known("claude"), known("codex")])?
+        let ana: str = pass_for("ana")?
+        let ben: str = pass_for("ben")?
+        let talk: i64 = api().add_topic(ana, muster.wire.NewTopic { channel: "web/errors", body: "The page is slow", project: c.project })?.id
+        let reply: i64 = api().reply(talk, ben, muster.wire.Words { body: "@ana since when?" })?.id
+        let desk: muster.wire.Desk = api().desk(ana, 0)?
+        assert desk.channels[0].path == "web/errors" && desk.channels[0].project == c.project && desk.channels[0].topics == 1
+        assert desk.board.len() == 1 && desk.board[0].why == "news" && desk.board[0].word == "@ana since when?" && desk.board[0].who == "Ben Achebe"
+        api().mark_topic(talk, "read", ana)?
+        assert api().desk(ana, 0)?.board.len() == 0
+        api().react(reply, ana, muster.wire.Words { body: "👍" })?
+        api().label_topic(talk, ana, muster.wire.Label { key: "status", value: "open" })?
+        let page: muster.wire.OpenTopic = api().board(ben, "", talk, false)?.open[0]
+        assert page.posts[1].mine && !page.posts[0].mine && page.posts[1].reactions[0].count == 1 && !page.posts[1].reactions[0].mine
+        assert page.topic.labels[0].value == "open" && page.topic.replies == 1
+
+        // A task for a person.
+        let task: i64 = api().add_topic(ana, muster.wire.NewTopic { channel: "web/errors", body: "Find the cause", task: true, whose: "ben" })?.id
+        assert api().desk(ben, 0)?.board.any({ b => b.topic.id == task && b.why == "yours" })
+        assert [t.id for t in api().board(ana, "web/", 0, true)?.topics] == [task]
+        api().move_task(task, ben, muster.wire.TaskMove { action: "claim" })?
+        assert try { api().move_task(task, ana, muster.wire.TaskMove { action: "claim" })?; false } catch { e => refusal(e).0 == 400 && refusal(e).1.contains("Ben") }
+        api().move_task(task, ben, muster.wire.TaskMove { action: "block", text: "May I turn the cache off?" })?
+        let asked: muster.wire.BoardItem = api().desk(ana, 0)?.board[0].clone()
+        assert asked.why == "blocked" && asked.topic.task[0].note == "May I turn the cache off?"
+        let _ = api().reply(task, ana, muster.wire.Words { body: "Yes" })?
+        assert api().board(ana, "", task, false)?.open[0].topic.task[0].state == "ready"
+        api().move_task(task, ben, muster.wire.TaskMove { action: "claim" })?
+        api().move_task(task, ben, muster.wire.TaskMove { action: "complete", text: "It was the cache" })?
+        assert api().board(ana, "", task, false)?.open[0].topic.task[0].state == "completed"
+        assert try { api().move_task(task, ana, muster.wire.TaskMove { action: "complete" })?; false } catch { e => refusal(e).0 == 400 }
+
+        // An agent that watches, and one that is not here.
+        let watch: i64 = api().add_watch(ana, muster.wire.NewWatch { path: "web/errors", agent: "codex", prompt: "Look into it" })?.id
+        assert api().board(ben, "web/errors", 0, false)?.watches[0].prompt == "Look into it"
+        api().drop_watch(watch, ana)?
+        assert api().board(ben, "web/errors", 0, false)?.watches.len() == 0
+        assert try { let _ = api().add_watch(ana, muster.wire.NewWatch { path: "web/errors", agent: "nobody", prompt: "Look" })?; false } catch { e => refusal(e).0 >= 400 && refusal(e).1.len() > 0 }
+        assert try { api().edit_post(talk, ben, muster.wire.Words { body: "Mine now" })?; false } catch { e => refusal(e).0 >= 400 }
+        assert try { let _ = api().board("Bearer nothing", "", 0, false)?; false } catch { e => refusal(e).0 == 401 }
+        assert try { let _ = api().add_topic("", muster.wire.NewTopic { channel: "web", body: "Hi" })?; false } catch { e => refusal(e).0 == 401 }
+    }
+}

@@ -1,0 +1,254 @@
+/// A thread's sandbox over the length of a turn: waking it, sending the project's code in, bringing
+/// commits back to the project's repository, and stopping what the turn left running.
+///
+/// Nothing secret goes in. The code arrives as a small repository without a remote, and what comes back
+/// is commits, onto the thread's own branch, which nobody has checked out.
+namespace muster
+
+/// Marks every process of a turn, so that they can be found again.
+pub const TURN_MARK: str = "MUSTER_TURN"
+
+/// Where a thread's code is in its sandbox.
+pub fn Place.work(p: Place) -> str { "${p.home}/work" }
+
+/// The most code Muster sends to a sandbox, compressed.
+const MAX_SENT: u64 = 209_715_200
+
+/// Stops everything that earlier turns started.
+const SWEEP: str = r#"for s in TERM KILL; do found=
+for p in /proc/[0-9]*; do grep -qz '^MUSTER_TURN=' "$p/environ" 2>/dev/null && kill -s $s "${p#/proc/}" 2>/dev/null && found=1; done
+[ -n "$found" ] || exit 0; sleep 0.5; done; exit 0"#
+
+/// Puts a copy of a repository in `$1/work`, on the branch `$3`: from that branch if there is one
+/// already, and otherwise from what is checked out. Prints the commit it starts from.
+const PACK: str = r#"set -e
+mkdir -p "$1/work"; cd "$1/work"; git init -q .
+from=HEAD; git -C "$2" rev-parse -q --verify "refs/heads/$3^{commit}" > /dev/null && from="refs/heads/$3"
+git fetch -q --depth 50 --no-tags "file://$2" "$from"
+git checkout -q -b "$3" FETCH_HEAD
+git config user.name "$(git -C "$2" config user.name || echo Muster)"
+git config user.email "$(git -C "$2" config user.email || echo muster@localhost)"
+rm -f .git/FETCH_HEAD
+tar -czf "$1/code.tgz" -C "$1" work
+git rev-parse HEAD"#
+
+/// Prints the commit the work is at and how many there are since `$1`, and bundles them.
+const BUNDLE: str = r#"cd work 2>/dev/null || exit 0
+head=$(git rev-parse -q --verify HEAD) || exit 0
+n=$(git rev-list --count "$1..HEAD") || exit 4
+[ "$n" = 0 ] || git bundle create -q ../commits.bundle HEAD --not "$1" || exit 4
+echo "$head $n""#
+
+/// Takes the commits in `$2` (which may be empty) into the repository `$1` and moves the branch `$3` to
+/// `$4`. Where the branch has something of its own, or is checked out somewhere, it stays, and the
+/// commits are only under `refs/sandbox`. Prints which of the two has them.
+const UNPACK: str = r#"set -e
+cd "$1"; mine="refs/heads/$3"; kept="refs/sandbox/${3#muster/}"
+before=$(git rev-parse -q --verify "$kept" || true); now=$(git rev-parse -q --verify "$mine" || true)
+[ -z "$2" ] || git -c fetch.fsckObjects=true -c gc.auto=0 fetch -q --no-tags --no-write-fetch-head "$2" "+HEAD:$kept"
+git update-ref "$kept" "$4"
+if git worktree list --porcelain | grep -qx "branch $mine"; then echo "$kept"; exit 0; fi
+if [ -z "$now" ] || [ "$now" = "$before" ] || git merge-base --is-ancestor "$now" "$4"; then git update-ref "$mine" "$4" "$now"; echo "$3"; else echo "$kept"; fi"#
+
+/// Prints what a project tells agents about itself.
+const HOUSE_RULES: str = r##"cd work 2>/dev/null || exit 0
+for f in CLAUDE.md AGENTS.md; do [ -f "$f" ] && { echo "# From $f"; head -c 24000 "$f"; echo; }; done; exit 0"##
+
+/// Starts the program Codex reaches a sandbox through, listening on `$2` for whoever has the key whose
+/// hash is `$3`. The first time, this installs the version `$1`.
+const HELPER: str = r#"v=$1; at="$HOME/.muster/codex-$v"; run="$at/node_modules/.bin/codex"
+if [ "$(codex --version 2>/dev/null)" = "codex-cli $v" ]; then run=codex
+elif [ ! -x "$run" ]; then mkdir -p "$at" && npm install --prefix "$at" --no-audit --no-fund --loglevel=error "@openai/codex@$v" >&2 || exit 1; fi
+log="$HOME/.muster/helper.log"; mkdir -p "$HOME/.muster" work; cd work
+setsid nohup "$run" exec-server --listen "ws://0.0.0.0:$2" --ws-auth capability-token --ws-token-sha256 "$3" > "$log" 2>&1 < /dev/null &
+for i in $(seq 100); do (exec 3<> "/dev/tcp/127.0.0.1/$2") 2>/dev/null && exit 0; kill -0 $! 2>/dev/null || break; sleep 0.1; done
+tail -c 1000 "$log" >&2; exit 1"#
+
+/// Runs a script on the server's own machine.
+priv fn at_home(text: str, args: [str], env: [str], most: u64) -> Ran needs { std.sys.Process } fails { Blocked } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    for a in ["-c", text.clone(), "sh"] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    let all: Vec<str> = env.to_vec()
+    // Large files a repository keeps elsewhere stay there, and nothing may stop to ask for a password.
+    for v in ["GIT_LFS_SKIP_SMUDGE=1", "GIT_TERMINAL_PROMPT=0", "COPYFILE_DISABLE=1"] { all.push(v.clone()) }
+    cmd.env = .Some(all)
+    std.sys.timeout(mut cmd, 300_000_000_000)
+    let done: std.sys.BytesOutput = std.sys.run_bytes(cmd, most) catch { std.sys.IoError { kind, .. } => fail Blocked { why: "Muster could not run a program it needs: $kind." } }
+    Ran { output: std.sys.decode_utf8_lossy(done.stdout).trim().clone(), errors: std.sys.decode_utf8_lossy(done.stderr).trim().clone(), exit: if done.status is .Code { code } { code.to_i64() } else { -1 } }
+}
+
+priv fn stuck(why: str) -> Blocked { Blocked { why: why.clone() } }
+
+/// `what` with the reason after it.
+priv fn blocked_by(a: Adrift) -> Blocked {
+    match a { .Asleep => stuck("The thread's sandbox went to sleep in the middle. Try again."), .Trouble { why } => stuck("Muster could not use the thread's sandbox. $why") }
+}
+
+/// The name of the thread's sandbox. Part of it is random, since two servers can share an account.
+priv fn sandbox_name(thread: i64) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let found: Option<str> = sql"SELECT name FROM sandboxes WHERE thread_id = $thread".scalar_opt<str>()?
+    if found is .Some(name) { return name }
+    let name: str = "muster-${std.enc.hex_str(std.sys.Random.bytes(6)?)}-$thread"
+    let _ = sql"INSERT INTO sandboxes(thread_id, name) VALUES($thread, $name)".exec()?
+    name
+}
+
+priv fn branch_of(thread: i64) -> str { "muster/thread-$thread" }
+
+/// Wakes the thread's sandbox and makes sure the project's code is in it.
+priv fn move_in(office: Office, t: Thread, project: str) -> Place
+    needs { sql.Db, std.sys.Random, std.sys.Process, std.sys.Fs, Hands } fails { sql.Error, std.os.Errno, Blocked }
+{
+    let name: str = sandbox_name(t.id)?
+    try {
+        let place: Place = Hands.open(name)?
+        let _ = run_awake(mut place, script(SWEEP, [], 20_000))?
+        let there: Ran = run_awake(mut place, script("mkdir -p work && { [ ! -d work/.git ] || echo code; }", [], 20_000))?
+        if there.exit != 0 { fail stuck("The thread's sandbox has no room to work in: ${one_line(there.errors, 300)}") }
+        if project.len() == 0 || there.output.trim() == "code" { return place }
+        let crate_at: str = "${office.work}/packing-${t.id}"
+        defer { std.sys.Fs.remove_tree(crate_at) ?? () }
+        let packed: Ran = at_home(PACK, [crate_at.clone(), project.clone(), branch_of(t.id)], office.env, 20_000)?
+        if packed.exit != 0 { fail stuck("Muster could not make a copy of $project: ${one_line(packed.errors, 400)}") }
+        let archive: Vec<u8> = std.sys.Fs.read("$crate_at/code.tgz")?
+        if archive.len() > MAX_SENT { fail stuck("The code in $project is ${archive.len() / 1_048_576} MB compressed, and Muster sends at most ${MAX_SENT / 1_048_576} MB to a sandbox.") }
+        Hands.put(place, archive)?
+        let base: str = packed.output.clone()
+        let _ = sql"UPDATE sandboxes SET base = $base WHERE thread_id = ${t.id}".exec()?
+        place
+    } catch {
+        Adrift.Asleep => fail blocked_by(.Asleep),
+        Adrift.Trouble { why } => fail blocked_by(.Trouble { why }),
+        std.sys.IoError { kind, .. } => fail stuck("Muster could not pack the project's code: $kind."),
+        _ => ?,
+    }
+}
+
+/// Brings the commits made in the sandbox to the project's repository. Returns what to tell the
+/// thread, or nothing when there were none.
+priv fn bring_back(office: Office, mut place: Place, thread: i64, project: str) -> str
+    needs { sql.Db, std.sys.Process, std.sys.Fs, Hands } fails { sql.Error, Blocked }
+{
+    if project.len() == 0 { return "" }
+    let base: str = sql"SELECT base FROM sandboxes WHERE thread_id = $thread".scalar<str>()?
+    if base.len() == 0 { return "" }
+    let parcel: str = "${office.work}/commits-$thread.bundle"
+    defer { std.sys.Fs.remove(parcel) ?? () }
+    try {
+        let made: Ran = run_awake(mut place, script(BUNDLE, [base.clone()], 120_000))?
+        if made.exit != 0 { fail stuck("Its repository could not be read: ${one_line(made.errors, 300)}") }
+        let parts = made.output.trim().split_once(" ") catch { _ => return "" }
+        let (head, count): (str, str) = (parts.before.clone(), parts.after.clone())
+        if head == base { return "" }
+        if !is_commit(head) { fail stuck("Its repository gave an answer that is not a commit.") }
+        if count != "0" {
+            let .Some(bytes) = Hands.get(place, "${place.home}/commits.bundle")? else { fail stuck("The commits were not where they should be.") }
+            std.sys.Fs.make_dir_all(office.work)?
+            std.sys.Fs.write(parcel, bytes)?
+        }
+        let taken: Ran = at_home(UNPACK, [project.clone(), if count == "0" { "" } else { parcel.clone() }, branch_of(thread), head.clone()], office.env, 20_000)?
+        if taken.exit != 0 { fail stuck("The project's repository did not take them: ${one_line(taken.errors, 300)}") }
+        let _ = sql"UPDATE sandboxes SET base = $head WHERE thread_id = $thread".exec()?
+        let what: str = if count == "1" { "Brought 1 commit" } else { "Brought $count commits" }
+        if taken.output == branch_of(thread) { "$what to the branch ${taken.output}" }
+        else { "$what to ${taken.output}. The branch ${branch_of(thread)} was left alone, because it has work of its own or is checked out" }
+    } catch {
+        Adrift.Asleep => fail blocked_by(.Asleep),
+        Adrift.Trouble { why } => fail blocked_by(.Trouble { why }),
+        std.sys.IoError { kind, .. } => fail stuck("The commits could not be saved on the way: $kind."),
+        _ => ?,
+    }
+}
+
+/// Whether `s` is a commit's full name, as it comes from a place that agents can write to.
+fn is_commit(s: str) -> bool {
+    if s.len() != 40 && s.len() != 64 { return false }
+    for i in 0..s.len() { let b: u8 = s.byte(i); if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false } }
+    true
+}
+
+/// What the project tells agents about itself.
+priv fn house_rules(mut place: Place) -> str needs { Hands } {
+    try { run_awake(mut place, script(HOUSE_RULES, [], 20_000))?.output.trim().clone() } catch { Adrift.Asleep | Adrift.Trouble { .. } => "" }
+}
+
+/// Stops whatever is still running in the sandbox. It is about to go to sleep, so a failure is no loss.
+priv fn leave(place: Place) needs { Hands } {
+    let _ = Hands.run(place, script(SWEEP, [], 20_000)) catch { Adrift.Asleep | Adrift.Trouble { .. } => return }
+}
+
+/// Starts Codex's helper in the sandbox and returns how to reach it: its address and its key.
+priv fn open_helper(mut place: Place, program: str, turn: i64, env: [str]) -> (str, str)
+    needs { std.sys.Process, std.sys.Random, Hands } fails { Blocked, std.os.Errno }
+{
+    // Both ends have to be the same version.
+    let said: str = at_home("exec \"$$1\" --version", [program.clone()], env, 4_000)?.output
+    let version: str = if said.starts_with("codex-cli ") { said[10..].trim().clone() } else { "" }
+    if version.len() == 0 || version.contains(" ") { fail stuck("Muster could not tell which version of Codex this is.") }
+    if place.door.len() == 0 { fail stuck("The thread's sandbox has no address that Codex could reach it by.") }
+    let key: str = fresh_key()?
+    let order: Order = script(HELPER, [version, "$HELPER_PORT", std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key)))], 300_000)
+    order.env = [(TURN_MARK.clone(), "$turn")]
+    let started: Ran = try { run_awake(mut place, order)? } catch { e => fail blocked_by(e) }
+    if started.exit != 0 { fail stuck("Codex's helper did not start in the thread's sandbox: ${one_line(started.errors, 400)}") }
+    let door: str = place.door.clone()
+    ("ws${door[4..]}", key)
+}
+
+/// Where an agent works for one run.
+struct Station {
+    /// Where its program is started on this machine.
+    folder: str,
+    place: Option<Place> = .None,
+    away: Away = .Here,
+    /// What the project tells agents, for one that cannot find it by itself.
+    rules: str = "",
+    /// The file with a [[ToolNote]], to be removed afterwards.
+    note: str = "",
+}
+
+/// Gets the place ready where `agent` will work on `turn`.
+priv fn take_post(office: Office, agent: Agent, turn: Turn, t: Thread, project: str) -> Station
+    needs { sql.Db, std.sys.Random, std.sys.Process, std.sys.Fs, Hands } fails { sql.Error, std.os.Errno, Blocked }
+{
+    let .Some(account) = office.sandboxes else { return Station { folder: workplace(office, t, project)? } }
+    // Its program would do everything on this machine.
+    if agent.tongue is .Acp { fail stuck("${agent.name} cannot work in a sandbox.") }
+    show(turn.id, "Waking its sandbox")?
+    let place: Place = move_in(office, t, project)?
+    // It stays empty. Claude Code finds its conversations by the folder it was started in.
+    let folder: str = "${office.work}/away-${t.id}"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        if agent.tongue is .Codex {
+            show(turn.id, "Setting up Codex in its sandbox")?
+            let (url, key): (str, str) = open_helper(mut place, agent.program, turn.id, office.env)?
+            show(turn.id, "")?
+            return Station { folder, place: .Some(place), away: .Helper { url, key } }
+        }
+        let note: str = "${office.notes}/turn-${turn.id}.json"
+        make_profile(office.notes)?
+        let text: [u8] = std.json.encode(ToolNote { account: account.clone(), name: place.name.clone(), session: place.session.clone(), home: place.home.clone(), door: place.door.clone(), turn: turn.id, private_network: office.private_network })
+        std.sys.Fs.write(note, text.to_vec())?
+        let rules: str = house_rules(mut place)
+        show(turn.id, "")?
+        Station { folder, place: .Some(place), away: .Tools { command: [office.muster.clone(), "hands", note.clone()] }, rules, note }
+    } catch {
+        std.sys.IoError { kind, .. } => fail stuck("Muster could not make a folder for this thread: $kind."),
+        _ => ?,
+    }
+}
+
+/// What the tool server for one run of Claude Code has to know. It lies in a folder only Muster's own
+/// user can open, for as long as the run takes.
+@derive(std.Json)
+pub struct ToolNote {
+    pub account: VercelAccount,
+    pub name: str,
+    pub session: str,
+    pub home: str,
+    pub door: str,
+    pub turn: i64,
+    pub private_network: bool,
+}

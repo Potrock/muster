@@ -1,0 +1,136 @@
+/// Colours, type and the few shapes every screen is built from.
+namespace muster.app
+
+@derive(Copy)
+pub struct Look {
+    pub dark: bool,
+    /// Behind everything, and the sidebar where the system does not blur the desktop through it.
+    pub canvas: ui.Color,
+    pub panel: ui.Color,
+    /// A step above the panel: cards, bubbles, the composer.
+    pub raised: ui.Color,
+    pub sunken: ui.Color,
+    pub line: ui.Color,
+    pub text: ui.Color,
+    pub soft: ui.Color,
+    pub faint: ui.Color,
+    pub blue: ui.Color,
+    pub blue_wash: ui.Color,
+    pub amber: ui.Color,
+    pub amber_wash: ui.Color,
+    /// For a dot, where amber dark enough to read as text looks brown.
+    pub amber_dot: ui.Color,
+    pub red: ui.Color,
+    pub green: ui.Color,
+    /// Primary buttons, and what is written on them.
+    pub ink: ui.Color,
+    pub on_ink: ui.Color,
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn Look.of(dark: bool) -> Look {
+    if dark {
+        return Look {
+            dark,
+            canvas: rgb(0x0B0D0F), panel: rgb(0x14171A), raised: rgb(0x1C2024), sunken: rgb(0x101316),
+            line: rgb(0x282D32), text: rgb(0xECEEF0), soft: rgb(0x9CA5AD), faint: rgb(0x6B747C),
+            blue: rgb(0x83A3FF), blue_wash: rgb(0x1C2540), amber: rgb(0xF0B357), amber_wash: rgb(0x2A2216), amber_dot: rgb(0xF0B357),
+            red: rgb(0xFF7583), green: rgb(0x5BD19A), ink: rgb(0xF1F3F4), on_ink: rgb(0x14171A),
+        }
+    }
+    Look {
+        dark,
+        canvas: rgb(0xEEF0F2), panel: rgb(0xFFFFFF), raised: rgb(0xFFFFFF), sunken: rgb(0xF5F6F8),
+        line: rgb(0xE3E6E9), text: rgb(0x15181C), soft: rgb(0x5A626B), faint: rgb(0x8B939B),
+        blue: rgb(0x2459F5), blue_wash: rgb(0xEDF2FF), amber: rgb(0xA65A00), amber_wash: rgb(0xFFF6E8), amber_dot: rgb(0xF08C00),
+        red: rgb(0xCC2B3C), green: rgb(0x0E8A56), ink: rgb(0x15181C), on_ink: rgb(0xFFFFFF),
+    }
+}
+
+/// `text` at a low strength, for hovers and selections that must work on any surface.
+/// Light over dark reads much stronger than dark over light, so dark mode uses less of it.
+pub fn Look.tint(l: Look, strength: f32) -> ui.Color { l.text.with_alpha(if l.dark { strength * 0.3 } else { strength }) }
+
+pub const REGULAR: u8 = ui.FACE_REGULAR
+pub const MEDIUM: u8 = ui.FACE_MEDIUM
+pub const SEMIBOLD: u8 = ui.FACE_SEMIBOLD
+pub const MONO: u8 = ui.FACE_MONO
+
+pub fn pt(n: f32) -> ui.Sizing { .Fixed { pt: n } }
+
+/// One line of text, never wrapped.
+pub fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let font: ui.Font = ui.Font.sized(size, face)
+    let width: f32 = std.f32.ceil(v.measure_text(text, font)) + 1.0
+    v.text_box(key, text, pt(width), .Hug, v.style(ui.Style { font, color: .Some(color) }))
+}
+
+/// A person's colour, chosen by name so everyone sees the same one.
+pub fn shade(name: str, dark: bool) -> ui.Color {
+    let bytes: [u8] = name
+    let n: u64 = 0
+    for b in bytes { n = (n * 7 + b.to_u64()) % 9973 }
+    tone(n, dark)
+}
+
+/// One of six colours. Projects take them in turn, so the first six all differ.
+pub fn tone(n: u64, dark: bool) -> ui.Color {
+    match n % 6 {
+        0 => rgb(if dark { 0x7FB2FF } else { 0x3B7DDD }),
+        1 => rgb(if dark { 0x6FD6B0 } else { 0x1D9A6C }),
+        2 => rgb(if dark { 0xF2A66B } else { 0xD9772B }),
+        3 => rgb(if dark { 0xE98BB0 } else { 0xC94A7C }),
+        4 => rgb(if dark { 0x74CBE0 } else { 0x1B8FA8 }),
+        _ => rgb(if dark { 0xF08C7D } else { 0xD4503E }),
+    }
+}
+
+/// A round initial for a person.
+pub fn face(mut v: ui.View<Msg>, l: Look, key: str, name: str, size: f32) {
+    let tone: ui.Color = shade(name, l.dark)
+    let dish: ui.StyleId = v.style(ui.Style { corners: .Circle, bg: .Some(tone.with_alpha(if l.dark { 0.24 } else { 0.16 })) })
+    v.row(key, ui.Box { w: pt(size), h: pt(size), align: .Center, justify: .Center, style: dish }) { mut v =>
+        words(mut v, "i", initials(name), size * 0.4, SEMIBOLD, tone)
+    }
+    v.decorative()
+}
+
+/// A project's coloured square.
+pub fn chip(mut v: ui.View<Msg>, l: Look, key: str, project: i64, size: f32) {
+    v.rect(key, ui.Box { w: pt(size), h: pt(size), style: v.style(ui.Style { radius: size * 0.32, corners: .Squircle, bg: .Some(tone(project.to_u64(), l.dark)) }) })
+}
+
+@derive(Copy)
+pub enum Weight { Primary, Plain, Quiet }
+
+/// A button with a word on it, and the key that does the same thing when it has one.
+pub fn push_button(mut v: ui.View<Msg>, l: Look, key: str, label: str, hint: str, weight: Weight, move msg: Msg) {
+    let base: ui.Style = ui.Style { radius: 8.0, corners: .Squircle, pad: ui.Insets.xy(12.0, 0.0) }
+    let (style, ink): (ui.Style, ui.Color) = match weight {
+        .Primary => (ui.Style { bg: .Some(l.ink), hover_bg: .Some(l.ink.with_alpha(0.86)), pressed_bg: .Some(l.ink.with_alpha(0.74)), ..base }, l.on_ink),
+        .Plain => (ui.Style { bg: .Some(l.raised), border_w: 1.0, border: .Some(l.line), hover_bg: .Some(l.sunken), pressed_bg: .Some(l.line), ..base }, l.text),
+        .Quiet => (ui.Style { hover_bg: .Some(l.tint(0.06)), pressed_bg: .Some(l.tint(0.1)), ..base }, l.soft),
+    }
+    v.row(key, ui.Box { w: .Hug, h: pt(30.0), align: .Center, gap: 8.0, style: v.style(style) }) { mut v =>
+        v.on_click(move msg)
+        words(mut v, "label", label, 13.0, MEDIUM, ink)
+        if hint.len() > 0 { words(mut v, "hint", hint, 11.0, MEDIUM, ink.with_alpha(0.5)) }
+    }
+}
+
+/// A square button with an icon. `name` is what a screen reader says.
+pub fn icon_button(mut v: ui.View<Msg>, l: Look, key: str, name: str, glyph: Glyph, on: bool, move msg: Msg) {
+    let style: ui.Style = ui.Style {
+        radius: 8.0, corners: .Squircle,
+        bg: if on { .Some(l.tint(0.07)) } else { .None },
+        hover_bg: .Some(l.tint(0.07)), pressed_bg: .Some(l.tint(0.12)),
+    }
+    v.row(key, ui.Box { w: pt(30.0), h: pt(30.0), align: .Center, justify: .Center, style: v.style(style) }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "g", glyph, 16.0, if on { l.text } else { l.soft })
+    }
+    v.describe(0, name)
+}
+
+pub fn on_mac() -> bool { std.os.target_os() == 2u8 }

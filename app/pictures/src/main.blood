@@ -1,0 +1,253 @@
+/// `pictures FOLDER [SCREEN]` draws each screen, or only one, from made-up threads and saves it there.
+namespace muster.pictures
+
+const NOW: i64 = 1_790_000_000_000
+const MIN: i64 = 60_000
+
+fn card(id: i64, title: str, project: i64, owner: str, status: str, ago: i64, unread: bool, follows: bool, pinned: bool, private: bool) -> muster.wire.Card {
+    muster.wire.Card { id, title: title.clone(), project, owner: owner.clone(), private, status: status.clone(), updated_ms: NOW - ago * MIN, unread, follows, pinned, snoozed: false }
+}
+
+fn step(position: i64, label: str, recommended: bool) -> muster.wire.Step { muster.wire.Step { position, label: label.clone(), prompt: label.clone(), recommended } }
+
+fn event(id: i64, kind: str, who: str, body: str, detail: str, amount: i64, ago: i64) -> muster.wire.Entry {
+    muster.wire.Entry { id, kind: kind.clone(), who: who.clone(), body: body.clone(), detail: detail.clone(), amount, at_ms: NOW - ago * MIN }
+}
+
+const ANSWER: str = """
+Found it. The retry job picks up a charge that is still settling, so about **1 in 400** invoices gets billed twice.
+
+The guard belongs in `retry_failed_charges`, before the lock is taken:
+
+```
+if charge.state == .Settling { return .Skip }
+```
+
+What I checked:
+
+- Replayed last week's 12,408 retries with the guard in place: no duplicates
+- The 31 affected customers are listed in `affected.csv`
+- Refunds still go through the normal path
+"""
+
+fn desk() -> muster.wire.Desk {
+    let steps: Vec<muster.wire.Step> = [step(1, "Open a pull request with the guard and a regression test", true), step(2, "Draft the refund email for the 31 customers", false), step(3, "Check whether subscriptions have the same gap", false)]
+    muster.wire.Desk {
+        beat: 9, now_ms: NOW,
+        me: muster.wire.Person { id: 1, handle: "mira", name: "Mira Okafor" },
+        projects: [muster.wire.Project { id: 1, slug: "storefront", name: "Storefront" }, muster.wire.Project { id: 2, slug: "billing", name: "Billing" }, muster.wire.Project { id: 3, slug: "data-pipeline", name: "Data pipeline" }],
+        cards: [
+            card(1, "Customers charged twice after a retry", 2, "Mira Okafor", "resting", 4, true, true, false, false),
+            card(2, "Announce the new checkout to customers", 1, "Mira Okafor", "waiting", 11, true, true, false, false),
+            card(3, "Why did Tuesday’s import take six hours?", 3, "Tomás Rey", "resting", 38, true, true, false, false),
+            card(4, "Move the search index to the new cluster", 1, "Mira Okafor", "running", 1, false, true, false, false),
+            card(5, "Reconcile October payouts", 2, "Mira Okafor", "queued", 2, false, true, false, false),
+            card(6, "Release checklist for 4.2", 1, "Mira Okafor", "resting", 190, false, true, true, false),
+            card(7, "Shrink product photos on the home page", 1, "Mira Okafor", "resting", 1500, false, true, false, false),
+            card(8, "Notes for my review", 2, "Mira Okafor", "resting", 3100, false, true, false, true),
+            card(9, "Backfill missing country codes", 3, "Tomás Rey", "running", 6, false, false, false, false),
+        ],
+        inbox: [
+            muster.wire.Item { thread: 1, word: ANSWER, turn: 3, steps, approvals: [] },
+            muster.wire.Item { thread: 2, word: "The post is ready.", turn: 4, steps: [], approvals: [approval()] },
+            muster.wire.Item { thread: 3, word: "One table lost its index during Monday’s migration, so every batch scanned 80 million rows.", turn: 5, steps: [step(1, "Rebuild the index tonight", true)], approvals: [] },
+        ],
+        schedules: [
+            muster.wire.Schedule { id: 1, title: "Morning import check", prompt: "Look at last night’s import, compare row counts with the day before, and flag anything unusual.", project: 3, owner: "Tomás Rey", every_min: 1440, next_ms: NOW + 9 * 60 * MIN, enabled: true },
+            muster.wire.Schedule { id: 2, title: "Weekly payout summary", prompt: "Summarise payouts by region and list any that failed.", project: 2, owner: "Mira Okafor", every_min: 10_080, next_ms: NOW + 3000 * MIN, enabled: true },
+            muster.wire.Schedule { id: 3, title: "Dependency updates", prompt: "Open one pull request per safe update.", project: 1, owner: "Mira Okafor", every_min: 10_080, next_ms: NOW + 3000 * MIN, enabled: false },
+        ],
+        thread: [],
+        agents: [muster.wire.Agent { id: "claude", name: "Claude Code" }, muster.wire.Agent { id: "codex", name: "Codex" }, muster.wire.Agent { id: "antigravity", name: "Antigravity" }],
+    }
+}
+
+/// A thread where a coding agent wants to know something.
+fn wondering() -> muster.wire.Thread {
+    let asked: str = "Forty old orders have no currency and no country. What should they get?"
+    muster.wire.Thread {
+        id: 4, turn: 8, steps: [], since_ms: 0, doing: "",
+        approvals: [muster.wire.Approval { id: 8, title: asked.clone(), detail: asked.clone(), permission: true, choices: ["Euro, like every order before 2023", "The currency of the customer’s last order, and leave the order out of the migration when there is none, so that somebody can look at it by hand", "Leave them empty"] }],
+        entries: [
+            event(31, "message", "Mira Okafor", "Give every order a currency, and make it required.", "", 0, 6),
+            event(32, "request", "Agent", "Should the change also cover quotes?", "", 2, 5),
+            event(33, "approved", "Mira Okafor", "Should the change also cover quotes?", "Orders only", 2, 5),
+            event(34, "request", "Agent", "Which release is this for?", "", 2, 4),
+            event(35, "declined", "Mira Okafor", "Which release is this for?", "", 2, 4),
+            event(36, "reply", "Agent", "Most rows can be filled in from the country. A few cannot.", "", 0, 2),
+            event(37, "request", "Agent", asked, asked, 2, 1),
+        ],
+    }
+}
+
+/// A thread where a coding agent wants to run something.
+fn asking() -> muster.wire.Thread {
+    let asked: str = "python migrate.py --table orders --column currency --default EUR --batch 5000 --dry-run=false && python verify.py --table orders --column currency --report out/currency.csv"
+    muster.wire.Thread {
+        id: 4, turn: 8, steps: [], since_ms: 0, doing: "",
+        approvals: [muster.wire.Approval { id: 7, title: "Run a command", detail: asked.clone(), permission: true }],
+        entries: [
+            event(31, "message", "Mira Okafor", "Give every order a currency, and make it required.", "", 0, 6),
+            event(32, "reply", "Agent", "Two places create orders without one. I’ll fix those first, then fill in the old rows.", "", 0, 5),
+            event(33, "request", "Agent", "Run a command", "rg -n \"Order\\(\" src", 1, 5),
+            event(34, "approved", "Mira Okafor", "Run a command", "rg -n \"Order\\(\" src", 1, 5),
+            event(35, "command", "Agent", "rg -n \"Order\\(\" src", "src/checkout.py:88:    order = Order(cart.id, total)\nsrc/import.py:41:    yield Order(row.id, row.total)", 0, 5),
+            event(36, "edit", "Agent", "Edit src/checkout.py", "-     order = Order(cart.id, total)\n+     order = Order(cart.id, total, currency=cart.currency)", 0, 4),
+            event(37, "declined", "Mira Okafor", "Open https://example.com/iso-4217", "https://example.com/iso-4217", 1, 3),
+            event(38, "request", "Agent", "Run a command", asked, 1, 1),
+        ],
+    }
+}
+
+fn approval() -> muster.wire.Approval {
+    muster.wire.Approval { id: 1, title: "announcements: New checkout", detail: "Checkout is now one page. Saved cards, gift codes and delivery slots are all in one place, and paying takes about half as long.\n\nNothing changes for orders already placed." }
+}
+
+fn talk() -> muster.wire.Thread {
+    let steps: Vec<muster.wire.Step> = [step(1, "Open a pull request with the guard and a regression test", true), step(2, "Draft the refund email for the 31 customers", false), step(3, "Check whether subscriptions have the same gap", false)]
+    muster.wire.Thread {
+        id: 1, turn: 3, steps, approvals: [], since_ms: 0, doing: "",
+        entries: [
+            event(1, "message", "Mira Okafor", "A few customers say they were charged twice this week. Find out why, how many are affected, and what the fix is.", "", 0, 9),
+            event(2, "lookup", "Agent", "Searched threads for “double charge”", "2 threads", 0, 8),
+            event(3, "command", "Agent", "rg -n \"retry_failed_charges\" src/", "src/billing/retry.py:41:def retry_failed_charges(batch):\nsrc/jobs/nightly.py:18:    retry_failed_charges(batch)", 0, 8),
+            event(4, "command", "Agent", "python replay.py --week 42 --guard on", "replayed 12408 retries\nduplicates: 0", 0, 6),
+            event(5, "finish", "Agent", ANSWER, "", 94_000, 4),
+            event(6, "note", "Tomás Rey", "Support has been asking about this since Monday. I’ll tell them we have a cause.", "", 0, 3),
+        ],
+    }
+}
+
+fn working() -> muster.wire.Thread {
+    muster.wire.Thread {
+        id: 4, turn: 7, steps: [], approvals: [], since_ms: NOW - 72_000, doing: "python verify.py --sample 5000",
+        entries: [
+            event(21, "message", "Mira Okafor", "Move the search index to the new cluster without downtime.", "", 0, 2),
+            event(22, "reply", "Agent", "I’ll copy the index first, then compare a sample before switching reads over.", "", 0, 2),
+            event(23, "command", "Agent", "python copy_index.py --to search-b", "copied 1,204,331 documents\nlag: 0", 0, 1),
+            event(24, "command", "Agent", "python verify.py --sample 500", "3 of 500 differ: stale price", 1, 1),
+            event(25, "handoff", "Agent", "Asked the thread “Backfill missing country codes” to pause", "", 0, 1),
+        ],
+    }
+}
+
+fn label(key: str, value: str) -> muster.wire.Label { muster.wire.Label { key: key.clone(), value: value.clone() } }
+
+fn task(state: str, for_agent: str, holder: str, note: str, needs: [muster.wire.Need]) -> muster.wire.Task {
+    muster.wire.Task { state: state.clone(), owner: "Mira Okafor", for_agent: for_agent.clone(), for_name: "", holder: holder.clone(), holder_agent: if holder.len() > 0 { for_agent.clone() } else { "" }, thread: if holder.len() > 0 { 4 } else { 0 }, note: note.clone(), needs: needs.to_vec() }
+}
+
+fn topic(id: i64, channel: str, who: str, agent: str, body: str, ago: i64, replies: i64, labels: [muster.wire.Label], tasks: [muster.wire.Task]) -> muster.wire.Topic {
+    muster.wire.Topic { id, channel: channel.clone(), who: who.clone(), agent: agent.clone(), body: body.clone(), at_ms: NOW - (ago + 20) * MIN, updated_ms: NOW - ago * MIN, replies, labels: labels.to_vec(), task: tasks.to_vec() }
+}
+
+fn blocked() -> muster.wire.Topic {
+    topic(41, "storefront/checkout", "Mira Okafor", "claude", "Move saved cards to the new vault\n\nCopy every stored card, compare the last four digits, and switch reads over. **Out of scope:** deleting the old table. Done when a test purchase goes through with a card saved last year.", 6, 3, [label("priority", "high"), label("release", "4.2")],
+        [task("blocked", "codex", "", "212 cards expired before 2024. Should I copy them too? I would leave them out.", [muster.wire.Need { id: 38, title: "Set up the vault in staging", state: "completed" }])])
+}
+
+fn topics() -> Vec<muster.wire.Topic> {
+    [
+        blocked(),
+        topic(47, "storefront/errors", "Tomás Rey", "monitor", "Checkout answered **500** for 38 people between 9:10 and 9:14.\n\n`KeyError: 'delivery_slot'` in `cart/summary.py:112`", 12, 4, [label("status", "investigating")], []),
+        topic(45, "storefront/checkout", "Mira Okafor", "claude", "Test the vault with real purchases\n\nBuy one item with each kind of card.", 6, 0, [], [task("waiting", "codex", "", "", [muster.wire.Need { id: 41, title: "Move saved cards to the new vault", state: "blocked" }])]),
+        topic(44, "data", "Tomás Rey", "", "Which of the import jobs still need the old index? I would like to drop it on Friday.", 55, 2, [], []),
+    ]
+}
+
+fn post(id: i64, who: str, agent: str, thread: i64, body: str, ago: i64, reactions: [muster.wire.Reaction]) -> muster.wire.Post {
+    muster.wire.Post { id, who: who.clone(), agent: agent.clone(), thread, body: body.clone(), at_ms: NOW - ago * MIN, edited: false, removed: false, mine: who == "Mira Okafor", reactions: reactions.to_vec() }
+}
+
+fn open_topic() -> muster.wire.OpenTopic {
+    let t: muster.wire.Topic = blocked()
+    muster.wire.OpenTopic {
+        follows: true,
+        posts: [
+            post(41, "Mira Okafor", "claude", 1, t.body, 40, []),
+            post(42, "Mira Okafor", "codex", 4, "The vault is up in staging. I’ll copy in batches of 5,000 and compare each one before the next.", 31, [muster.wire.Reaction { emoji: "👍", count: 2, mine: true }]),
+            post(43, "Tomás Rey", "", 0, "Please keep the copy under 200 writes a second. The nightly import runs at the same time.", 24, []),
+            post(46, "Mira Okafor", "codex", 4, "Copied **48,120** of 48,332 cards at 150 a second. Every one matches.\n\n- 212 cards are left\n- They all expired before 2024", 6, []),
+        ],
+        events: [event(1, "task", "Mira Okafor", "", "claude", 41, 40), event(2, "claimed", "Mira Okafor", "", "codex", 41, 32), event(3, "labeled", "Tomás Rey", "priority=high", "", 43, 23), event(4, "blocked", "Mira Okafor", "212 cards expired before 2024. Should I copy them too? I would leave them out.", "codex", 46, 6)],
+        topic: t,
+    }
+}
+
+fn scene(name: str, dark: bool) -> muster.app.State {
+    let s: muster.app.State = muster.app.State { dark, starting: false, page: .Inbox, desk: desk(), now_ms: NOW, picked: 1, writing_to: 1, into: 2, address: "https://muster.example.com" }
+    if name == "approval" { s.picked = 2; s.writing_to = 2 }
+    if name == "thread" || name == "unfolded" { s.page = .Thread; s.open = 1; s.thread = .Some(talk()) }
+    if name == "unfolded" { s.unfolded = [5] }
+    if name == "working" { s.page = .Thread; s.open = 4; s.writing_to = 4; s.thread = .Some(working()) }
+    if name == "asking" || name == "wondering" {
+        s.page = .Thread; s.open = 4; s.writing_to = 4; s.thread = .Some(if name == "asking" { asking() } else { wondering() })
+        for i in 0..s.desk.cards.len() { if s.desk.cards[i].id == 4 { s.desk.cards[i].status = "waiting"; s.desk.cards[i].agent = "codex"; s.desk.cards[i].title = "Require a currency on every order" } }
+    }
+    if name == "new" {
+        s.page = .New
+        s.draft = muster.app.Draft.new("Compare what customers search for with what we stock, and list the twenty biggest gaps.\n\nUse the last 90 days, and leave out anything we already have on order.")
+        s.draft.focused = true
+        s.agent = "claude"
+    }
+    if name == "search" {
+        s.page = .Search; s.find = "index"; s.found_for = "index"
+        s.found = [
+            muster.wire.Found { thread: 3, title: "Why did Tuesday’s import take six hours?", who: "Agent", kind: "finish", text: "One table lost its index during Monday’s migration, so every batch scanned 80 million rows.", at_ms: NOW - 38 * MIN },
+            muster.wire.Found { thread: 4, title: "Move the search index to the new cluster", who: "Mira Okafor", kind: "message", text: "Move the search index to the new cluster without downtime.", at_ms: NOW - 2 * MIN },
+        ]
+    }
+    s.desk.channels = [muster.wire.Channel { id: 1, path: "data", project: 3, topics: 9, unread: false, follows: false }, muster.wire.Channel { id: 2, path: "storefront/checkout", project: 1, topics: 6, unread: false, follows: true }, muster.wire.Channel { id: 3, path: "storefront/errors", project: 1, topics: 31, unread: true, follows: false }]
+    if name == "channel" { s.page = .Board; s.channel = "storefront/checkout"; s.as_task = true; s.whose = "codex" }
+    if name == "board" { s.page = .Board }
+    if name == "tasks" { s.page = .Tasks }
+    if name == "topic" { s.page = .Topic; s.topic = 41; s.channel = "storefront/checkout"; s.post_menu = 43 }
+    if name == "inbox-board" || name == "topic" {
+        s.picked = if name == "topic" { 1 } else { 3 }
+        s.desk.board = [muster.wire.BoardItem { why: "blocked", topic: blocked(), word: "Copied 48,120 of 48,332 cards.", who: "Mira Okafor", agent: "codex" }, muster.wire.BoardItem { why: "news", topic: topics()[1].clone(), word: "Found it. The slot is empty when the cart was made on a phone.", who: "Tomás Rey", agent: "codex" }]
+    }
+    if s.on_board() {
+        s.writing_to = -2
+        let list: Vec<muster.wire.Topic> = topics()
+        if name == "channel" { list.retain { t => t.channel == s.channel } }
+        if name == "tasks" {
+            list.retain { t => t.task.len() > 0 }
+            list.push(topic(39, "storefront/checkout", "Mira Okafor", "claude", "Write the page that explains the new vault to support", 2, 1, [], [task("claimed", "antigravity", "Mira Okafor", "", [])]))
+            list.push(topic(40, "data", "Tomás Rey", "", "Find out why three suppliers send prices without tax", 90, 0, [], [task("ready", "", "", "", [])]))
+            list.push(topic(38, "storefront/checkout", "Mira Okafor", "claude", "Set up the vault in staging", 45, 2, [], [task("completed", "codex", "", "It answers in 40 ms and the keys rotate every week.", [])]))
+        }
+        s.board = .Some(muster.wire.Board { topics: list, open: [open_topic()], watches: [] })
+    }
+    if name == "told" {
+        s.page = .Thread; s.open = 4; s.writing_to = 4
+        s.thread = .Some(muster.wire.Thread { id: 4, turn: 8, steps: [], approvals: [], since_ms: 0, doing: "", entries: [
+            event(61, "board", "", "You have been given task 41 on the board, in #storefront/checkout, by Mira Okafor. It is yours until you settle it.", "#storefront/checkout", 41, 32),
+            event(62, "command", "Agent", "python copy_cards.py --batch 5000", "copied 48120 cards", 0, 20),
+            event(63, "posted", "Agent", "Answered in #storefront/checkout", "Copied 48,120 of 48,332 cards", 41, 6),
+            event(64, "posted", "Agent", "Asked a person about “Move saved cards to the new vault”", "Should I copy them too?", 41, 6),
+        ] })
+    }
+    if name == "schedules" { s.page = .Schedules }
+    if name == "clear" { for i in 0..s.desk.cards.len() { s.desk.cards[i].unread = false; if s.desk.cards[i].status == "waiting" { s.desk.cards[i].status = "resting" } } }
+    if name == "sign-in" { s.page = .SignIn }
+    s
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let folder: str = std.sys.Env.arg(0) ?? "."
+        let only: str = std.sys.Env.arg(1) ?? ""
+        for name in ["inbox", "approval", "thread", "unfolded", "working", "asking", "wondering", "new", "search", "schedules", "clear", "sign-in", "board", "channel", "topic", "tasks", "inbox-board", "told"] {
+            if only.len() > 0 && only != name { continue }
+            for dark in [false, true] { shoot(scene(name, dark), "$folder/$name-${if dark { "dark" } else { "light" }}.png") }
+        }
+    }
+    0
+}
+
+fn shoot(move s: muster.app.State, path: str) needs { ui.WindowHost } {
+    let r: ui.app.Runner<muster.app.Win, muster.app.Msg> = ui.app.Runner.open_headless<muster.app.Win, muster.app.Msg>()
+    defer r.close()
+    for _ in 0..4 { let _ = r.next(mut s, muster.app.shell, { _, s, mut v => muster.app.draw(s, mut v) }, muster.app.update); r.invalidate(.Main) }
+    let _ = r.with_window(.Main) { mut w => { let _ = w.screenshot(path) } }
+}

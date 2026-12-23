@@ -1,0 +1,128 @@
+/// The calls the app can make. The server answers them with a layer; the app uses the generated
+/// `Api.Client`. `pass` is `Bearer` and the token from [[Api.sign_in]].
+///
+/// A request that is turned down answers with a problem document whose `detail` a person can read:
+/// 401 signed out, 404 gone or private, 409 somebody was quicker, 400 anything else.
+namespace muster.wire
+
+@derive(http.Api)
+@http.api(prefix: "/v1")
+pub service Api {
+    @http.post(path: "/session")
+    fn sign_in(ask: SignIn) -> Session fails { http.Answered }
+
+    @http.delete(path: "/session")
+    @http.headers(pass: "Authorization")
+    fn sign_out(pass: str) -> () fails { http.Answered }
+
+    /// Cheap enough to ask every second.
+    @http.get(path: "/beat")
+    @http.headers(pass: "Authorization")
+    fn beat(pass: str) -> Beat fails { http.Answered }
+
+    /// Everything on screen. `thread` is the open one, or 0.
+    @http.get(path: "/desk")
+    @http.headers(pass: "Authorization")
+    fn desk(pass: str, thread: i64) -> Desk fails { http.Answered }
+
+    @http.get(path: "/search")
+    @http.headers(pass: "Authorization")
+    fn search(pass: str, q: str) -> Results fails { http.Answered }
+
+    @http.post(path: "/threads", status: 201)
+    @http.headers(pass: "Authorization")
+    fn open(pass: str, ask: NewThread) -> Made fails { http.Answered }
+
+    @http.post(path: "/threads/{id}/say")
+    @http.headers(pass: "Authorization")
+    fn say(id: i64, pass: str, ask: Say) -> () fails { http.Answered }
+
+    @http.post(path: "/threads/{id}/step")
+    @http.headers(pass: "Authorization")
+    fn step(id: i64, pass: str, ask: TakeStep) -> () fails { http.Answered }
+
+    /// Zero minutes brings a thread back now.
+    @http.post(path: "/threads/{id}/snooze")
+    @http.headers(pass: "Authorization")
+    fn snooze(id: i64, pass: str, ask: Snooze) -> () fails { http.Answered }
+
+    /// `mark` is one of `read`, `unread`, `pin`, `unpin`, `stop` and `retry`.
+    @http.post(path: "/threads/{id}/marks/{mark}")
+    @http.headers(pass: "Authorization")
+    fn mark(id: i64, mark: str, pass: str) -> () fails { http.Answered }
+
+    @http.post(path: "/approvals/{id}")
+    @http.headers(pass: "Authorization")
+    fn decide(id: i64, pass: str, ask: Verdict) -> () fails { http.Answered }
+
+    @http.post(path: "/projects", status: 201)
+    @http.headers(pass: "Authorization")
+    fn add_project(pass: str, ask: NewProject) -> Made fails { http.Answered }
+
+    @http.post(path: "/schedules", status: 201)
+    @http.headers(pass: "Authorization")
+    fn add_schedule(pass: str, ask: NewSchedule) -> Made fails { http.Answered }
+
+    /// `mark` is one of `run`, `pause` and `resume`.
+    @http.post(path: "/schedules/{id}/marks/{mark}")
+    @http.headers(pass: "Authorization")
+    fn mark_schedule(id: i64, mark: str, pass: str) -> () fails { http.Answered }
+
+    // ---- the board ----
+
+    /// One page of the board. `topic` is the open one, or 0. Otherwise `tasks` lists tasks instead of
+    /// everything, and `channel` keeps to one channel, or to all under it when it ends in `/`.
+    @http.get(path: "/board")
+    @http.headers(pass: "Authorization")
+    fn board(pass: str, channel: str, topic: i64, tasks: bool) -> Board fails { http.Answered }
+
+    @http.post(path: "/board/topics", status: 201)
+    @http.headers(pass: "Authorization")
+    fn add_topic(pass: str, ask: NewTopic) -> Made fails { http.Answered }
+
+    @http.post(path: "/board/topics/{id}/replies", status: 201)
+    @http.headers(pass: "Authorization")
+    fn reply(id: i64, pass: str, ask: Words) -> Made fails { http.Answered }
+
+    /// `mark` is one of `read`, `unread`, `follow` and `unfollow`.
+    @http.post(path: "/board/topics/{id}/marks/{mark}")
+    @http.headers(pass: "Authorization")
+    fn mark_topic(id: i64, mark: str, pass: str) -> () fails { http.Answered }
+
+    /// Zero minutes brings a topic back now.
+    @http.post(path: "/board/topics/{id}/snooze")
+    @http.headers(pass: "Authorization")
+    fn snooze_topic(id: i64, pass: str, ask: Snooze) -> () fails { http.Answered }
+
+    /// An empty `value` takes the label off.
+    @http.post(path: "/board/topics/{id}/label")
+    @http.headers(pass: "Authorization")
+    fn label_topic(id: i64, pass: str, ask: Label) -> () fails { http.Answered }
+
+    /// An empty `body` removes the post.
+    @http.post(path: "/board/posts/{id}")
+    @http.headers(pass: "Authorization")
+    fn edit_post(id: i64, pass: str, ask: Words) -> () fails { http.Answered }
+
+    /// `body` is an emoji. Sending the same one again takes it off.
+    @http.post(path: "/board/posts/{id}/react")
+    @http.headers(pass: "Authorization")
+    fn react(id: i64, pass: str, ask: Words) -> () fails { http.Answered }
+
+    @http.post(path: "/board/tasks/{id}")
+    @http.headers(pass: "Authorization")
+    fn move_task(id: i64, pass: str, ask: TaskMove) -> () fails { http.Answered }
+
+    /// `mark` is one of `read`, `follow` and `unfollow`.
+    @http.post(path: "/board/channels/{id}/marks/{mark}")
+    @http.headers(pass: "Authorization")
+    fn mark_channel(id: i64, mark: str, pass: str) -> () fails { http.Answered }
+
+    @http.post(path: "/board/watches", status: 201)
+    @http.headers(pass: "Authorization")
+    fn add_watch(pass: str, ask: NewWatch) -> Made fails { http.Answered }
+
+    @http.delete(path: "/board/watches/{id}")
+    @http.headers(pass: "Authorization")
+    fn drop_watch(id: i64, pass: str) -> () fails { http.Answered }
+}

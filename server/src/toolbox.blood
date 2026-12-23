@@ -1,0 +1,241 @@
+/// The tools Claude Code works in a sandbox with, over the Model Context Protocol on standard input and
+/// output. Claude Code starts `muster hands FILE` for a run in place of its own shell and file tools,
+/// so what it does happens in the thread's sandbox and nowhere else.
+namespace muster
+
+const TOOLBOX: str = r##"[
+{"name":"bash","description":"Run a shell command in your sandbox and return what it printed. Every command starts in the working folder, so use cd inside the command to work elsewhere. Very long output is cut in the middle, and the whole of it is kept in a file you are told about. With run_in_background it returns at once, with the process id and the file its output goes to.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string","description":"What it does, in a few words."},"timeout":{"type":"integer","description":"Milliseconds until it is stopped. 120000 when left out, 600000 at most."},"run_in_background":{"type":"boolean"}},"required":["command"],"additionalProperties":false}},
+{"name":"read","description":"Read a file in your sandbox, with line numbers. Shows up to 2000 lines from the start; use offset and limit for another part. Shows PNG, JPEG, GIF and WebP pictures too.","input_schema":{"type":"object","properties":{"file_path":{"type":"string"},"offset":{"type":"integer","description":"The first line to show, counting from 1."},"limit":{"type":"integer","description":"How many lines to show."}},"required":["file_path"],"additionalProperties":false}},
+{"name":"write","description":"Write a file in your sandbox, replacing what is there. Makes the folders it needs. To change part of a file, use edit.","input_schema":{"type":"object","properties":{"file_path":{"type":"string"},"content":{"type":"string"}},"required":["file_path","content"],"additionalProperties":false}},
+{"name":"edit","description":"Replace text in a file in your sandbox. old_string has to match exactly, spaces included, and has to be in the file once, unless replace_all is true. Leave the line numbers that read shows out of it.","input_schema":{"type":"object","properties":{"file_path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["file_path","old_string","new_string"],"additionalProperties":false}},
+{"name":"grep","description":"Search the contents of files in your sandbox with an extended regular expression. Leaves out .git and node_modules. Shows up to 250 matches.","input_schema":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"A file or folder. The working folder when left out."},"glob":{"type":"string","description":"Only files with a name like this, such as *.ts."},"ignore_case":{"type":"boolean"},"files_only":{"type":"boolean","description":"Name the files that match, without the lines."}},"required":["pattern"],"additionalProperties":false}},
+{"name":"glob","description":"Find files in your sandbox by name, such as **/*.ts or src/*.json. Leaves out .git and node_modules. Shows up to 300.","input_schema":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"The folder to look in. The working folder when left out."}},"required":["pattern"],"additionalProperties":false}}
+]"##
+
+/// Runs the command `$2` for at most `$1` seconds. The last line it prints is the exit code.
+const RUN: str = r#"mkdir -p work; cd work || exit 1; f=$(mktemp) || exit 1
+timeout -k 5 "$1" bash -c "$2" > "$f" 2>&1 < /dev/null; code=$?; n=$(wc -c < "$f")
+if [ "$n" -le 30000 ]; then cat "$f"; rm -f "$f"
+else head -c 15000 "$f"; printf '\n\n[%s of %s bytes left out. All of it is in %s]\n\n' $((n - 30000)) "$n" "$f"; tail -c 15000 "$f"; fi
+printf '\n%s' "$code""#
+
+const RUN_BEHIND: str = r#"mkdir -p work; cd work || exit 1; f=$(mktemp) || exit 1
+setsid nohup bash -c "$1" > "$f" 2>&1 < /dev/null & echo "Process $! is running. Its output goes to $f""#
+
+const SHOW: str = r#"cd work 2>/dev/null; [ -d "$1" ] && { echo "$1 is a folder. It holds:" >&2; ls -A "$1" | head -100 >&2; exit 1; }
+[ -r "$1" ] || { echo "There is no file $1." >&2; exit 1; }
+[ -s "$1" ] || { echo "The file is empty."; exit 0; }
+LC_ALL=C grep -qP '\x00' "$1" && { echo "$1 is not a text file. Look at it with bash." >&2; exit 1; }
+awk -v a="$2" -v n="$3" 'NR >= a + n { more = 1; exit } NR >= a { line = sprintf("%6d\t%s", NR, substr($0, 1, 2000)); size += length(line) + 1; if (size > 60000) { more = 1; exit } print line; last = NR }
+END { if (more) printf "\n[There is more. Go on with offset %d.]\n", last + 1; else if (NR < a) printf "The file has %d lines.\n", NR }' "$1""#
+
+/// Puts what arrives in pieces into the file `$1`, keeping its permissions. `$2` says where in the row
+/// this piece is, and `$3` is the piece.
+const STORE: str = r#"cd work 2>/dev/null; part="$HOME/.muster/part-$MUSTER_TURN"; mkdir -p "$HOME/.muster"
+[ "${2%:*}" = first ] && : > "$part"
+printf %s "$3" | base64 -d >> "$part" || exit 1
+[ "${2#*:}" = last ] || exit 0
+mkdir -p "$(dirname "$1")" && cat "$part" > "$1"; code=$?; rm -f "$part"; exit $code"#
+
+const SEARCH: str = r#"cd work 2>/dev/null; set -- "$1" "${2:-.}" "$3" "$4"
+grep -rIE$4 --exclude-dir=.git --exclude-dir=node_modules ${3:+"--include=$3"} -e "$1" -- "$2" | cut -c1-500 | head -251 | awk 'NR == 251 { print "[There is more. Narrow the search.]"; exit } { sub(/^\.\//, ""); print }'
+code=${PIPESTATUS[0]}; [ "$code" = 2 ] && exit 2; exit 0"#
+
+const FIND: str = r#"cd work 2>/dev/null; cd "${2:-.}" || exit 1; n=0
+while IFS= read -r f; do f=${f#./}
+[[ $f == $1 || $f == ${1#\*\*/} ]] || continue
+n=$((n + 1)); [ $n -gt 300 ] && { echo "[There is more. Narrow the search.]"; break; }; echo "$f"
+done < <(find . \( -name .git -o -name node_modules \) -prune -o -type f -print); exit 0"#
+
+/// How much of a file goes along with one command.
+const PIECE: u64 = 60_000
+const MAX_PICTURE: u64 = 3_700_000
+/// How many calls run side by side.
+const AT_ONCE: i64 = 8
+
+/// What a tool gives back: blocks of content as JSON, and whether it failed.
+priv struct Given { content: str, failed: bool }
+
+priv fn words(text: str, failed: bool) -> Given { Given { content: "{\"type\":\"text\",\"text\":${std.json.encode(text)}}", failed } }
+
+/// The outcome of a script that prints its answer, or says on its error stream why there is none.
+priv fn outcome(r: Ran, none: str) -> Given {
+    if r.exit != 0 { return words(if r.errors.trim().len() > 0 { r.errors.trim() } else { "It did not work." }, true) }
+    words(if r.output.len() == 0 { none } else { r.output }, false)
+}
+
+/// A sandbox that several calls use at the same moment. Any of them may have to wake it.
+priv struct Bench {
+    lock: std.sync.Shared<std.sync.Mutex<Place>>,
+    turn: i64,
+}
+
+priv fn Bench.run(b: view Bench, move order: Order) -> Ran needs { Hands } fails { Adrift } {
+    order.env = [(TURN_MARK.clone(), "${b.turn}")]
+    let at: Place = std.sync.Shared.with_mutex(b.lock) { mut p => p.clone() }
+    try { Hands.run(at, order)? } catch {
+        Adrift.Asleep => {
+            let woken: Place = Hands.open(at.name)?
+            std.sync.Shared.with_mutex(b.lock) { mut p => p = woken.clone() }
+            Hands.run(woken, order)?
+        },
+        e => fail e,
+    }
+}
+
+priv fn Bench.fetch(b: view Bench, path: str) -> Vec<u8> needs { Hands } fails { Adrift } {
+    // Also wakes it, and settles what a path means that does not start at the top.
+    let r: Ran = b.run(script("cd work 2>/dev/null; [ -f \"$$1\" ] && readlink -f \"$$1\"", [path.clone()], 20_000))?
+    if r.exit != 0 { fail .Trouble { why: "There is no file $path." } }
+    let at: Place = std.sync.Shared.with_mutex(b.lock) { mut p => p.clone() }
+    let .Some(bytes) = Hands.get(at, r.output.trim())? else { fail .Trouble { why: "There is no file $path." } }
+    bytes
+}
+
+priv fn Bench.store(b: view Bench, path: str, text: str) needs { Hands } fails { Adrift } {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    loop {
+        let to: u64 = std.num.min<u64>(from + PIECE, bytes.len)
+        let place: str = "${if from == 0 { "first" } else { "more" }}:${if to == bytes.len { "last" } else { "more" }}"
+        let r: Ran = b.run(script(STORE, [path.clone(), place, std.enc.base64_str(bytes[from..to], .Standard)], 60_000))?
+        if r.exit != 0 { fail .Trouble { why: "The file could not be written: ${one_line(r.errors, 300)}" } }
+        if to == bytes.len { break }
+        from = to
+    }
+}
+
+priv fn picture_type(path: str) -> str {
+    let low: str = std.text.ascii_lower_str(path)
+    if low.ends_with(".png") { "image/png" } else if low.ends_with(".jpg") || low.ends_with(".jpeg") { "image/jpeg" } else if low.ends_with(".gif") { "image/gif" } else if low.ends_with(".webp") { "image/webp" } else { "" }
+}
+
+priv fn times_in(text: str, part: str) -> i64 {
+    let n: i64 = -1
+    for _ in text.split(part) { n += 1 }
+    n
+}
+
+priv fn Bench.use_tool(b: view Bench, tool: str, input: std.json.Cursor) -> Given needs { Hands } fails { Adrift, std.json.Bad } {
+    if tool == "bash" {
+        let command: str = input.field("command")?.as_str()?
+        if input.bool_or("run_in_background", false)? { return outcome(b.run(script(RUN_BEHIND, [command], 20_000))?, "It is running.") }
+        let ms: i64 = std.num.max<i64>(1_000, std.num.min<i64>(input.i64_or("timeout", 120_000)?, 600_000))
+        let r: Ran = b.run(script(RUN, ["${ms / 1_000}", command], ms + 20_000))?
+        // The script itself always ends well, so something ended it from outside.
+        if r.exit != 0 { return words("The command was cut off before it finished, perhaps because the sandbox stopped or ran out of memory.\n${r.output}${r.errors}".trim(), true) }
+        let cut: u64 = r.output.len()
+        while cut > 0 && r.output.byte(cut - 1) != '\n' { cut -= 1 }
+        let (code, said): (str, str) = (r.output[cut..].clone(), if cut > 0 { r.output[0..cut - 1].trim_end().clone() } else { "" })
+        if code == "0" { return words(if said.len() == 0 { "(Bash completed with no output)" } else { said }, false) }
+        return words("Exit code $code\n${if code == "124" { "It was stopped after ${ms / 1_000} seconds.\n" } else { "" }}$said", true)
+    }
+    if tool == "grep" {
+        let flags: str = "${if input.bool_or("ignore_case", false)? { "i" } else { "" }}${if input.bool_or("files_only", false)? { "l" } else { "n" }}"
+        return outcome(b.run(script(SEARCH, [input.field("pattern")?.as_str()?, input.str_or("path", "")?, input.str_or("glob", "")?, flags], 60_000))?, "Nothing matches.")
+    }
+    if tool == "glob" { return outcome(b.run(script(FIND, [input.field("pattern")?.as_str()?, input.str_or("path", "")?], 60_000))?, "There is no such file.") }
+    if tool != "read" && tool != "write" && tool != "edit" { return words("There is no tool called $tool.", true) }
+    let path: str = input.field("file_path")?.as_str()?
+    if tool == "read" {
+        let kind: str = picture_type(path)
+        if kind.len() > 0 {
+            let bytes: Vec<u8> = b.fetch(path)?
+            if bytes.len() > MAX_PICTURE { return words("The picture is too large to look at. Make a smaller copy with bash first.", true) }
+            return Given { content: "{\"type\":\"image\",\"mimeType\":\"$kind\",\"data\":\"${std.enc.base64_str(bytes, .Standard)}\"}", failed: false }
+        }
+        let from: i64 = std.num.max<i64>(1, input.i64_or("offset", 1)?)
+        return outcome(b.run(script(SHOW, [path, "$from", "${std.num.max<i64>(1, input.i64_or("limit", 2_000)?)}"], 60_000))?, "")
+    }
+    if tool == "write" { b.store(path, input.field("content")?.as_str()?)?; return words("Wrote $path.", false) }
+    let (old, new): (str, str) = (input.field("old_string")?.as_str()?, input.field("new_string")?.as_str()?)
+    if old.len() == 0 { return words("old_string is empty. Use write to make a file.", true) }
+    if old == new { return words("old_string and new_string are the same.", true) }
+    let text: str = std.bytes.to_str(b.fetch(path)?) catch { _ => return words("$path is not a text file.", true) }
+    let times: i64 = times_in(text, old)
+    if times == 0 { return words("old_string is not in $path. Read the file again and match it exactly.", true) }
+    if times > 1 && !input.bool_or("replace_all", false)? { return words("old_string is in $path $times times. Give more of the text around it, or set replace_all.", true) }
+    b.store(path, std.text.replace(text, old, new))?
+    words("Changed $path.", false)
+}
+
+/// Answers one call.
+priv fn Bench.answer(b: view Bench, id: str, params: str) needs { Hands, std.sys.Stdio } {
+    let g: Given = try {
+        let p: std.json.Cursor = std.json.Cursor.new(params)
+        b.use_tool(p.field("name")?.as_str()?, p.field("arguments")?)?
+    } catch {
+        Adrift.Asleep => words("The sandbox went to sleep in the middle. Check where things stand, then go on.", true),
+        Adrift.Trouble { why } => words(why, true),
+        std.json.Bad { .. } => words("The input did not match the tool's schema.", true),
+    }
+    b.reply(id, "{\"content\":[${g.content}],\"isError\":${g.failed}}")
+}
+
+/// Answers the calls in `queue`, one after another.
+priv fn Bench.keep_answering(b: view Bench, queue: std.sync.Channel<(str, str)>) needs { Hands, std.sys.Stdio } {
+    loop {
+        let (id, params): (str, str) = try { std.sync.Channel.recv(queue)? } catch { std.sync.ChannelClosed {} => return }
+        b.answer(id, params)
+    }
+}
+
+/// Writes one message. They go out one at a time, whoever writes them.
+priv fn Bench.reply(b: view Bench, id: str, result: str) needs { std.sys.Stdio } {
+    let line: str = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}\n"
+    std.sync.Shared.with_mutex(b.lock) { mut _p => std.sys.Stdio.write_out(line) ?? () }
+}
+
+/// Ends the program as soon as its input ends. Claude Code has gone then, and nobody waits for what is
+/// still running.
+pub layer HangsUp: std.sys.Stdio needs { std.sys.Stdio, std.sys.Process } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n: u64 = std.sys.Stdio.read_in(mut into)?
+        if n == 0 { std.sys.Process.exit(0) }
+        n
+    }
+    ..
+}
+
+/// Answers until the input ends. Calls that can take long run side by side; changes to files take turns.
+pub fn serve_toolbox(note: ToolNote) needs { Hands, std.sys.Stdio, std.tasks.Tasks } {
+    let place: Place = Place { name: note.name.clone(), session: note.session.clone(), home: note.home.clone(), door: note.door.clone(), ends_ms: 0 }
+    let b: Bench = Bench { lock: std.sync.Shared.new_mutex<Place>(place), turn: note.turn }
+    let queue: std.sync.Channel<(str, str)> = std.sync.Channel.unbounded<(str, str)>()
+    let inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    scope {
+        let calls: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..AT_ONCE { calls.push_linear(fork { b.keep_answering(queue) }) }
+        loop {
+            let seen: u64 = inbox.len()
+            let n: u64 = std.sys.Stdio.read_in(mut inbox) catch { std.sys.IoError { .. } => 0 }
+            if n == 0 { break }
+            let from: u64 = 0
+            for i in seen..inbox.len() {
+                if inbox.byte(i) != '\n' { continue }
+                let line: str = inbox.to_str_range(from, i) ?? ""
+                from = i + 1
+                let (id, method, params, tool): (str, str, str, str) = try {
+                    let top: std.json.Cursor = std.json.Cursor.new(line)
+                    let p: Option<std.json.Cursor> = top.opt_field("params")?
+                    (if top.opt_field("id")? is .Some(x) { raw_text(x)? } else { "" }, top.str_or("method", "")?, if p is .Some(c) { raw_text(c)? } else { "{}" }, if p is .Some(c) { c.str_or("name", "")? } else { "" })
+                } catch { std.json.Bad { .. } => ("", "", "", "") }
+                if id.len() == 0 { continue }
+                if method == "tools/call" {
+                    if tool == "write" || tool == "edit" { b.answer(id, params) } else { let _ = std.sync.Channel.send(queue, (id.clone(), params.clone())) }
+                } else if method == "initialize" {
+                    let version: str = try { std.json.Cursor.new(params).str_or("protocolVersion", "2025-06-18")? } catch { std.json.Bad { .. } => "2025-06-18" }
+                    b.reply(id, "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"sandbox\",\"version\":\"0.1.0\"}}")
+                } else if method == "tools/list" { b.reply(id, "{\"tools\":${listed_tools(TOOLBOX, { _ => true })}}") }
+                else if method == "ping" { b.reply(id, "{}") }
+                else { b.reply(id, "{}") }
+            }
+            if from > 0 { inbox = std.bytes.Bytes.from_vec(inbox.view_range(from, inbox.len()).to_vec()) }
+        }
+        std.sync.Channel.close(queue)
+        Vec.drain_with(move calls) { move t => std.tasks.Task.cancel(move t) }
+    }
+    std.sync.Channel.release(move queue)
+    let Bench { lock, .. } = move b
+    std.sync.Shared.release_mutex(move lock)
+}

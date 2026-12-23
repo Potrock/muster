@@ -1,0 +1,240 @@
+/// The thread that talks to the server, so the window never waits for the network.
+///
+/// It takes a [[Job]] at a time from the window and sends back [[News]]. Between jobs it asks for
+/// the beat once a second and fetches the desk again when that has moved.
+namespace muster.app
+
+/// Something for the server, or for this Mac, to do.
+pub enum Job {
+    SignIn { address: str, key: str },
+    SignOut,
+    /// The thread on screen, or 0. The desk that comes back includes it.
+    Look { thread: i64 },
+    /// The page of the board on screen, or nothing.
+    See { view: Option<View> },
+    Find { text: str },
+    Do { deed: Deed },
+    /// Reads whether the Mac is in dark mode.
+    Appearance,
+}
+
+/// A page of the board: one topic, or a list of topics or tasks in `channel`, or in all of them.
+@derive(Eq, Show)
+pub struct View { pub channel: str = "", pub topic: i64 = 0, pub tasks: bool = false }
+
+/// What can be done on the board.
+pub enum Move {
+    Post { ask: muster.wire.NewTopic },
+    Reply { topic: i64, body: str },
+    /// An empty body removes the post.
+    Edit { post: i64, body: str },
+    React { post: i64, emoji: str },
+    Mark { topic: i64, mark: str },
+    Snooze { topic: i64, minutes: i64 },
+    /// An empty value takes the label off.
+    Label { topic: i64, key: str, value: str },
+    Task { task: i64, ask: muster.wire.TaskMove },
+    MarkChannel { channel: i64, mark: str },
+    Watch { ask: muster.wire.NewWatch },
+    Unwatch { watch: i64 },
+}
+
+pub enum Deed {
+    Board { what: Move },
+    Open { ask: muster.wire.NewThread },
+    Say { thread: i64, ask: muster.wire.Say },
+    Step { thread: i64, ask: muster.wire.TakeStep },
+    Snooze { thread: i64, minutes: i64 },
+    Mark { thread: i64, mark: str },
+    Decide { approval: i64, approve: bool, choice: i64 },
+    AddProject { ask: muster.wire.NewProject },
+    AddSchedule { ask: muster.wire.NewSchedule },
+    MarkSchedule { schedule: i64, mark: str },
+}
+
+pub enum News {
+    /// Nothing is remembered from last time, so ask.
+    Stranger { address: str },
+    /// `token` is what the keychain should hold so the next start is signed in already.
+    SignedIn { address: str, token: str },
+    SignedOut { why: str },
+    Fresh { desk: muster.wire.Desk },
+    Seen { view: View, board: muster.wire.Board },
+    Opened { thread: i64 },
+    Found { text: str, found: Vec<muster.wire.Found> },
+    /// The server turned the last deed down, or could not be reached to do it.
+    Refused { why: str, deed: Deed },
+    Offline { yes: bool },
+    Dark { yes: bool },
+}
+
+const DEFAULT_ADDRESS: str = "http://127.0.0.1:4242"
+const BEAT_NS: u64 = 1_000_000_000
+
+/// Who we are to the server. An empty token means signed out.
+struct Line { address: str, token: str = "", looking: i64 = 0, view: Option<View> = Option.None, beat: i64 = -1, offline: bool = false }
+
+priv fn Line.api(l: Line) -> muster.wire.Api.Client { muster.wire.Api.Client { base: l.address.clone() } }
+priv fn Line.pass(l: Line) -> str { "Bearer ${l.token}" }
+
+/// What went wrong, in words for the person, and whether the server answered at all.
+priv fn reason(e: http.ClientError) -> (u16, str) {
+    match e {
+        .Response { status, body, .. } => {
+            let text: str = std.bytes.to_str(body.view_of()) ?? ""
+            let why: str = (std.json.decode<http.ProblemDetails>(text) ?? http.ProblemDetails {}).detail
+            (status, if why.len() > 0 { why } else { "The server answered with an error ($status)." })
+        },
+        .Request { .. } => (0, "Could not reach the server. Check the connection and try again."),
+    }
+}
+
+/// `muster.example.com` and `https://muster.example.com/` both mean the same place.
+pub fn tidy_address(typed: str) -> str {
+    let t: str = (typed.trim().strip_suffix("/") ?? typed.trim().clone()).trim().clone()
+    if t.len() == 0 { return DEFAULT_ADDRESS }
+    if t.starts_with("http://") || t.starts_with("https://") { return t }
+    if t.starts_with("localhost") || t.starts_with("127.") { "http://$t" } else { "https://$t" }
+}
+
+/// Does one deed and returns the id of a thread it opened, or 0.
+priv fn perform(l: Line, deed: Deed) -> i64 needs { http.Call } fails { http.ClientError } {
+    let api: muster.wire.Api.Client = l.api()
+    let pass: str = l.pass()
+    match deed {
+        .Board { what } => match what {
+            .Post { ask } => { let _ = api.add_topic(pass, ask)? },
+            .Reply { topic, body } => { let _ = api.reply(topic, pass, muster.wire.Words { body: body.clone() })? },
+            .Edit { post, body } => api.edit_post(post, pass, muster.wire.Words { body: body.clone() })?,
+            .React { post, emoji } => api.react(post, pass, muster.wire.Words { body: emoji.clone() })?,
+            .Mark { topic, mark } => api.mark_topic(topic, mark, pass)?,
+            .Snooze { topic, minutes } => api.snooze_topic(topic, pass, muster.wire.Snooze { minutes })?,
+            .Label { topic, key, value } => api.label_topic(topic, pass, muster.wire.Label { key: key.clone(), value: value.clone() })?,
+            .Task { task, ask } => api.move_task(task, pass, ask)?,
+            .MarkChannel { channel, mark } => api.mark_channel(channel, mark, pass)?,
+            .Watch { ask } => { let _ = api.add_watch(pass, ask)? },
+            .Unwatch { watch } => api.drop_watch(watch, pass)?,
+        },
+        .Open { ask } => return api.open(pass, ask)?.id,
+        .Say { thread, ask } => api.say(thread, pass, ask)?,
+        .Step { thread, ask } => api.step(thread, pass, ask)?,
+        .Snooze { thread, minutes } => api.snooze(thread, pass, muster.wire.Snooze { minutes })?,
+        .Mark { thread, mark } => api.mark(thread, mark, pass)?,
+        .Decide { approval, approve, choice } => api.decide(approval, pass, muster.wire.Verdict { approve, choice })?,
+        .AddProject { ask } => { let _ = api.add_project(pass, ask)? },
+        .AddSchedule { ask } => { let _ = api.add_schedule(pass, ask)? },
+        .MarkSchedule { schedule, mark } => api.mark_schedule(schedule, mark, pass)?,
+    }
+    0
+}
+
+/// Fetches the desk if anything moved since the last one, or in any case when `anyway`.
+priv fn refresh(mut l: Line, anyway: bool) -> Vec<News> needs { http.Call } {
+    if l.token.len() == 0 { return [] }
+    try {
+        let api: muster.wire.Api.Client = l.api()
+        if !anyway && api.beat(l.pass())?.beat == l.beat { return back_online(mut l) }
+        let desk: muster.wire.Desk = api.desk(l.pass(), l.looking)?
+        l.beat = desk.beat
+        let out: Vec<News> = back_online(mut l)
+        out.push(.Fresh { desk })
+        if l.view is .Some(view) { out.push(.Seen { view: view.clone(), board: api.board(l.pass(), view.channel, view.topic, view.tasks)? }) }
+        out
+    } catch {
+        e => {
+            if reason(e).0 == 401 {
+                l.token = ""
+                return [.SignedOut { why: "Your session ended. Sign in again." }]
+            }
+            if l.offline { return [] }
+            l.offline = true
+            [.Offline { yes: true }]
+        },
+    }
+}
+
+priv fn back_online(mut l: Line) -> Vec<News> {
+    if !l.offline { return [] }
+    l.offline = false
+    [.Offline { yes: false }]
+}
+
+priv fn is_dark() -> bool needs { std.sys.Process } {
+    if !on_mac() { return false }
+    // The setting only exists while dark mode is on, so a failure to read it means light.
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/defaults")
+    std.sys.arg(mut cmd, "read")
+    std.sys.arg(mut cmd, "-g")
+    std.sys.arg(mut cmd, "AppleInterfaceStyle")
+    let out: std.sys.BytesOutput = std.sys.run_bytes(cmd, 256) catch { _ => return false }
+    (std.bytes.to_str(out.stdout.view_of()) ?? "").contains("Dark")
+}
+
+/// Handles one job and returns what the window should hear.
+priv fn handle(mut l: Line, job: Job) -> Vec<News> needs { http.Call, std.sys.Process } {
+    match job {
+        .Appearance => [.Dark { yes: is_dark() }],
+        .SignIn { address, key } => {
+            let to: str = tidy_address(address)
+            let made: muster.wire.Session = muster.wire.Api.Client { base: to.clone() }.sign_in(muster.wire.SignIn { key: key.trim().clone() }) catch {
+                e => return [.SignedOut { why: reason(e).1 }],
+            }
+            l = Line { address: to.clone(), token: made.token.clone() }
+                    let out: Vec<News> = [.SignedIn { address: to, token: made.token.clone() }]
+            add_all(mut out, refresh(mut l, true))
+            out
+        },
+        .SignOut => {
+            l.api().sign_out(l.pass()) ?? ()
+            l.token = ""
+            [.Stranger { address: l.address.clone() }]
+        },
+        .Look { thread } => { l.looking = thread; refresh(mut l, true) },
+        .See { view } => { l.view = view.clone(); refresh(mut l, true) },
+        .Find { text } => {
+            let got: muster.wire.Results = l.api().search(l.pass(), text) catch { _ => return [] }
+            [.Found { text: text.clone(), found: got.found.clone() }]
+        },
+        .Do { deed } => {
+            let made: i64 = perform(l, deed) catch {
+                e => {
+                    let out: Vec<News> = [.Refused { why: reason(e).1, deed: deed.clone() }]
+                    add_all(mut out, refresh(mut l, true))
+                    return out
+                },
+            }
+            let out: Vec<News> = []
+            if made > 0 && deed is .Open { .. } { l.looking = made; out.push(.Opened { thread: made }) }
+            add_all(mut out, refresh(mut l, true))
+            out
+        },
+    }
+}
+
+/// Runs until `jobs` closes. The bell wakes the window behind `host` after news has been queued.
+pub fn talk(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, host: u64, address: str, key: str, saved: Option<(str, str)>)
+    needs { http.Call, std.sys.Process, Bell }
+{
+    let l: Line = Line { address: DEFAULT_ADDRESS }
+    let first: Vec<News> = [.Dark { yes: is_dark() }]
+    if key.len() > 0 { add_all(mut first, handle(mut l, .SignIn { address: address.clone(), key: key.clone() })) }
+    else if saved is .Some(pair) {
+        l = Line { address: pair.0.clone(), token: pair.1.clone() }
+        first.push(.SignedIn { address: pair.0.clone(), token: pair.1.clone() })
+        add_all(mut first, refresh(mut l, true))
+    } else { first.push(.Stranger { address: if address.len() > 0 { address.clone() } else { DEFAULT_ADDRESS } }) }
+    tell(news, move first, host)
+    loop {
+        match jobs.recv_timeout(BEAT_NS) {
+            .Ok(job) => tell(news, handle(mut l, job), host),
+            .Err(.Timeout) => tell(news, refresh(mut l, l.offline), host),
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn tell(news: std.sync.Channel<News>, move list: Vec<News>, host: u64) needs { Bell } {
+    if list.len() == 0 { return }
+    std.Vec.drain_with<News>(move list) { move item => { let _ = news.send(move item) } }
+    let _ = Bell.ring(host, NEWS, 0, 0, 0)
+}

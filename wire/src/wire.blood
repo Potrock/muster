@@ -1,0 +1,354 @@
+/// The JSON that travels between the Muster server and the Mac app. Times are milliseconds since
+/// 1970. A field added here needs a default, so an older app can still read a newer server.
+namespace muster.wire
+
+@derive(Eq, Show, std.Json)
+pub struct Person {
+    pub id: i64,
+    pub handle: str,
+    pub name: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Project {
+    pub id: i64,
+    pub slug: str,
+    pub name: str,
+}
+
+/// One thread, as a list shows it.
+@derive(Eq, Show, std.Json)
+pub struct Card {
+    pub id: i64,
+    pub title: str,
+    pub project: i64,
+    pub owner: str,
+    /// Only the owner can see it.
+    pub private: bool,
+    /// `resting`, `queued`, `running`, `waiting` or `failed`.
+    pub status: str,
+    pub updated_ms: i64,
+    pub unread: bool,
+    pub follows: bool,
+    pub pinned: bool,
+    pub snoozed: bool,
+    /// The id of the [[Agent]] it belongs to.
+    pub agent: str = "",
+}
+
+/// A numbered suggestion at the end of an agent's turn.
+@derive(Eq, Show, std.Json)
+pub struct Step {
+    pub position: i64,
+    pub label: str,
+    pub prompt: str,
+    pub recommended: bool,
+}
+
+/// Something an agent wants to do, waiting for a yes or a no.
+@derive(Eq, Show, std.Json)
+pub struct Approval {
+    pub id: i64,
+    pub title: str,
+    pub detail: str,
+    /// Whether the agent wants to do something on its own machine, rather than send something out.
+    pub permission: bool = false,
+    /// The answers to choose from, when it is a question. Then `permission` is true and `detail` says nothing new.
+    pub choices: Vec<str> = [],
+}
+
+/// A thread that needs this member, with enough to answer it from the inbox.
+@derive(Eq, Show, std.Json)
+pub struct Item {
+    pub thread: i64,
+    /// The agent's latest report, question or failure.
+    pub word: str,
+    pub turn: i64,
+    pub steps: Vec<Step>,
+    pub approvals: Vec<Approval>,
+}
+
+/// One line of a thread's log. What `amount` and `detail` hold depends on `kind`.
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    pub id: i64,
+    pub kind: str,
+    pub who: str,
+    pub body: str,
+    pub detail: str,
+    pub amount: i64,
+    pub at_ms: i64,
+}
+
+/// One thread in full.
+@derive(Eq, Show, std.Json)
+pub struct Thread {
+    pub id: i64,
+    pub turn: i64,
+    pub entries: Vec<Entry>,
+    pub steps: Vec<Step>,
+    pub approvals: Vec<Approval>,
+    /// When the turn under way started, or 0.
+    pub since_ms: i64,
+    /// What the agent is doing right now, or empty.
+    pub doing: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Schedule {
+    pub id: i64,
+    pub title: str,
+    pub prompt: str,
+    pub project: i64,
+    pub owner: str,
+    pub every_min: i64,
+    pub next_ms: i64,
+    pub enabled: bool,
+    pub agent: str = "",
+}
+
+/// Someone a thread can be given to.
+@derive(Eq, Show, std.Json)
+pub struct Agent {
+    pub id: str,
+    pub name: str,
+}
+
+// ---- the board ----
+
+@derive(Eq, Show, std.Json)
+pub struct Channel {
+    pub id: i64,
+    /// Like `web/errors`.
+    pub path: str,
+    /// Where the agents that are called in here work.
+    pub project: i64,
+    pub topics: i64,
+    pub unread: bool,
+    pub follows: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Label { pub key: str, pub value: str }
+
+/// A task that another one waits for.
+@derive(Eq, Show, std.Json)
+pub struct Need { pub id: i64, pub title: str, pub state: str }
+
+/// What makes a topic a task.
+@derive(Eq, Show, std.Json)
+pub struct Task {
+    /// `waiting` for other tasks, `ready` to be taken, `claimed`, `blocked` until a person answers,
+    /// `completed`, `failed` or `canceled`.
+    pub state: str,
+    pub owner: str,
+    /// Who it is meant for: the id of an [[Agent]], or a member's name. Both empty when it is for anyone.
+    pub for_agent: str,
+    pub for_name: str,
+    /// Who has it: a member, and the agent that works for them, if any.
+    pub holder: str,
+    pub holder_agent: str,
+    /// The thread that agent works in, or 0.
+    pub thread: i64,
+    /// The question it is held for, or how it ended.
+    pub note: str,
+    pub needs: Vec<Need>,
+}
+
+/// A topic on the board, as a list shows it.
+@derive(Eq, Show, std.Json)
+pub struct Topic {
+    pub id: i64,
+    pub channel: str,
+    pub who: str,
+    /// The agent that wrote it for `who`, or empty.
+    pub agent: str,
+    pub body: str,
+    pub at_ms: i64,
+    pub updated_ms: i64,
+    pub replies: i64,
+    pub labels: Vec<Label>,
+    /// Empty when it is no task.
+    pub task: Vec<Task>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Reaction { pub emoji: str, pub count: i64, pub mine: bool }
+
+@derive(Eq, Show, std.Json)
+pub struct Post {
+    pub id: i64,
+    pub who: str,
+    pub agent: str,
+    /// The thread the agent wrote it in, or 0.
+    pub thread: i64,
+    pub body: str,
+    pub at_ms: i64,
+    pub edited: bool,
+    pub removed: bool,
+    /// Whether this member can change it.
+    pub mine: bool,
+    pub reactions: Vec<Reaction>,
+}
+
+/// One topic in full.
+@derive(Eq, Show, std.Json)
+pub struct OpenTopic {
+    pub topic: Topic,
+    pub follows: bool,
+    pub posts: Vec<Post>,
+    /// What happened besides posts. `detail` is the agent that did it, and `amount` the last post before it.
+    pub events: Vec<Entry>,
+}
+
+/// An agent that looks at every new topic in a channel, or under one when `path` ends in `/`.
+@derive(Eq, Show, std.Json)
+pub struct Watch { pub id: i64, pub path: str, pub agent: str, pub owner: str, pub prompt: str }
+
+/// A page of the board.
+@derive(Eq, Show, std.Json)
+pub struct Board {
+    pub topics: Vec<Topic>,
+    pub open: Vec<OpenTopic>,
+    pub watches: Vec<Watch>,
+}
+
+/// A topic that wants something from this member.
+@derive(Eq, Show, std.Json)
+pub struct BoardItem {
+    /// `blocked` when a task of theirs is held for an answer, `yours` when one is theirs to do, or `news`.
+    pub why: str,
+    pub topic: Topic,
+    /// The last thing posted there.
+    pub word: str,
+    /// Who posted it, and the agent that did so for them, if any.
+    pub who: str,
+    pub agent: str,
+}
+
+/// Everything the app draws, in one answer.
+@derive(Eq, Show, std.Json)
+pub struct Desk {
+    pub beat: i64,
+    pub now_ms: i64,
+    pub me: Person,
+    pub projects: Vec<Project>,
+    pub cards: Vec<Card>,
+    pub inbox: Vec<Item>,
+    pub schedules: Vec<Schedule>,
+    /// The open thread. Empty when none was asked for, or it is gone or private.
+    pub thread: Vec<Thread>,
+    /// The agents this server has, the usual one first.
+    pub agents: Vec<Agent> = [],
+    pub channels: Vec<Channel> = [],
+    /// What waits on the board for this member.
+    pub board: Vec<BoardItem> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Found {
+    pub thread: i64,
+    pub title: str,
+    pub who: str,
+    pub kind: str,
+    pub text: str,
+    pub at_ms: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Results { pub found: Vec<Found> }
+
+// ---- what the app sends ----
+
+@derive(Eq, Show, std.Json)
+pub struct SignIn { pub key: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Session {
+    pub token: str,
+    pub name: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NewThread {
+    pub project: i64,
+    pub prompt: str,
+    pub private: bool = false,
+    /// The id of an [[Agent]]. The usual one when empty.
+    pub agent: str = "",
+}
+
+/// The answer to anything that makes something new.
+@derive(Eq, Show, std.Json)
+pub struct Made { pub id: i64 }
+
+@derive(Eq, Show, std.Json)
+pub struct Say {
+    pub body: str,
+    /// Wakes the agent. Without it, the message is a note for the people in the thread.
+    pub to_agent: bool = true,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TakeStep {
+    pub turn: i64,
+    pub position: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Snooze { pub minutes: i64 }
+
+@derive(Eq, Show, std.Json)
+pub struct Verdict {
+    pub approve: bool,
+    pub reason: str = "",
+    /// Which of the approval's `choices`, counted from 0. Needed to approve one that has them.
+    pub choice: i64 = -1,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NewSchedule {
+    pub project: i64,
+    pub title: str,
+    pub prompt: str,
+    pub every_min: i64,
+    pub first_ms: i64 = 0,
+    pub agent: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NewProject {
+    pub slug: str,
+    pub name: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NewTopic {
+    pub channel: str,
+    pub body: str,
+    /// Where the channel's agents work, when it is a new one.
+    pub project: i64 = 0,
+    pub task: bool = false,
+    /// Who the task is for: the id of an [[Agent]], a member's handle, or anyone when empty.
+    pub whose: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Words { pub body: str }
+
+@derive(Eq, Show, std.Json)
+pub struct TaskMove {
+    /// `claim`, `complete`, `fail`, `block`, `release`, `cancel`, `reopen`, `assign` or `adopt`, which
+    /// makes a task of a topic.
+    pub action: str,
+    pub text: str = "",
+    /// For `assign` and `adopt`, as in [[NewTopic]].
+    pub whose: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NewWatch { pub path: str, pub agent: str, pub prompt: str }
+
+/// Goes up whenever anything changes, so the app knows when to ask for its [[Desk]] again.
+@derive(Eq, Show, std.Json)
+pub struct Beat { pub beat: i64 }

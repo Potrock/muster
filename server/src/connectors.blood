@@ -1,0 +1,107 @@
+/// Connectors: the ways out of the building. An agent may ask to use one by name. A person approves
+/// each use, and only then does Muster send it, with a credential the agent never sees.
+namespace muster
+
+/// One configured way out. `about` is all an agent learns about it.
+@derive(Eq)
+pub struct Connector {
+    pub name: str,
+    pub about: str,
+    pub url: str,
+    /// Sent as a bearer token when it is not empty.
+    pub token: str = "",
+}
+
+@derive(Eq, Show)
+pub struct Dispatch {
+    pub ok: bool,
+    pub answer: str,
+}
+
+pub shareable service Outside {
+    /// The connectors an agent may ask for, as `(name, about)`.
+    fn offered() -> Vec<(str, str)>;
+    /// Sends `title` and `body` through connector `name`, once. `once_key` lets the far side
+    /// recognise a repeat.
+    fn send(name: str, title: str, body: str, once_key: str) -> Dispatch;
+}
+
+@derive(std.Json)
+priv struct ConnectorEntry {
+    name: str,
+    about: str,
+    url: str,
+    token_env: str = "",
+}
+
+/// Reads the connector list: a JSON array of `{ name, about, url, token_env }`. Tokens come from the
+/// environment variables it names, so the file itself holds no secret.
+pub fn parse_connectors(text: str, private_network: bool) -> Vec<Connector> needs { std.sys.Env } fails { Refused } {
+    let entries: Vec<ConnectorEntry> = std.json.decode<Vec<ConnectorEntry>>(text) catch {
+        _ => fail Refused.Invalid { why: "The connector file must be a JSON array of objects with name, about, url and an optional token_env." },
+    }
+    let out: Vec<Connector> = []
+    for e in entries {
+        if !valid_handle(e.name) { fail .Invalid { why: "Connector names are lowercase letters, digits and dashes: ${e.name}" } }
+        if !e.url.starts_with("https://") && !(private_network && e.url.starts_with("http://")) {
+            fail .Invalid { why: "Connector ${e.name} needs an https:// address. For a service on your own network, set MUSTER_PRIVATE_NETWORK=1." }
+        }
+        let token: str = ""
+        if e.token_env.len() > 0 {
+            let .Some(found) = std.sys.Env.var(e.token_env) else {
+                fail .Invalid { why: "Connector ${e.name} needs the environment variable ${e.token_env}." }
+            }
+            token = found
+        }
+        out.push(Connector { name: e.name.clone(), about: e.about.clone(), url: e.url.clone(), token })
+    }
+    out
+}
+
+/// The JSON a connector receives. `text` carries everything, so a chat webhook works as it is.
+pub fn dispatch_body(title: str, body: str, once_key: str) -> str {
+    let t: str = std.json.encode(title)
+    let b: str = std.json.encode(body)
+    let whole: str = std.json.encode("$title\n\n$body")
+    let k: str = std.json.encode(once_key)
+    "{\"title\":$t,\"body\":$b,\"text\":$whole,\"id\":$k}"
+}
+
+/// Whether a request failed before any of it could have reached the other side.
+fn never_left(kind: http.RequestError) -> bool {
+    match kind {
+        .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .Connect { .. } | .Dns { .. } => true,
+        .Timeout { phase } => phase is .Connect,
+        _ => false,
+    }
+}
+
+/// Posts JSON to each connector's address. Nothing here retries: a repeat could send twice.
+pub layer Webhooks(move list: Vec<Connector>): Outside needs { http.Client } {
+    fn offered() -> Vec<(str, str)> {
+        [(c.name.clone(), c.about.clone()) for c in list]
+    }
+
+    fn send(name: str, title: str, body: str, once_key: str) -> Dispatch {
+        for c in list {
+            if c.name != name { continue }
+            return try {
+                let req: http.ClientRequest = http.ClientRequest.post(c.url)
+                    .with_header("idempotency-key", once_key)?
+                    .with_json_body(dispatch_body(title, body, once_key))
+                if c.token.len() > 0 { req = (move req).with_header("authorization", "Bearer ${c.token}")? }
+                let answer: http.ClientResponse = http.Client.execute(req)?
+                if answer.is_ok() {
+                    Dispatch { ok: true, answer: "Sent. $name answered ${answer.status}." }
+                } else {
+                    Dispatch { ok: false, answer: "$name refused it with status ${answer.status}." }
+                }
+            } catch {
+                http.ClientError.Request { kind, .. } if never_left(kind) => Dispatch { ok: false, answer: "Not sent. Muster could not reach $name." },
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => Dispatch { ok: false, answer: "$name did not answer. It may or may not have received this, so check before sending it again." },
+                _ => Dispatch { ok: false, answer: "Not sent. The token for $name has characters a header cannot carry." },
+            }
+        }
+        Dispatch { ok: false, answer: "There is no connector called $name." }
+    }
+}

@@ -1,0 +1,235 @@
+/// Sandboxes: a machine of its own for each thread, somewhere else, where its commands run and its
+/// files live. The agents themselves and everything secret stay on Muster's server, which only sends
+/// a sandbox what to do. [[Hands]] is all that the rest of Muster knows about whoever runs them.
+namespace muster
+
+/// A sandbox that is awake.
+@derive(Eq, Show)
+pub struct Place {
+    /// What it is called for good. The rest changes each time it wakes.
+    pub name: str,
+    pub session: str,
+    /// The folder everything lives under.
+    pub home: str,
+    /// Where [[HELPER_PORT]] is reached from outside.
+    pub door: str,
+    /// When it goes to sleep, unless [[Hands.stay]] is called.
+    pub ends_ms: i64,
+}
+
+/// A program to run in a sandbox.
+pub struct Order {
+    pub args: Vec<str>,
+    pub env: Vec<(str, str)> = [],
+    /// How long it may take.
+    pub wait_ms: i64 = 60_000,
+}
+
+@derive(Eq, Show)
+pub struct Ran {
+    pub output: str,
+    pub errors: str,
+    pub exit: i64,
+}
+
+/// Why a sandbox could not do something.
+@derive(Eq, Show)
+pub enum Adrift {
+    /// It is asleep, so nothing has happened. [[Hands.open]] wakes it.
+    Asleep,
+    Trouble { why: str },
+}
+
+/// The one port a sandbox opens: the Codex helper listens on it, and wants a key.
+pub const HELPER_PORT: i64 = 4600
+
+pub shareable service Hands default Hands.Off {
+    /// Wakes the sandbox called `name` with the files it had, or makes it.
+    fn open(name: str) -> Place fails { Adrift };
+    /// Runs a program to its end.
+    fn run(place: Place, order: Order) -> Ran fails { Adrift };
+    /// Unpacks a compressed tar archive into its home.
+    fn put(place: Place, archive: Vec<u8>) fails { Adrift };
+    /// A file, or nothing when it is not there.
+    fn get(place: Place, path: str) -> Option<Vec<u8>> fails { Adrift };
+    /// Keeps it awake for `ms` more, and returns when it will go to sleep.
+    fn stay(place: Place, ms: i64) -> i64 fails { Adrift };
+}
+
+/// No sandboxes: agents work on the server's own machine.
+pub layer Hands.Off: Hands {
+    fn open(name: str) -> Place fails { Adrift } { fail .Trouble { why: "Sandboxes are not set up." } }
+    fn run(place: Place, order: Order) -> Ran fails { Adrift } { fail .Trouble { why: "Sandboxes are not set up." } }
+    fn put(place: Place, archive: Vec<u8>) fails { Adrift } { fail .Trouble { why: "Sandboxes are not set up." } }
+    fn get(place: Place, path: str) -> Option<Vec<u8>> fails { Adrift } { fail .Trouble { why: "Sandboxes are not set up." } }
+    fn stay(place: Place, ms: i64) -> i64 fails { Adrift } { fail .Trouble { why: "Sandboxes are not set up." } }
+}
+
+/// Runs a program in `place`, waking it first if it has gone to sleep.
+pub fn run_awake(mut place: Place, order: Order) -> Ran needs { Hands } fails { Adrift } {
+    try { Hands.run(place, order)? } catch {
+        Adrift.Asleep => { place = Hands.open(place.name)?; Hands.run(place, order)? },
+        e => fail e,
+    }
+}
+
+/// A shell script to run in a sandbox, with `args` as `$1` and on.
+pub fn script(text: str, args: [str], wait_ms: i64) -> Order {
+    let all: Vec<str> = ["bash", "-c", text.clone(), "muster"]
+    for a in args { all.push(a.clone()) }
+    Order { args: all, wait_ms }
+}
+
+// ---- Vercel ----
+
+/// How to reach Vercel, and on whose account.
+@derive(Eq, std.Json)
+pub struct VercelAccount {
+    pub url: str = "https://api.vercel.com",
+    pub token: str,
+    pub team: str,
+    pub project: str,
+    /// Processors per sandbox. Each comes with 2 GB of memory.
+    pub cpus: i64 = 2,
+}
+
+/// How long a sandbox is awake to begin with. It is kept awake while its agent works, so this is also
+/// about how long it waits afterwards.
+const AWAKE_MS: i64 = 600_000
+/// How long the files of a sandbox nobody uses are kept.
+const KEEP_MS: i64 = 2_592_000_000
+/// How long to wait for one that is just going to sleep.
+const TURN_AROUND_MS: i64 = 90_000
+const MAX_FETCHED: u64 = 268_435_456
+
+priv fn adrift(why: str) -> Adrift { Adrift.Trouble { why: why.clone() } }
+
+/// What an answer that is not a success means.
+priv fn refusal(status: u16, body: str) -> Adrift {
+    let (code, message): (str, str) = try {
+        let e: std.json.Cursor = std.json.Cursor.new(body).field("error")?
+        (e.str_or("code", "")?, e.str_or("message", "")?)
+    } catch { std.json.Bad { .. } => ("", "") }
+    if status == 410 && code != "snapshot_not_found" || code == "sandbox_stopping" || code == "sandbox_snapshotting" { return .Asleep }
+    if status == 401 || status == 403 { return adrift("Vercel did not accept Muster's token for this team and project. It said: ${one_line(message, 300)}") }
+    if status == 402 { return adrift("Vercel wants a payment or a larger plan first. It said: ${one_line(message, 300)}") }
+    adrift("Vercel answered with status $status: ${one_line(if message.len() > 0 { message } else { body }, 300)}")
+}
+
+priv fn VercelAccount.send(v: VercelAccount, move req: http.ClientRequest, wait_ms: i64) -> http.ClientResponse needs { http.Client } fails { Adrift } {
+    let long: u64 = wait_ms.to_u64()
+    try {
+        http.Client.execute((move req).with_bearer(v.token)?.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: long, total_ms: long, idle_ms: long }).with_max_response_bytes(MAX_FETCHED))?
+    } catch {
+        http.ClientError.Request { kind, .. } if never_left(kind) => fail adrift("Muster could not reach Vercel."),
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail adrift("Muster lost contact with the sandbox. What it was doing may have finished, partly finished or not started."),
+        _ => fail adrift("Muster's Vercel token has characters a header cannot carry."),
+    }
+}
+
+/// `path` with who is asking. Nothing in it needs escaping: the settings are checked and names are Muster's own.
+priv fn VercelAccount.at(v: VercelAccount, path: str, more: str) -> str { "${v.url}$path?teamId=${v.team}$more" }
+
+priv fn body_text(r: http.ClientResponse) -> str { std.sys.decode_utf8_lossy(r.body) }
+
+/// The sandbox in an answer, or nothing while it is still starting.
+priv fn place_in(name: str, body: str) -> Option<Place> fails { Adrift } {
+    try {
+        let top: std.json.Cursor = std.json.Cursor.new(body)
+        let s: std.json.Cursor = top.field("session")?
+        let state: str = s.str_or("status", "")?
+        if state == "pending" { return .None }
+        if state != "running" { fail Adrift.Asleep }
+        let door: str = ""
+        if top.opt_field("routes")? is .Some(list) {
+            while list.next_elem()? is .Some(r) { if r.i64_or("port", 0)? == HELPER_PORT { door = r.str_or("url", "")? } }
+        }
+        .Some(Place { name: name.clone(), session: s.field("id")?.as_str()?, home: s.field("cwd")?.as_str()?, door, ends_ms: ends_of(s)? })
+    } catch { std.json.Bad { .. } => fail adrift("Vercel's answer was not one Muster understands."), Adrift.Asleep => fail Adrift.Asleep, Adrift.Trouble { why } => fail adrift(why) }
+}
+
+priv fn ends_of(session: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    let began: i64 = session.opt_i64("startedAt")? ?? session.i64_or("createdAt", 0)?
+    began + session.i64_or("timeout", 0)?
+}
+
+/// What a finished command printed. Each line of the answer is one piece.
+priv fn ran_in(body: str) -> Ran fails { Adrift } {
+    let done: Option<i64> = .None
+    let (output, errors): (str, str) = ("", "")
+    try {
+        for line in body.split("\n") {
+            if line.trim().len() == 0 { continue }
+            let c: std.json.Cursor = std.json.Cursor.new(line)
+            if c.opt_field("command")? is .Some(cmd) { done = cmd.opt_i64("exitCode")?; continue }
+            let stream: str = c.str_or("stream", "")?
+            if stream == "stdout" { output.push(c.str_or("data", "")?) }
+            else if stream == "stderr" { errors.push(c.str_or("data", "")?) }
+            else if stream == "error" { fail adrift("The sandbox stopped in the middle: ${one_line(c.field("data")?.str_or("message", "")?, 300)}") }
+        }
+    } catch { std.json.Bad { .. } => fail adrift("Vercel's answer was not one Muster understands."), Adrift.Asleep => fail Adrift.Asleep, Adrift.Trouble { why } => fail adrift(why) }
+    let .Some(exit) = done else { fail adrift("Muster lost contact with the sandbox. The command may have finished, partly finished or not started.") }
+    Ran { output, errors, exit }
+}
+
+/// Sandboxes on Vercel. They keep their files while they sleep.
+pub layer Vercel(move v: VercelAccount): Hands needs { http.Client, std.sys.Clock } {
+    fn open(name: str) -> Place fails { Adrift } {
+        let until: i64 = now_ms() + TURN_AROUND_MS
+        let last: Adrift = adrift("The sandbox did not wake in time.")
+        while now_ms() < until {
+            let r: http.ClientResponse = v.send(http.ClientRequest.get(v.at("/v2/sandboxes/$name", "&projectId=${v.project}&resume=true")), 60_000)?
+            if r.status == 404 {
+                let made: str = "{\"projectId\":${std.json.encode(v.project)},\"name\":${std.json.encode(name)},\"persistent\":true,\"timeout\":$AWAKE_MS,\"resources\":{\"vcpus\":${v.cpus}},\"ports\":[$HELPER_PORT],\"snapshotExpiration\":$KEEP_MS,\"keepLastSnapshots\":{\"count\":1},\"tags\":{\"made-by\":\"muster\"}}"
+                r = v.send(http.ClientRequest.post(v.at("/v3/sandboxes", "")).with_json_body(made), 60_000)?
+                // Somebody else made it a moment ago.
+                if r.status == 409 { std.sys.Clock.sleep(std.time.millis(500)); continue }
+            }
+            let text: str = body_text(r)
+            if r.is_ok() {
+                let found: Option<Place> = try { place_in(name, text)? } catch { Adrift.Asleep => .None, e => fail e }
+                if found is .Some(p) { return p }
+            } else if r.status == 410 && text.contains("snapshot_not_found") {
+                // Its files have been thrown away, so there is nothing to wake.
+                let gone: http.ClientResponse = v.send(http.ClientRequest.delete(v.at("/v2/sandboxes/$name", "&projectId=${v.project}")), 60_000)?
+                if !gone.is_ok() && gone.status != 404 { fail refusal(gone.status, body_text(gone)) }
+            } else {
+                let why: Adrift = refusal(r.status, text)
+                if !(why is .Asleep) && r.status != 429 && r.status < 500 { fail why }
+                if !(why is .Asleep) { last = why }
+            }
+            std.sys.Clock.sleep(std.time.millis(1_000))
+        }
+        fail last
+    }
+
+    fn run(place: Place, order: Order) -> Ran fails { Adrift } {
+        let env: Vec<str> = [ "${std.json.encode(k)}:${std.json.encode(x)}" for (k, x) in order.env]
+        let args: Vec<str> = order.args[1..order.args.len()].to_vec()
+        let body: str = "{\"command\":${std.json.encode(order.args[0])},\"args\":${std.json.encode(args)},\"cwd\":${std.json.encode(place.home)},\"env\":{${std.text.join(env, ",")}},\"wait\":true,\"logs\":true,\"timeout\":${order.wait_ms}}"
+        let r: http.ClientResponse = v.send(http.ClientRequest.post(v.at("/v2/sandboxes/sessions/${place.session}/cmd", "")).with_json_body(body), order.wait_ms + 30_000)?
+        if !r.is_ok() { fail refusal(r.status, body_text(r)) }
+        ran_in(body_text(r))?
+    }
+
+    fn put(place: Place, archive: Vec<u8>) fails { Adrift } {
+        let req: http.ClientRequest = http.ClientRequest.post(v.at("/v2/sandboxes/sessions/${place.session}/fs/write", "")).with_bytes_body(archive.clone())
+        req = (move req).with_header("content-type", "application/gzip") catch { _ => fail adrift("The archive could not be sent.") }
+        req = (move req).with_header("x-cwd", place.home) catch { _ => fail adrift("The archive could not be sent.") }
+        let r: http.ClientResponse = v.send(req, 600_000)?
+        if !r.is_ok() { fail refusal(r.status, body_text(r)) }
+    }
+
+    fn get(place: Place, path: str) -> Option<Vec<u8>> fails { Adrift } {
+        let r: http.ClientResponse = v.send(http.ClientRequest.post(v.at("/v2/sandboxes/sessions/${place.session}/fs/read", "")).with_json_body("{\"path\":${std.json.encode(path)}}"), 300_000)?
+        if r.status == 404 { return .None }
+        if !r.is_ok() { fail refusal(r.status, body_text(r)) }
+        .Some(r.body.clone())
+    }
+
+    fn stay(place: Place, ms: i64) -> i64 fails { Adrift } {
+        let r: http.ClientResponse = v.send(http.ClientRequest.post(v.at("/v2/sandboxes/sessions/${place.session}/extend-timeout", "")).with_json_body("{\"duration\":$ms}"), 15_000)?
+        if !r.is_ok() { fail refusal(r.status, body_text(r)) }
+        try { ends_of(std.json.Cursor.new(body_text(r)).field("session")?)? } catch { std.json.Bad { .. } => place.ends_ms + ms }
+    }
+}

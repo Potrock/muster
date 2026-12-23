@@ -1,0 +1,164 @@
+/// What turns promise, whichever agent works on them: they survive a restart, nothing is sent twice, and
+/// nothing leaves the building without a person's yes.
+namespace muster.tests
+
+/// One connector called `news` that always succeeds.
+layer News: muster.Outside {
+    fn offered() -> Vec<(str, str)> { [("news", "The company channel")] }
+    fn send(name: str, title: str, body: str, once_key: str) -> muster.Dispatch {
+        muster.Dispatch { ok: true, answer: "Sent $once_key" }
+    }
+}
+
+fn kinds(thread: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let events: Vec<muster.Event> = muster.thread_events(thread, 100)?
+    let names: Vec<str> = [e.kind.clone() for e in events]
+    std.text.join(names, " ")
+}
+
+const HELLO: str = "{\"connector\":\"news\",\"title\":\"Hello\",\"body\":\"World\"}"
+
+/// Takes up the next turn, whose agent calls one of Muster's tools and then finishes what it was doing.
+fn attend_calling(o: muster.Office, tool: str, input: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, muster.Outside, muster.Hands } fails { sql.Error, std.os.Errno } {
+    let .Some(turn) = muster.claim_turn()? else { return "no turn" }
+    let (answer, _): (str, bool) = muster.use_shared_tool(turn, tool, input)?
+    muster.attend(turn, o)?
+    answer
+}
+
+test "a turn that wraps up leaves its report and numbered next steps" {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
+        std.test.with_temp_dir("muster-turns") { root =>
+            let c: Crew = crew()?
+            set_stage(root)?
+            let t: i64 = asked_of_claude(c, "Look around")?
+            let _ = attend_calling(office(root, 60_000), "wrap_up", "{\"summary\":\"Found it\",\"next_steps\":[{\"label\":\"A\",\"prompt\":\"Do A\",\"recommended\":true},{\"label\":\"B\",\"prompt\":\"Do B\",\"recommended\":true}]}")?
+            assert last_event(t)?.kind == "finish" && last_event(t)?.body == "Found it"
+            let steps: Vec<muster.NextStep> = muster.next_steps(muster.thread_for(.Org, t)?)?
+            assert steps.len() == 2 && steps[0].recommended && !steps[1].recommended
+            assert muster.roster(c.ana, 0)?[0].unread
+        }?
+    }
+}
+
+test "a connector waits for a person, and an approval sends it once" {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
+        std.test.with_temp_dir("muster-turns") { root =>
+            let c: Crew = crew()?
+            set_stage(root)?
+            let t: i64 = asked_of_claude(c, "Tell them")?
+            assert attend_calling(office(root, 60_000), "use_connector", HELLO)?.contains("Nothing has been sent yet")
+            assert status_of(c.ana, t)? == "waiting" && kinds(t)? == "message request"
+            assert !attend_next(office(root, 60_000))?
+            // A restart while waiting leaves the question open.
+            assert muster.recover()? == 0
+            let open: Vec<muster.Approval> = muster.open_approvals(t)?
+            assert open.len() == 1 && open[0].title == "news: Hello" && open[0].detail == "World"
+            muster.decide(c.ben, open[0].id, true, "")?
+            let again: Option<()> = try muster.decide(c.ana, open[0].id, false, "")
+            assert again is .None
+            assert attend_next(office(root, 60_000))?
+            assert kinds(t)? == "message request approved sent finish"
+            assert std.sys.Fs.read_text("$root/prompts")?.contains("Sent muster-")
+        }?
+    }
+}
+
+test "a connector that was going out when Muster stopped is reported, never sent again" {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
+        std.test.with_temp_dir("muster-turns") { root =>
+            let c: Crew = crew()?
+            set_stage(root)?
+            let t: i64 = asked_of_claude(c, "Tell them")?
+            let _ = attend_calling(office(root, 60_000), "use_connector", HELLO)?
+            muster.decide(c.ana, muster.open_approvals(t)?[0].id, true, "")?
+            assert muster.claim_turn()? is .Some(_)
+            let _ = sql"UPDATE calls SET state = 'running' WHERE tool = 'use_connector'".exec()?
+            assert muster.recover()? == 1
+            assert attend_next(office(root, 60_000))?
+            assert kinds(t)? == "message request approved trouble-note finish"
+            assert std.sys.Fs.read_text("$root/prompts")?.contains("Muster restarted while this was running")
+        }?
+    }
+}
+
+test "a declined connector is never sent, and the agent hears why" {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
+        std.test.with_temp_dir("muster-turns") { root =>
+            let c: Crew = crew()?
+            set_stage(root)?
+            let t: i64 = asked_of_claude(c, "Tell them")?
+            let _ = attend_calling(office(root, 60_000), "use_connector", HELLO)?
+            muster.decide(c.ana, muster.open_approvals(t)?[0].id, false, "Not before Monday")?
+            assert attend_next(office(root, 60_000))?
+            assert kinds(t)? == "message request declined finish"
+            assert std.sys.Fs.read_text("$root/prompts")?.contains("Not before Monday")
+        }?
+    }
+}
+
+test "an unknown connector is refused without bothering anyone" {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
+        std.test.with_temp_dir("muster-turns") { root =>
+            let c: Crew = crew()?
+            set_stage(root)?
+            let t: i64 = asked_of_claude(c, "Pay them")?
+            assert attend_calling(office(root, 60_000), "use_connector", "{\"connector\":\"bank\",\"title\":\"Pay\",\"body\":\"All of it\"}")?.contains("no connector called bank")
+            assert muster.open_approvals(t)?.len() == 0 && kinds(t)? == "message lookup finish"
+        }?
+    }
+}
+
+test "stopping withdraws open requests, and the thread can go on afterwards" {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
+        std.test.with_temp_dir("muster-turns") { root =>
+            let c: Crew = crew()?
+            set_stage(root)?
+            let t: i64 = asked_of_claude(c, "Tell them")?
+            let _ = attend_calling(office(root, 60_000), "use_connector", HELLO)?
+            muster.request_stop(c.ben, t)?
+            assert muster.open_approvals(t)?.len() == 0
+            assert attend_next(office(root, 60_000))?
+            assert kinds(t)? == "message request stopped"
+            muster.say(c.ana, t, "start over", true)?
+            assert attend_next(office(root, 60_000))?
+            assert status_of(c.ana, t)? == "resting" && kinds(t)? == "message request stopped message finish"
+        }?
+    }
+}
+
+test "words the agent did not get to hear start another turn" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let t: i64 = asked_of_claude(c, "Look around")?
+        let .Some(turn) = muster.claim_turn()? else { assert false; return }
+        muster.say(c.ana, t, "One more thing", true)?
+        sql.tx_write(|mut tx: sql.Tx| -> () { muster.end_turn(tx, turn, muster.Ending { state: "done", status: "resting", kind: "finish", body: "Done." })? })?
+        assert kinds(t)? == "message message finish" && status_of(c.ana, t)? == "queued"
+        assert muster.claim_turn()? is .Some(_)
+    }
+}
+
+test "agents can nudge each other, but not out of a private thread and not forever" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, News } {
+        let c = crew()?
+        let open = opened(c, "open", false)?
+        let other = opened(c, "other", false)?
+        let secret = opened(c, "secret", true)?
+        assert nudged(open, other, 0)? == "handoff"
+        assert kinds(other)? == "message nudge"
+        assert nudged(secret, open, 0)? == "lookup"
+        assert kinds(open)? == "message"
+        assert nudged(open, secret, 0)? == "lookup"
+        assert kinds(secret)? == "message"
+        assert nudged(open, other, muster.MAX_HOPS)? == "lookup"
+        assert kinds(other)? == "message nudge"
+    }
+}
+
+/// What one nudge from thread `from` to thread `to` comes to.
+fn nudged(from: i64, to: i64, hops: i64) -> str needs { sql.Db, std.sys.Clock, muster.Outside } fails { sql.Error } {
+    let thread: muster.Thread = sql.query_one<muster.Thread>("SELECT ${muster.THREAD_COLUMNS} WHERE t.id = ?", [sql.int(from)])?
+    let call: muster.Call = muster.Call { id: 1, turn_id: 1, thread_id: from, call_key: "k", tool: "nudge_thread", input: "{\"thread_id\":$to,\"message\":\"heads up\"}", state: "running", approved: false, failed: false, output: "" }
+    muster.perform(muster.Desk { thread, hops }, call)?.kind
+}

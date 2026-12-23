@@ -1,0 +1,440 @@
+/// Tables, and the row types the rest of the package reads out of them.
+namespace muster
+
+pub const SCHEMA_1: str = """
+CREATE TABLE members (
+    id INTEGER PRIMARY KEY,
+    handle TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE sessions (
+    id_hash TEXT PRIMARY KEY,
+    member_id INTEGER NOT NULL REFERENCES members(id),
+    expires_ms INTEGER NOT NULL
+);
+CREATE TABLE projects (
+    id INTEGER PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL
+);
+CREATE TABLE threads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    owner_id INTEGER NOT NULL REFERENCES members(id),
+    title TEXT NOT NULL,
+    audience TEXT NOT NULL CHECK (audience IN ('org', 'owner')),
+    status TEXT NOT NULL DEFAULT 'resting' CHECK (status IN ('resting', 'queued', 'running', 'waiting', 'failed')),
+    brief TEXT NOT NULL DEFAULT '',
+    attention_event INTEGER NOT NULL DEFAULT 0,
+    absorbed_event INTEGER NOT NULL DEFAULT 0,
+    last_turn INTEGER NOT NULL DEFAULT 0,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE INDEX threads_recent ON threads(updated_ms);
+CREATE TABLE participants (
+    thread_id INTEGER NOT NULL REFERENCES threads(id),
+    member_id INTEGER NOT NULL REFERENCES members(id),
+    read_event INTEGER NOT NULL DEFAULT 0,
+    snooze_until_ms INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (thread_id, member_id)
+);
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id INTEGER NOT NULL REFERENCES threads(id),
+    member_id INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    amount INTEGER NOT NULL DEFAULT 0,
+    at_ms INTEGER NOT NULL
+);
+CREATE INDEX events_by_thread ON events(thread_id, id);
+CREATE TABLE turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id INTEGER NOT NULL REFERENCES threads(id),
+    state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'waiting', 'done', 'failed', 'stopped')),
+    hops INTEGER NOT NULL DEFAULT 0,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    steps INTEGER NOT NULL DEFAULT 0,
+    stop_requested INTEGER NOT NULL DEFAULT 0,
+    not_before_ms INTEGER NOT NULL DEFAULT 0,
+    created_ms INTEGER NOT NULL,
+    started_ms INTEGER NOT NULL DEFAULT 0,
+    claimed_ms INTEGER NOT NULL DEFAULT 0,
+    worked_ms INTEGER NOT NULL DEFAULT 0,
+    ended_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX turns_by_state ON turns(state, not_before_ms);
+CREATE UNIQUE INDEX turns_one_active ON turns(thread_id) WHERE state IN ('queued', 'running', 'waiting');
+CREATE TABLE transcript (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id INTEGER NOT NULL REFERENCES threads(id),
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content TEXT NOT NULL
+);
+CREATE INDEX transcript_by_thread ON transcript(thread_id, id);
+CREATE TABLE calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    turn_id INTEGER NOT NULL REFERENCES turns(id),
+    thread_id INTEGER NOT NULL REFERENCES threads(id),
+    call_key TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    input TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('ready', 'running', 'held', 'done')),
+    approved INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    settled INTEGER NOT NULL DEFAULT 0,
+    output TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX calls_by_turn ON calls(turn_id, settled, id);
+CREATE TABLE approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    call_id INTEGER NOT NULL UNIQUE REFERENCES calls(id),
+    thread_id INTEGER NOT NULL REFERENCES threads(id),
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'approved', 'declined', 'withdrawn')),
+    decided_by INTEGER NOT NULL DEFAULT 0,
+    decided_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX approvals_by_thread ON approvals(thread_id, state);
+CREATE TABLE next_steps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id INTEGER NOT NULL REFERENCES threads(id),
+    turn_id INTEGER NOT NULL REFERENCES turns(id),
+    position INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    recommended INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX next_steps_by_turn ON next_steps(turn_id, position);
+CREATE TABLE automations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    owner_id INTEGER NOT NULL REFERENCES members(id),
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    every_min INTEGER NOT NULL CHECK (every_min >= 5),
+    enabled INTEGER NOT NULL DEFAULT 1,
+    next_ms INTEGER NOT NULL,
+    last_thread INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE pulse (id INTEGER PRIMARY KEY CHECK (id = 1), beat INTEGER NOT NULL);
+INSERT INTO pulse(id, beat) VALUES (1, 1);
+"""
+
+/// Threads and schedules belong to an agent, and one that runs as its own program keeps a
+/// conversation of its own.
+pub const SCHEMA_2: str = """
+ALTER TABLE threads ADD COLUMN agent TEXT NOT NULL DEFAULT 'muster';
+ALTER TABLE threads ADD COLUMN session TEXT NOT NULL DEFAULT '';
+ALTER TABLE automations ADD COLUMN agent TEXT NOT NULL DEFAULT 'muster';
+ALTER TABLE projects ADD COLUMN folder TEXT NOT NULL DEFAULT '';
+ALTER TABLE turns ADD COLUMN doing TEXT NOT NULL DEFAULT '';
+ALTER TABLE turns ADD COLUMN tools_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE turns ADD COLUMN child TEXT NOT NULL DEFAULT '';
+CREATE INDEX turns_by_tools ON turns(tools_hash) WHERE tools_hash != '';
+"""
+
+/// Questions with answers to choose from.
+const SCHEMA_3: str = """
+ALTER TABLE approvals ADD COLUMN choices TEXT NOT NULL DEFAULT '';
+ALTER TABLE approvals ADD COLUMN choice INTEGER NOT NULL DEFAULT -1;
+"""
+
+/// The board: channels of topics, some of which are tasks. A topic has the id of its first post.
+const SCHEMA_4: str = """
+CREATE TABLE crew (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE channels (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE channel_readers (
+    channel_id INTEGER NOT NULL REFERENCES channels(id),
+    member_id INTEGER NOT NULL REFERENCES members(id),
+    follows INTEGER NOT NULL DEFAULT 0,
+    read_event INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (channel_id, member_id)
+);
+CREATE TABLE topics (
+    id INTEGER PRIMARY KEY,
+    channel_id INTEGER NOT NULL REFERENCES channels(id),
+    replies INTEGER NOT NULL DEFAULT 0,
+    attention_event INTEGER NOT NULL DEFAULT 0,
+    updated_ms INTEGER NOT NULL
+);
+CREATE INDEX topics_by_channel ON topics(channel_id, updated_ms);
+CREATE TABLE posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic_id INTEGER NOT NULL,
+    member_id INTEGER NOT NULL REFERENCES members(id),
+    agent TEXT NOT NULL DEFAULT '',
+    thread_id INTEGER NOT NULL DEFAULT 0,
+    body TEXT NOT NULL,
+    once_key TEXT NOT NULL DEFAULT '',
+    created_ms INTEGER NOT NULL,
+    edited_ms INTEGER NOT NULL DEFAULT 0,
+    removed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX posts_by_topic ON posts(topic_id, id);
+CREATE UNIQUE INDEX posts_once ON posts(member_id, once_key) WHERE once_key != '';
+CREATE TABLE board_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic_id INTEGER NOT NULL REFERENCES topics(id),
+    post_id INTEGER NOT NULL DEFAULT 0,
+    member_id INTEGER NOT NULL DEFAULT 0,
+    agent TEXT NOT NULL DEFAULT '',
+    thread_id INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    at_ms INTEGER NOT NULL
+);
+CREATE INDEX board_events_by_topic ON board_events(topic_id, id);
+CREATE TABLE topic_readers (
+    topic_id INTEGER NOT NULL REFERENCES topics(id),
+    member_id INTEGER NOT NULL REFERENCES members(id),
+    follows INTEGER NOT NULL DEFAULT 1,
+    read_event INTEGER NOT NULL DEFAULT 0,
+    snooze_until_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (topic_id, member_id)
+);
+CREATE TABLE labels (
+    topic_id INTEGER NOT NULL REFERENCES topics(id),
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (topic_id, key)
+);
+CREATE TABLE reactions (
+    post_id INTEGER NOT NULL REFERENCES posts(id),
+    member_id INTEGER NOT NULL REFERENCES members(id),
+    agent TEXT NOT NULL DEFAULT '',
+    emoji TEXT NOT NULL,
+    PRIMARY KEY (post_id, member_id, agent, emoji)
+);
+CREATE TABLE tasks (
+    id INTEGER PRIMARY KEY REFERENCES topics(id),
+    owner_id INTEGER NOT NULL REFERENCES members(id),
+    owner_thread INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL CHECK (state IN ('waiting', 'ready', 'claimed', 'blocked', 'completed', 'failed', 'canceled')),
+    for_agent TEXT NOT NULL DEFAULT '',
+    for_member INTEGER NOT NULL DEFAULT 0,
+    holder_id INTEGER NOT NULL DEFAULT 0,
+    holder_agent TEXT NOT NULL DEFAULT '',
+    holder_thread INTEGER NOT NULL DEFAULT 0,
+    lease_ms INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    changed_ms INTEGER NOT NULL
+);
+CREATE INDEX tasks_by_state ON tasks(state, id);
+CREATE INDEX tasks_by_holder ON tasks(holder_thread) WHERE holder_thread != 0;
+CREATE TABLE needs (
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    need_id INTEGER NOT NULL REFERENCES tasks(id),
+    PRIMARY KEY (task_id, need_id)
+);
+CREATE INDEX needs_by_need ON needs(need_id);
+CREATE TABLE topic_threads (
+    topic_id INTEGER NOT NULL REFERENCES topics(id),
+    agent TEXT NOT NULL,
+    thread_id INTEGER NOT NULL UNIQUE REFERENCES threads(id),
+    PRIMARY KEY (topic_id, agent)
+);
+CREATE TABLE waits (
+    thread_id INTEGER NOT NULL REFERENCES threads(id),
+    topic_id INTEGER NOT NULL REFERENCES topics(id),
+    until TEXT NOT NULL CHECK (until IN ('reply', 'settled')),
+    deadline_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (thread_id, topic_id)
+);
+CREATE INDEX waits_by_topic ON waits(topic_id);
+CREATE TABLE watches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    owner_id INTEGER NOT NULL REFERENCES members(id),
+    prompt TEXT NOT NULL,
+    UNIQUE (path, agent)
+);
+CREATE TABLE timed_posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel TEXT NOT NULL,
+    topic_id INTEGER NOT NULL DEFAULT 0,
+    member_id INTEGER NOT NULL REFERENCES members(id),
+    agent TEXT NOT NULL DEFAULT '',
+    thread_id INTEGER NOT NULL DEFAULT 0,
+    body TEXT NOT NULL,
+    next_ms INTEGER NOT NULL,
+    every_min INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX timed_posts_due ON timed_posts(next_ms);
+"""
+
+/// Which sandbox belongs to a thread, and the last commit that both it and the project's repository have.
+const SCHEMA_5: str = """
+CREATE TABLE sandboxes (
+    thread_id INTEGER PRIMARY KEY REFERENCES threads(id),
+    name TEXT NOT NULL,
+    base TEXT NOT NULL DEFAULT ''
+);
+"""
+
+@derive(sql.Row, Eq, Show)
+pub struct Id { pub id: i64 }
+
+@derive(sql.Row, Eq, Show)
+pub struct Member {
+    pub id: i64,
+    pub handle: str,
+    pub name: str,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Project {
+    pub id: i64,
+    pub slug: str,
+    pub name: str,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Thread {
+    pub id: i64,
+    pub project_id: i64,
+    pub project: str,
+    pub owner_id: i64,
+    pub owner: str,
+    pub title: str,
+    pub audience: str,
+    pub status: str,
+    pub attention_event: i64,
+    pub last_turn: i64,
+    pub updated_ms: i64,
+    pub agent: str,
+}
+
+/// One roster line: a thread plus what the member reading it has done with it.
+@derive(sql.Row, Eq, Show)
+pub struct Card {
+    pub id: i64,
+    pub project_id: i64,
+    pub title: str,
+    pub project: str,
+    pub owner: str,
+    pub audience: str,
+    pub status: str,
+    pub updated_ms: i64,
+    pub unread: bool,
+    pub follows: bool,
+    pub pinned: bool,
+    pub snoozed: bool,
+    pub agent: str,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Event {
+    pub id: i64,
+    pub thread_id: i64,
+    pub member_id: i64,
+    pub who: str,
+    pub kind: str,
+    pub body: str,
+    pub detail: str,
+    pub amount: i64,
+    pub at_ms: i64,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Hit {
+    pub thread_id: i64,
+    pub title: str,
+    pub who: str,
+    pub kind: str,
+    pub body: str,
+    pub at_ms: i64,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Turn {
+    pub id: i64,
+    pub thread_id: i64,
+    pub state: str,
+    pub hops: i64,
+    pub steps: i64,
+    pub stop_requested: bool,
+    pub claimed_ms: i64,
+    pub worked_ms: i64,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Call {
+    pub id: i64,
+    pub turn_id: i64,
+    pub thread_id: i64,
+    pub call_key: str,
+    pub tool: str,
+    pub input: str,
+    pub state: str,
+    pub approved: bool,
+    pub failed: bool,
+    pub output: str,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Approval {
+    pub id: i64,
+    pub call_id: i64,
+    pub thread_id: i64,
+    pub title: str,
+    pub detail: str,
+    /// Whether this lets the agent do something, rather than sends something out.
+    pub permission: bool,
+    /// The answers to choose from, as a JSON list, or empty when it takes a yes or a no.
+    pub choices: str,
+}
+
+/// The answers an approval offers.
+pub fn Approval.offers(a: Approval) -> Vec<str> { if a.choices.len() == 0 { [] } else { (try std.json.decode<Vec<str>>(a.choices)).ok() ?? [] } }
+
+@derive(sql.Row, Eq, Show)
+pub struct NextStep {
+    pub position: i64,
+    pub label: str,
+    pub prompt: str,
+    pub recommended: bool,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Automation {
+    pub id: i64,
+    pub project_id: i64,
+    pub project: str,
+    pub owner_id: i64,
+    pub owner: str,
+    pub title: str,
+    pub prompt: str,
+    pub every_min: i64,
+    pub enabled: bool,
+    pub next_ms: i64,
+    pub last_thread: i64,
+    pub agent: str,
+}
+
+/// Makes the event logs append-only for every writer. `sql.migrate` refuses trigger bodies, so this
+/// runs as a script after it.
+const GUARDS: str = """
+CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS board_events_no_update BEFORE UPDATE ON board_events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS board_events_no_delete BEFORE DELETE ON board_events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+"""
+
+/// Brings the open database up to the current schema.
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate([sql.Migration { version: 1, name: "first", up: SCHEMA_1 }, sql.Migration { version: 2, name: "agents", up: SCHEMA_2 }, sql.Migration { version: 3, name: "choices", up: SCHEMA_3 }, sql.Migration { version: 4, name: "board", up: SCHEMA_4 }, sql.Migration { version: 5, name: "sandboxes", up: SCHEMA_5 }])?
+    sql.exec_script(GUARDS)?
+}

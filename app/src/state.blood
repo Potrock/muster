@@ -1,0 +1,626 @@
+/// Everything the window knows, and what each action does to it.
+namespace muster.app
+
+@derive(Copy, Eq, Show)
+pub enum Page { SignIn, Inbox, Thread, New, Search, Schedules, Board, Topic, Tasks }
+
+@derive(Copy, Eq, Show)
+pub enum Scope { Yours, Everyone, Snoozed }
+
+/// The forms' single-line boxes.
+@derive(Copy, Eq, Show)
+pub enum Box { Address, Key, Find, Title, ProjectName, ChannelName, LabelText, WatchPrompt }
+
+pub enum Msg {
+    Go(Page),
+    Open(i64),
+    Show(Scope),
+    /// Shows one project's threads. 0 shows them all.
+    Filter(i64),
+    /// Moves to the thread after (1) or before (-1) this one.
+    Move(i64),
+    Pick(i64),
+    Type(Stroke),
+    Fill(Box, str),
+    Send,
+    Focus,
+    Escape,
+    /// Takes the next step with this number on the selected or open thread.
+    Step(i64),
+    Mark(i64, str),
+    Decide(i64, bool),
+    /// Which of an approval's answers, counted from 0.
+    Choose(i64, i64),
+    SnoozeMenu(i64),
+    Snooze(i64, i64),
+    ToAgent(bool),
+    Unfold(i64),
+    ChooseProject(i64),
+    Private(bool),
+    ChooseAgent(str),
+    Every(i64),
+    ScheduleForm(bool),
+    MarkSchedule(i64, str),
+    ProjectForm(bool),
+    AddProject,
+    CopyText(str),
+    /// Shows a channel of the board, or everything under one when it ends in `/`, or all of them when empty.
+    Channel(str),
+    OpenTopic(i64),
+    /// Does something on the board as it is.
+    Act(Move),
+    /// Whether what is being written becomes a task, and who it is for.
+    AsTask(bool),
+    Whose(str),
+    /// Writes an agent's name into the message, which calls it in.
+    CallIn(str),
+    /// Shows what can be done with a post.
+    PostMenu(i64),
+    EditPost(i64, str),
+    ChannelForm(bool),
+    AddChannel,
+    LabelForm(bool),
+    AddLabel,
+    Assigning(bool),
+    WatchForm(bool),
+    AddWatch,
+    SignIn,
+    SignOut,
+    Heard(News),
+    Window(ui.WindowInfo),
+    Dismiss,
+    Tick,
+}
+
+pub struct State {
+    pub page: Page = .SignIn,
+    /// Until the first answer from the network thread there is nothing true to show.
+    pub starting: bool = true,
+    pub signing_in: bool = false,
+    pub desk: muster.wire.Desk = nothing(),
+    pub scope: Scope = .Yours,
+    pub project: i64 = 0,
+    /// The inbox as it was last listed.
+    pub order: Vec<i64> = [],
+    /// The thread selected in the inbox.
+    pub picked: i64 = 0,
+    /// The thread that is open, and what is known of it.
+    pub open: i64 = 0,
+    pub thread: Option<muster.wire.Thread> = .None,
+    pub unfolded: Vec<i64> = [],
+    pub draft: Draft = Draft.new(""),
+    /// Unsent words for threads other than the one being written to. 0 is the new thread.
+    pub kept: Vec<(i64, str)> = [],
+    pub writing_to: i64 = 0,
+    pub to_agent: bool = true,
+    pub into: i64 = 0,
+    pub private: bool = false,
+    /// Who new threads and schedules go to. The server's usual agent when empty.
+    pub agent: str = "",
+    pub snoozing: i64 = 0,
+    pub address: str = "",
+    pub key: str = "",
+    pub find: str = "",
+    pub found: Vec<muster.wire.Found> = [],
+    pub found_for: str = "",
+    pub schedule_form: bool = false,
+    pub title: str = "",
+    pub every: i64 = 1440,
+    pub project_form: bool = false,
+    pub project_name: str = "",
+    /// The channel on screen, as in [[Msg.Channel]], and the topic that is open.
+    pub channel: str = "",
+    pub topic: i64 = 0,
+    /// What is known of the page of the board on screen.
+    pub board: Option<muster.wire.Board> = .None,
+    /// Where Escape leads from a topic.
+    pub back: Page = .Board,
+    pub as_task: bool = false,
+    pub whose: str = "",
+    pub post_menu: i64 = 0,
+    /// The post being rewritten, or 0.
+    pub editing: i64 = 0,
+    pub channel_form: bool = false,
+    pub channel_name: str = "",
+    pub label_form: bool = false,
+    pub label_text: str = "",
+    pub assigning: bool = false,
+    pub watch_form: bool = false,
+    pub watch_prompt: str = "",
+    /// Something that went wrong, shown until it is read.
+    pub notice: str = "",
+    pub offline: bool = false,
+    pub dark: bool = false,
+    pub active: bool = true,
+    /// Move the keyboard to the composer once the thread just started is there to show one.
+    pub keep_typing: bool = false,
+    /// The clock, as the server has it.
+    pub now_ms: i64 = 0,
+
+    // What the main loop does once the state has settled.
+    pub jobs: Vec<Job> = [],
+    pub wish: Wish = .Nothing,
+    /// What the keychain should hold from now on: a session, or nothing when it is empty.
+    pub keep: Option<str> = .None,
+    pub to_end: bool = false,
+    pub alerts: Vec<Alert> = [],
+}
+
+/// A notification for when the window is in the background. `topic` is set when it is about the board.
+@derive(Eq, Show)
+pub struct Alert { pub thread: i64, pub title: str, pub body: str, pub topic: i64 = 0 }
+
+pub fn nothing() -> muster.wire.Desk {
+    muster.wire.Desk { beat: -1, now_ms: 0, me: muster.wire.Person { id: 0, handle: "", name: "" }, projects: [], cards: [], inbox: [], schedules: [], thread: [] }
+}
+
+// ---- reading ----
+
+pub fn State.card(s: State, thread: i64) -> Option<muster.wire.Card> { s.desk.cards.find({ c => c.id == thread }) }
+pub fn State.item(s: State, thread: i64) -> Option<muster.wire.Item> { s.desk.inbox.find({ i => i.thread == thread }) }
+
+/// The threads in the sidebar, in the groups they are shown in.
+pub fn State.roster(s: State) -> Vec<(str, Vec<muster.wire.Card>)> {
+    let pinned: Vec<muster.wire.Card> = []
+    let needy: Vec<muster.wire.Card> = []
+    let working: Vec<muster.wire.Card> = []
+    let rest: Vec<muster.wire.Card> = []
+    for c in s.desk.cards {
+        if s.project != 0 && c.project != s.project { continue }
+        let shown: bool = match s.scope { .Yours => c.follows && !c.snoozed, .Everyone => true, .Snoozed => c.snoozed }
+        if !shown { continue }
+        if c.pinned { pinned.push(c.clone()) } else if needs_you(c) { needy.push(c.clone()) } else if busy(c) { working.push(c.clone()) } else { rest.push(c.clone()) }
+    }
+    [("Pinned", pinned), ("Needs you", needy), ("Working", working), ("Recent", rest)]
+}
+
+/// The threads waiting for this member, in the order the inbox lists them.
+pub fn State.waiting(s: State) -> Vec<muster.wire.Card> {
+    [c.clone() for c in s.queue() if s.project == 0 || c.project == s.project]
+}
+
+/// Every waiting thread: the ones already listed keep their places and new ones join at the end, so
+/// nothing moves under the pointer.
+priv fn State.queue(s: State) -> Vec<muster.wire.Card> {
+    let out: Vec<muster.wire.Card> = []
+    for id in s.order { if s.card(id) is .Some(c) && needs_you(c) { out.push(c) } }
+    for c in s.desk.cards { if needs_you(c) && !s.order.contains(c.id) { out.push(c.clone()) } }
+    out
+}
+
+/// Whether plain letters are shortcuts right now, rather than something being typed.
+pub fn State.keys_are_free(s: State) -> bool { !s.draft.focused && !s.project_form && (s.page == .Inbox || s.page == .Thread) }
+
+/// The thread that shortcuts and next steps act on.
+pub fn State.subject(s: State) -> i64 { if s.page == .Thread { s.open } else if s.page == .Inbox { s.picked } else { 0 } }
+
+/// The steps offered in `thread`, with the turn they belong to.
+pub fn State.steps(s: State, thread: i64) -> (i64, Vec<muster.wire.Step>) {
+    if s.page == .Thread && s.thread is .Some(t) { if t.id == thread { return (t.turn, t.steps.clone()) } }
+    if s.item(thread) is .Some(i) { return (i.turn, i.steps.clone()) }
+    (0, [])
+}
+
+/// Whether the board fills the panel.
+pub fn State.on_board(s: State) -> bool { s.page == .Board || s.page == .Topic || s.page == .Tasks }
+
+/// The channel on screen, once it exists. One that was only named is made by its first post.
+pub fn State.channel_here(s: State) -> Option<muster.wire.Channel> { s.desk.channels.find({ c => c.path == s.channel }) }
+
+/// The topic on screen.
+pub fn State.topic_here(s: State) -> Option<muster.wire.OpenTopic> {
+    if s.page != .Topic { return .None }
+    let .Some(b) = s.board else { return .None }
+    b.open.find({ o => o.topic.id == s.topic })
+}
+
+/// Everything that waits for this member, on the board and in threads.
+pub fn State.calls(s: State) -> u64 { s.waiting().len() + s.desk.board.len() }
+
+// ---- changing ----
+
+/// Where the words for an answer in `topic` are kept, among those for threads.
+priv fn reply_slot(topic: i64) -> i64 { -10 - topic }
+/// Where the words for a new topic are kept.
+const TOPIC_SLOT: i64 = -2
+/// Where the words of a post that is being changed are kept.
+const EDIT_SLOT: i64 = -3
+
+/// Asks for the page of the board that is on screen, or for none of it.
+priv fn State.see(mut s: State) {
+    let view: Option<View> = match s.page {
+        .Board => .Some(View { channel: s.channel.clone() }),
+        .Tasks => .Some(View { channel: s.channel.clone(), tasks: true }),
+        .Topic => .Some(View { topic: s.topic }),
+        _ => .None,
+    }
+    s.board = .None
+    s.jobs.push(.See { view })
+}
+
+priv fn State.close_forms(mut s: State) {
+    s.stop_editing()
+    s.post_menu = 0
+    s.channel_form = false
+    s.label_form = false
+    s.assigning = false
+    s.watch_form = false
+}
+
+priv fn State.open_topic(mut s: State, topic: i64) {
+    s.leave_thread()
+    if s.page != .Topic { s.back = if s.page == .Tasks || s.page == .Inbox { s.page } else { .Board } }
+    s.close_forms()
+    s.turn_to(.Topic)
+    s.topic = topic
+    s.snoozing = 0
+    s.write_to(reply_slot(topic))
+    s.see()
+    s.to_end = true
+}
+
+/// Looking at something on the board is reading it.
+priv fn State.read_board(mut s: State) {
+    if !s.active { return }
+    if s.page == .Topic && s.desk.board.any({ b => b.topic.id == s.topic && b.why == "news" }) { s.act(.Mark { topic: s.topic, mark: "read" }) }
+    if s.page == .Board && s.channel_here() is .Some(c) && c.unread { s.act(.MarkChannel { channel: c.id, mark: "read" }) }
+}
+
+/// Goes back from changing a post to the answer that was being written.
+priv fn State.stop_editing(mut s: State) {
+    if s.editing == 0 { return }
+    s.editing = 0
+    s.draft = Draft.new("")
+    s.write_to(reply_slot(s.topic))
+}
+
+priv fn State.act(mut s: State, move what: Move) { s.do(.Board { what: move what }) }
+
+/// Puts the draft away and takes out the one for `thread`.
+priv fn State.write_to(mut s: State, thread: i64) {
+    if s.writing_to == thread { return }
+    let words: str = s.draft.text()
+    s.kept.retain { k => k.0 != s.writing_to }
+    if words.trim().len() > 0 { s.kept.push((s.writing_to, words)) }
+    let saved: str = ""
+    for (id, text) in s.kept { if id == thread { saved = text.clone() } }
+    let focused: bool = s.draft.focused
+    s.draft = Draft.new(saved)
+    s.draft.focused = focused
+    s.writing_to = thread
+    s.to_agent = true
+}
+
+/// Changes page. The composer of the page being left goes away without ever hearing that it lost the keyboard.
+priv fn State.turn_to(mut s: State, page: Page) {
+    if s.page != page { s.draft.focused = false }
+    s.page = page
+}
+
+/// What the agent with this id is called, or nothing when the server does not have it.
+pub fn State.agent_name(s: State, id: str) -> str {
+    for a in s.desk.agents { if a.id == id { return a.name.clone() } }
+    ""
+}
+
+priv fn State.do(mut s: State, move deed: Deed) { s.jobs.push(.Do { deed: move deed }) }
+
+priv fn State.open_thread(mut s: State, thread: i64) {
+    s.turn_to(.Thread)
+    s.open = thread
+    s.snoozing = 0
+    s.write_to(thread)
+    let known: bool = s.thread is .Some(t) && t.id == thread
+    if !known { s.thread = .None; s.unfolded = [] }
+    s.to_end = true
+    s.jobs.push(.Look { thread })
+    if s.card(thread) is .Some(c) && c.unread { s.do(.Mark { thread, mark: "read" }) }
+}
+
+priv fn State.leave_thread(mut s: State) {
+    if s.open == 0 { return }
+    s.open = 0
+    s.thread = .None
+    s.jobs.push(.Look { thread: 0 })
+}
+
+/// Keeps the inbox selection on a thread that is still waiting, moving on to the next when it is not.
+priv fn State.settle_pick(mut s: State, before: [i64]) {
+    let now: Vec<i64> = [c.id for c in s.waiting()]
+    if now.contains(s.picked) { return }
+    if !before.any({ id => id == s.picked }) { s.pick(if now.len() > 0 { now[0] } else { 0 }); return }
+    let at: u64 = 0
+    for i in 0..before.len() { if before[i] == s.picked { at = i } }
+    // The threads after the one that left have moved up by one.
+    for i in at..before.len() { if now.contains(before[i]) { s.pick(before[i]); return } }
+    s.pick(if now.len() > 0 { now[now.len() - 1] } else { 0 })
+}
+
+priv fn State.pick(mut s: State, thread: i64) {
+    if thread == 0 && s.page == .Inbox { s.draft.focused = false }
+    s.picked = thread
+    s.snoozing = 0
+    if s.page == .Inbox { s.write_to(thread) }
+}
+
+/// The thread `by` places along the list this page moves through.
+priv fn State.neighbour(s: State, by: i64) -> i64 {
+    let ids: Vec<i64> = []
+    if s.page == .Inbox { ids = [c.id for c in s.waiting()] }
+    else { for (_, group) in s.roster() { for c in group { ids.push(c.id) } } }
+    let from: i64 = s.subject()
+    for i in 0..ids.len() {
+        if ids[i] == from {
+            let next: i64 = i.to_i64() + by
+            return if next >= 0 && next < ids.len().to_i64() { ids[next.to_u64()] } else { from }
+        }
+    }
+    if ids.len() > 0 { ids[0] } else { 0 }
+}
+
+priv fn State.send(mut s: State) {
+    let body: str = s.draft.text().trim().clone()
+    if body.len() == 0 { return }
+    if s.page == .New {
+        if s.into == 0 { s.notice = "Choose a project first."; return }
+        s.do(.Open { ask: muster.wire.NewThread { project: s.into, prompt: body, private: s.private, agent: s.agent.clone() } })
+    } else if s.page == .Schedules {
+        if s.into == 0 { s.notice = "Choose a project first."; return }
+        s.do(.AddSchedule { ask: muster.wire.NewSchedule { project: s.into, title: if s.title.trim().len() > 0 { s.title.trim().clone() } else { clip_words(body, 48) }, prompt: body, every_min: s.every, agent: s.agent.clone() } })
+        s.schedule_form = false
+        s.draft.focused = false
+        s.title = ""
+    } else if s.page == .Topic {
+        if s.editing != 0 { s.act(.Edit { post: s.editing, body }); s.stop_editing(); return }
+        else { s.act(.Reply { topic: s.topic, body }); s.to_end = true }
+    } else if s.on_board() {
+        if s.channel.len() == 0 || s.channel.ends_with("/") { s.notice = "Choose a channel first."; return }
+        s.act(.Post { ask: muster.wire.NewTopic { channel: s.channel.clone(), body, project: s.into, task: s.as_task || s.page == .Tasks, whose: s.whose.clone() } })
+    } else {
+        let thread: i64 = s.subject()
+        if thread == 0 { return }
+        s.do(.Say { thread, ask: muster.wire.Say { body, to_agent: s.to_agent } })
+        s.to_end = true
+    }
+    let focused: bool = s.draft.focused
+    s.draft = Draft.new("")
+    s.draft.focused = focused
+}
+
+/// The start of `text`, cut at a space.
+pub fn clip_words(text: str, most: u64) -> str {
+    let out: str = ""
+    for word in tokens(text.replace("\n", " ")) {
+        if out.len() + word.trim_end().len() > most { break }
+        out.push(word)
+    }
+    if out.len() == 0 { "Schedule" } else { out.trim_end().clone() }
+}
+
+/// `#Web / Slow pages` is `web/slow-pages`.
+pub fn channel_of(name: str) -> str {
+    let parts: Vec<str> = []
+    for part in name.replace("#", "").split("/") { let p: str = slug_of(part); if p.len() > 0 { parts.push(p) } }
+    std.text.join(parts, "/")
+}
+
+/// `Data pipeline` is `data-pipeline`.
+pub fn slug_of(name: str) -> str {
+    let out: str = ""
+    for part in std.text.ascii_lower_str(name.trim()).split(" ") {
+        if part.len() == 0 { continue }
+        if out.len() > 0 { out.push("-") }
+        out.push(part)
+    }
+    out
+}
+
+priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
+    match move news {
+        .Stranger { address } => { s.keep = .Some(""); s.starting = false; s.signing_in = false; s.address = address; s.turn_to(.SignIn); s.desk = nothing(); s.thread = .None; s.open = 0 },
+        .SignedIn { address, token } => { s.keep = .Some("$address\n$token"); s.starting = false; s.signing_in = false; s.address = address; s.key = ""; s.notice = ""; if s.page == .SignIn { s.turn_to(.Inbox) } },
+        .SignedOut { why } => { s.keep = .Some(""); s.starting = false; s.signing_in = false; s.notice = why; s.turn_to(.SignIn); s.desk = nothing(); s.thread = .None; s.open = 0 },
+        .Offline { yes } => s.offline = yes,
+        .Dark { yes } => s.dark = yes,
+        .Found { text, found } => if text == s.find.trim() { s.found = found; s.found_for = text },
+        .Opened { thread } => { s.turn_to(.Thread); s.draft.focused = false; s.keep_typing = true; s.open = thread; s.writing_to = thread; s.thread = .None; s.unfolded = []; s.to_end = true; },
+        .Refused { why, deed } => {
+            s.notice = why
+            // Give the words back rather than losing them.
+            let words: str = match deed { .Say { ask, .. } => ask.body.clone(), .Open { ask } => ask.prompt.clone(), .AddSchedule { ask } => ask.prompt.clone(), .Board { what: .Post { ask } } => ask.body.clone(), .Board { what: .Reply { body, .. } } => body.clone(), .Board { what: .Edit { body, .. } } => body.clone(), _ => "" }
+            if words.len() > 0 && s.draft.is_blank() { let on: bool = s.draft.focused; s.draft = Draft.new(words); s.draft.focused = on }
+        },
+        .Seen { view, board } => {
+            let here: bool = match s.page { .Board => !view.tasks && view.topic == 0 && view.channel == s.channel, .Tasks => view.tasks && view.channel == s.channel, .Topic => view.topic == s.topic, _ => false }
+            if here { s.board = .Some(board) }
+        },
+        .Fresh { desk } => {
+            let before: Vec<i64> = [c.id for c in s.waiting()]
+            let first: bool = s.desk.beat < 0
+            if !s.active && !first {
+                for c in desk.cards {
+                    if !needs_you(c) || before.contains(c.id) { continue }
+                    let word: str = ""
+                    for i in desk.inbox { if i.thread == c.id { word = i.word.clone() } }
+                    s.alerts.push(Alert { thread: c.id, title: c.title.clone(), body: clip_words(if word.len() > 0 { word } else { "Has something for you" }, 160) })
+                }
+                for b in desk.board {
+                    if s.desk.board.any({ o => o.topic.id == b.topic.id && o.word == b.word && o.why == b.why }) { continue }
+                    s.alerts.push(Alert { thread: 0, title: "#${b.topic.channel}", body: clip_words(if b.why == "blocked" && b.topic.task.len() > 0 { b.topic.task[0].note } else { b.word }, 160), topic: b.topic.id })
+                }
+            }
+            s.now_ms = desk.now_ms
+            if desk.thread.len() > 0 && desk.thread[0].id == s.open { s.thread = .Some(desk.thread[0].clone()) }
+            s.desk = desk
+            s.order = [c.id for c in s.queue()]
+            if s.into == 0 && s.desk.projects.len() > 0 { s.into = s.desk.projects[0].id }
+            // The one chosen may have been taken off the server since.
+            if s.agent.len() > 0 && s.agent_name(s.agent).len() == 0 { s.agent = "" }
+            s.settle_pick(before)
+            // The composer can only take the keyboard once it has been drawn.
+            if s.keep_typing && s.card(s.open) is .Some(_) { s.keep_typing = false; cmds.after(std.time.millis(20), .Focus) }
+            // Looking at a thread is reading it.
+            if s.page == .Thread && s.active && s.card(s.open) is .Some(c) && c.unread && c.follows { s.do(.Mark { thread: s.open, mark: "read" }) }
+            s.read_board()
+            if first && s.page == .Inbox { cmds.focus(ui.Id.none()) }
+        },
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Heard(news) => s.hear(move news, mut cmds),
+        .Go(page) => {
+            if page != .Thread { s.leave_thread() }
+            // Coming back to the inbox lists it afresh, newest first.
+            if page == .Inbox && s.page != .Inbox { s.order = []; s.order = [c.id for c in s.queue()] }
+            s.turn_to(page)
+            s.notice = ""
+            s.snoozing = 0
+            s.schedule_form = false
+            s.close_forms()
+            if page == .Board || page == .Tasks { s.write_to(TOPIC_SLOT); if s.project != 0 { s.into = s.project }; cmds.focus(ui.Id.none()) }
+            if s.on_board() || s.board is .Some(_) { s.see(); s.read_board() }
+            if page == .New { s.write_to(0); if s.project != 0 { s.into = s.project }; cmds.focus(composer_id(.New)) }
+            if page == .Inbox { s.write_to(s.picked); cmds.focus(ui.Id.none()) }
+            if page == .Search { cmds.focus(find_id()) }
+        },
+        .Open(thread) => { if s.on_board() { s.close_forms(); s.board = .None; s.jobs.push(.See { view: .None }) }; s.open_thread(thread); cmds.focus(ui.Id.none()) },
+        .Show(scope) => s.scope = scope,
+        .Filter(project) => { let before: Vec<i64> = [c.id for c in s.waiting()]; s.project = if s.project == project { 0 } else { project }; s.settle_pick(before) },
+        .Move(by) => {
+            let next: i64 = s.neighbour(by)
+            if next == 0 { return }
+            if s.page == .Inbox { s.pick(next) } else if s.page == .Thread && next != s.open { s.open_thread(next) }
+        },
+        .Pick(thread) => s.pick(thread),
+        .Type(stroke) => { let wish: Wish = s.draft.press(stroke); if !(wish is .Nothing) { s.wish = move wish } },
+        .Fill(box, text) => match box {
+            .Address => s.address = text,
+            .Key => s.key = text,
+            .Title => s.title = text,
+            .ProjectName => s.project_name = text,
+            .ChannelName => s.channel_name = text,
+            .LabelText => s.label_text = text,
+            .WatchPrompt => s.watch_prompt = text,
+            .Find => {
+                s.find = text
+                let words: str = s.find.trim().clone()
+                if words.len() > 1 { s.jobs.push(.Find { text: words }) } else { s.found = []; s.found_for = "" }
+            },
+        },
+        .Send => {
+            let blank: bool = s.draft.is_blank()
+            s.send()
+            // The next thread in the inbox answers to number keys right away.
+            if !blank && s.page == .Inbox { cmds.focus(ui.Id.none()) }
+        },
+        .Focus => cmds.focus(composer_id(s.page)),
+        .Escape => {
+            if s.snoozing != 0 { s.snoozing = 0 }
+            else if s.project_form { s.project_form = false }
+            else if s.editing != 0 { s.stop_editing(); cmds.focus(ui.Id.none()) }
+            else if s.channel_form || s.label_form || s.assigning || s.watch_form || s.post_menu != 0 { s.close_forms() }
+            else if s.draft.focused { cmds.focus(ui.Id.none()) }
+            else if s.page == .Topic { cmds.send(.Go(s.back)) }
+            else if s.page != .Inbox && s.page != .SignIn { cmds.send(.Go(.Inbox)) }
+        },
+        .Step(position) => {
+            let thread: i64 = s.subject()
+            let (turn, steps): (i64, Vec<muster.wire.Step>) = s.steps(thread)
+            if thread != 0 && steps.any({ st => st.position == position }) {
+                s.do(.Step { thread, ask: muster.wire.TakeStep { turn, position } })
+                s.to_end = true
+            }
+        },
+        .Mark(thread, mark) => {
+            if thread == 0 { return }
+            s.do(.Mark { thread, mark: mark.clone() })
+            if mark == "unread" && s.page == .Thread { cmds.send(.Go(.Inbox)) }
+        },
+        .Decide(approval, approve) => s.do(.Decide { approval, approve, choice: -1 }),
+        .Choose(approval, choice) => s.do(.Decide { approval, approve: true, choice }),
+        .SnoozeMenu(thread) => s.snoozing = if s.snoozing == thread { 0 } else { thread },
+        .Snooze(thread, minutes) => {
+            s.snoozing = 0
+            // A topic counts down from zero, so the two never meet.
+            if thread < 0 { s.act(.Snooze { topic: -thread, minutes }); if minutes > 0 && s.page == .Topic { cmds.send(.Go(s.back)) }; return }
+            s.do(.Snooze { thread, minutes })
+            if minutes > 0 && s.page == .Thread { cmds.send(.Go(.Inbox)) }
+        },
+        .ToAgent(yes) => { s.to_agent = yes; cmds.focus(composer_id(s.page)) },
+        .Unfold(entry) => if s.unfolded.contains(entry) { s.unfolded.retain { e => e != entry } } else { s.unfolded.push(entry) },
+        .ChooseProject(project) => { s.into = project; cmds.focus(composer_id(s.page)) },
+        .Private(yes) => s.private = yes,
+        .ChooseAgent(agent) => { s.agent = agent; cmds.focus(composer_id(s.page)) },
+        .Every(minutes) => s.every = minutes,
+        .ScheduleForm(yes) => { s.schedule_form = yes; s.draft.focused = false; s.write_to(if yes { -1 } else { 0 }); if yes { cmds.focus(composer_id(.Schedules)) } },
+        .MarkSchedule(schedule, mark) => s.do(.MarkSchedule { schedule, mark }),
+        .ProjectForm(yes) => { s.project_form = yes; s.project_name = ""; if yes { cmds.focus(ui.key("window").child("body").child("side").child("rest").child("in").child("projects").child("name")) } },
+        .AddProject => if s.project_name.trim().len() > 0 {
+            s.do(.AddProject { ask: muster.wire.NewProject { slug: slug_of(s.project_name), name: s.project_name.trim().clone() } })
+            s.project_form = false
+        },
+        .Channel(path) => {
+            s.channel = path
+            s.channel_form = false
+            cmds.send(.Go(if s.page == .Tasks { .Tasks } else { .Board }))
+        },
+        .OpenTopic(topic) => { s.open_topic(topic); s.read_board(); cmds.focus(ui.Id.none()) },
+        .Act(what) => {
+            let unread: bool = what is .Mark { mark: "unread", .. }
+            s.close_forms()
+            s.act(move what)
+            if unread && s.page == .Topic { cmds.send(.Go(s.back)) }
+        },
+        .AsTask(yes) => { s.as_task = yes; cmds.focus(composer_id(s.page)) },
+        .Whose(who) => { s.whose = who; cmds.focus(composer_id(s.page)) },
+        .CallIn(agent) => { let _ = s.draft.press(.Put { text: "@$agent " }); cmds.focus(composer_id(s.page)) },
+        .PostMenu(post) => s.post_menu = if s.post_menu == post { 0 } else { post },
+        .EditPost(post, body) => { s.close_forms(); s.write_to(EDIT_SLOT); s.editing = post; s.draft = Draft.new(body); cmds.focus(composer_id(.Topic)) },
+        .ChannelForm(yes) => { s.channel_form = yes; s.channel_name = ""; if yes { cmds.focus(channel_field()) } },
+        .AddChannel => {
+            let path: str = channel_of(s.channel_name)
+            if path.len() > 0 { cmds.send(.Channel(path)) }
+        },
+        .LabelForm(yes) => { s.label_form = yes; s.label_text = ""; if yes { cmds.focus(label_field()) } },
+        .AddLabel => {
+            let pair = s.label_text.split_once("=") catch { _ => { s.notice = "Write a label as key=value."; return } }
+            s.act(.Label { topic: s.topic, key: std.text.ascii_lower_str(pair.before.trim()), value: pair.after.trim().clone() })
+            s.label_form = false
+        },
+        .Assigning(yes) => s.assigning = yes,
+        .WatchForm(yes) => { s.watch_form = yes; s.watch_prompt = ""; if yes { cmds.focus(watch_field()) } },
+        .AddWatch => if s.watch_prompt.trim().len() > 0 && s.desk.agents.len() > 0 {
+            s.act(.Watch { ask: muster.wire.NewWatch { path: s.channel.clone(), agent: if s.agent.len() > 0 { s.agent.clone() } else { s.desk.agents[0].id.clone() }, prompt: s.watch_prompt.trim().clone() } })
+            s.watch_form = false
+        },
+        .CopyText(text) => s.wish = .Copy { text },
+        .SignIn => if s.key.trim().len() > 0 && !s.signing_in { s.signing_in = true; s.notice = ""; s.jobs.push(.SignIn { address: s.address.clone(), key: s.key.clone() }) },
+        .SignOut => {
+            s.jobs.push(.SignOut)
+            // Whoever signs in next must not find this member's unsent words or searches.
+            s.draft = Draft.new("")
+            s.kept = []
+            s.writing_to = 0
+            s.find = ""
+            s.found = []
+            s.found_for = ""
+            s.project = 0
+            s.into = 0
+            s.agent = ""
+            s.channel = ""
+            s.topic = 0
+            s.board = .None
+            s.whose = ""
+            s.as_task = false
+            s.close_forms()
+        },
+        .Window(info) => {
+            if info.focused && !s.active { s.jobs.push(.Appearance) }
+            s.active = info.focused
+        },
+        .Dismiss => s.notice = "",
+        .Tick => s.now_ms += 1000,
+    }
+}

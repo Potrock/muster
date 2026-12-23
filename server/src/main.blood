@@ -1,0 +1,398 @@
+/// The command line: settings, the server, its workers, and adding people and projects.
+namespace muster
+
+const USAGE: str = """
+Muster: a shared inbox for people and agents.
+
+  muster serve                         run the server and its workers
+  muster member add HANDLE NAME        add someone and print their access key
+  muster member rekey HANDLE           replace a lost or leaked key
+  muster project add SLUG NAME         add a project
+  muster project folder SLUG PATH      give its agents working copies of a git repository
+  muster agent sign-in antigravity     sign Antigravity in to Google, for this server only
+
+Settings come from the environment; README.md lists them.
+"""
+
+/// How many threads can be worked on at the same moment.
+const WORKERS: i64 = 8
+const IDLE_MS: i64 = 400
+
+pub struct Settings {
+    pub data: str,
+    pub port: u16,
+    pub everywhere: bool,
+    pub connectors: Vec<Connector>,
+    /// Lets connectors use `http://` and addresses that are not on the public internet.
+    pub private_network: bool,
+    pub office: Office,
+}
+
+priv fn setting(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let found: str = (std.sys.Env.var(name) ?? "").trim()
+    if found.len() == 0 { fallback.clone() } else { found }
+}
+
+/// What command-line agents may see of the server's environment. Keys are left out, because a key would
+/// be charged instead of the account the program is signed in to.
+const PASSED_ON: [str; 25] = ["HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "SSH_AUTH_SOCK",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "CODEX_CA_CERTIFICATE", "__CF_USER_TEXT_ENCODING"]
+
+/// The environment for command-line agents, with whatever `MUSTER_AGENT_ENV` adds by name.
+priv fn crew_environment() -> Vec<str> needs { std.sys.Env } fails { Refused } {
+    let names: Vec<str> = PASSED_ON.to_vec()
+    for name in setting("MUSTER_AGENT_ENV", "").split(",") {
+        let extra: str = name.trim().clone()
+        if extra.starts_with("MUSTER_") { fail .Invalid { why: "MUSTER_AGENT_ENV cannot pass on Muster's own settings." } }
+        if extra.len() > 0 { names.push(extra) }
+    }
+    let out: Vec<str> = []
+    for name in names { let v: str = setting(name, ""); if v.len() > 0 { out.push("$name=$v") } }
+    // The usual places for these programs, in case the server was started without a login shell.
+    let home: str = setting("HOME", "/")
+    out.push("PATH=${setting("PATH", "/usr/local/bin:/usr/bin:/bin")}:$home/.local/bin:/opt/homebrew/bin:/usr/local/bin")
+    // Muster's own tools are on this machine, whatever proxy there is.
+    let direct: str = setting("NO_PROXY", setting("no_proxy", ""))
+    let local: str = if direct.len() == 0 { "127.0.0.1,localhost" } else { "$direct,127.0.0.1,localhost" }
+    out.push("NO_PROXY=$local")
+    out.push("no_proxy=$local")
+    out.push("TERM=dumb")
+    out.push("DISABLE_AUTOUPDATER=1")
+    out.push("AGY_CLI_DISABLE_AUTO_UPDATE=true")
+    out
+}
+
+/// The command-line agents on this machine, or those of them that `MUSTER_AGENTS` names.
+priv fn installed_agents(env: [str]) -> Vec<Agent> needs { std.sys.Env, std.sys.Process } fails { Refused } {
+    let wanted: str = setting("MUSTER_AGENTS", "")
+    let names: Vec<str> = if wanted.len() == 0 { [] } else { [n.trim().clone() for n in wanted.split(",")] }
+    for n in names {
+        if !known_agents().any({ a => a.id == n }) { fail .Invalid { why: "MUSTER_AGENTS lists claude, codex and antigravity." } }
+    }
+    let out: Vec<Agent> = []
+    for a in known_agents() {
+        if names.len() > 0 && !names.any({ n => n == a.id }) { continue }
+        let cmd: std.sys.Command = std.sys.command("/bin/sh")
+        for part in ["-c", "command -v \"$$1\"", "sh", a.program.clone()] { std.sys.arg(mut cmd, part) }
+        cmd.env = .Some(env.to_vec())
+        std.sys.timeout(mut cmd, 5_000_000_000)
+        let path: str = try { std.sys.decode_utf8_lossy(std.sys.run_bytes(cmd, 4_000)?.stdout).trim().clone() } catch { std.sys.IoError { .. } => "" }
+        if path.starts_with("/") {
+            let found: Agent = a.clone()
+            found.program = path
+            out.push(found)
+        }
+        else if names.len() > 0 { fail .Invalid { why: "MUSTER_AGENTS names ${a.id}, but ${a.program} is not installed." } }
+    }
+    out
+}
+
+/// The data folder by its full path, which the agents need.
+priv fn data_folder() -> str needs { std.sys.Env } {
+    let data: str = setting("MUSTER_DATA", "data")
+    if data.starts_with("/") { data } else { "${setting("PWD", ".")}/$data" }
+}
+
+/// A word of Vercel's that goes into addresses as it is.
+priv fn vercel_word(name: str) -> str needs { std.sys.Env } fails { Refused } {
+    let v: str = setting(name, "")
+    if v.len() == 0 { fail .Invalid { why: "MUSTER_SANDBOX=vercel needs MUSTER_VERCEL_TOKEN, MUSTER_VERCEL_TEAM and MUSTER_VERCEL_PROJECT." } }
+    for i in 0..v.len() {
+        let b: u8 = v.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b == '-') { fail .Invalid { why: "$name has a character that does not belong in it." } }
+    }
+    v
+}
+
+/// The account whose sandboxes agents work in, if they do.
+priv fn sandbox_account(private_network: bool) -> Option<VercelAccount> needs { std.sys.Env } fails { Refused } {
+    let kind: str = setting("MUSTER_SANDBOX", "off")
+    if kind == "off" { return .None }
+    if kind != "vercel" { fail .Invalid { why: "MUSTER_SANDBOX is off or vercel." } }
+    let url: str = setting("MUSTER_SANDBOX_URL", "https://api.vercel.com")
+    if !url.starts_with("https://") && !(private_network && url.starts_with("http://")) { fail .Invalid { why: "MUSTER_SANDBOX_URL must start with https://." } }
+    if url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    let cpus: i64 = std.text.parse_i64(setting("MUSTER_SANDBOX_CPUS", "2")) catch { _ => 0 }
+    if ![1i64, 2, 4, 8, 16, 32].any({ n => n == cpus }) { fail .Invalid { why: "MUSTER_SANDBOX_CPUS is 1, 2, 4, 8, 16 or 32." } }
+    .Some(VercelAccount { url, token: vercel_word("MUSTER_VERCEL_TOKEN")?, team: vercel_word("MUSTER_VERCEL_TEAM")?, project: vercel_word("MUSTER_VERCEL_PROJECT")?, cpus })
+}
+
+/// The agents that can work in a sandbox. Nobody works on this machine instead.
+priv fn sandboxed(agents: [Agent]) -> Vec<Agent> needs { std.sys.Env, std.sys.Stdio } fails { Refused } {
+    let out: Vec<Agent> = []
+    for a in agents {
+        if !(a.tongue is .Acp) { out.push(a.clone()); continue }
+        if setting("MUSTER_AGENTS", "").len() > 0 { fail .Invalid { why: "${a.name} cannot work in a sandbox. Leave it out of MUSTER_AGENTS, or set MUSTER_SANDBOX=off." } }
+        log_event("info", "agent left out, because it cannot work in a sandbox", [("agent", a.id.clone())])
+    }
+    out
+}
+
+/// Reads the settings, and refuses any it cannot make sense of instead of guessing.
+pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Refused } {
+    let data: str = data_folder()
+    let port: u64 = std.num.parse_u64(setting("MUSTER_PORT", "4242")) catch { _ => 0 }
+    if port == 0 || port > 65_535 { fail .Invalid { why: "MUSTER_PORT must be a port number." } }
+    let bind: str = setting("MUSTER_BIND", "local")
+    if bind != "local" && bind != "all" { fail .Invalid { why: "MUSTER_BIND is local or all." } }
+    let env: Vec<str> = crew_environment()?
+    let private_network: bool = setting("MUSTER_PRIVATE_NETWORK", "0") == "1"
+    let sandboxes: Option<VercelAccount> = sandbox_account(private_network)?
+    let agents: Vec<Agent> = installed_agents(env)?
+    if sandboxes is .Some(_) { agents = sandboxed(agents)? }
+    if agents.len() == 0 { fail .Invalid { why: "There is no agent to work with. Install Claude Code, Codex or Antigravity on this machine, and sign in to it.${if sandboxes is .Some(_) { " Antigravity cannot work in a sandbox." } else { "" }}" } }
+    let access: str = setting("MUSTER_AGENT_ACCESS", "ask")
+    if !["ask", "edits", "full"].any({ a => a == access }) { fail .Invalid { why: "MUSTER_AGENT_ACCESS is ask, edits or full." } }
+    let list: str = setting("MUSTER_CONNECTORS", "")
+    let connectors: Vec<Connector> = if list.len() == 0 { [] } else {
+        let text: str = std.sys.Fs.read_text(list) catch { _ => fail Refused.Invalid { why: "Could not read the connector file $list." } }
+        parse_connectors(text, private_network)?
+    }
+    Settings {
+        office: Office {
+            agents,
+            work: "$data/work",
+            access: if access == "full" { .Full } else if access == "edits" { .Edits } else { .Ask },
+            env,
+            tools_url: "http://127.0.0.1:$port$TOOLS_PATH",
+            profile: "$data/antigravity",
+            login: antigravity_login(env),
+            sandboxes,
+            notes: "$data/hands",
+            private_network,
+            muster: std.sys.Process.self_path() catch { _ => fail Refused.Invalid { why: "Muster could not tell where its own program is." } },
+        },
+        data,
+        port: port.to_u16(),
+        everywhere: bind == "all",
+        connectors,
+        private_network,
+    }
+}
+
+/// A Gemini key that was passed on is there to be used. Otherwise it is the Google account.
+priv fn antigravity_login(env: [str]) -> str { if env.any({ v => v.starts_with("GEMINI_API_KEY=") }) { GEMINI_KEY.clone() } else { GOOGLE.clone() } }
+
+priv fn raw(word: str) -> std.bytes.Bytes { let b: [u8] = word; std.bytes.Bytes.from_vec(b.to_vec()) }
+
+/// Lets the person at this terminal sign Antigravity in, in the folder the server uses it with.
+priv fn sign_in_agent(id: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    let .Some(agent) = known_agents().find({ a => a.id == id }) else { fail .Missing }
+    if !(agent.tongue is .Acp) { fail .Invalid { why: "Sign in to ${agent.name} with: ${agent.sign_in}" } }
+    let env: Vec<str> = crew_environment()?
+    if antigravity_login(env) == GEMINI_KEY { fail .Invalid { why: "Antigravity uses GEMINI_API_KEY here, because MUSTER_AGENT_ENV passes it on. There is nothing to sign in to." } }
+    let profile: str = "${data_folder()}/antigravity"
+    make_profile(profile)?
+    let argv: Vec<std.bytes.Bytes> = Vec.new()
+    for word in ["/bin/sh", "-c", "command -v \"$$1\" > /dev/null || { echo \"$$1 is not installed.\" >&2; exit 1; }; exec \"$$@\"", "sh", agent.program.clone()] { argv.push(raw(word)) }
+    for word in antigravity_args(profile) { argv.push(raw(word)) }
+    argv.push(raw("--login"))
+    let pairs: Vec<(str, str)> = []
+    for v in antigravity_env(env, profile, GOOGLE) { let p = v.split_once("=") catch { _ => continue }; pairs.push((p.before.clone(), p.after.clone())) }
+    let cmd: std.sys.RawCommand = std.sys.RawCommand.new(move argv)
+    cmd.cwd = profile
+    cmd.env = .Some(std.sys.EnvMap.from(pairs) catch { _ => fail Refused.Invalid { why: "A variable passed on to Antigravity is not valid text." } })
+    let end: std.sys.Exit = std.sys.run_raw_inherit(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    if end is .Code { code } { if code == 0 { std.sys.Stdio.eprintln("Antigravity is signed in for this server."); return 0 } }
+    std.sys.Stdio.eprintln("Antigravity did not finish signing in.")
+    1
+}
+
+/// Waits for the disk on every commit, so a step that was reported done stays done.
+priv fn settle_disk() needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+}
+
+/// Works on one turn. A database failure puts the turn back, because nothing else would.
+priv fn work_safely(turn: Turn, office: Office) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, Outside, Hands } {
+    try { attend(turn, office)? } catch {
+        std.os.Errno { .. } => put_back(turn, "no random bytes"),
+        e => put_back(turn, "$e"),
+    }
+}
+
+priv fn put_back(turn: Turn, error: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    log_event("error", "turn interrupted", [("turn", "${turn.id}"), ("error", error.clone())])
+    loop {
+        let back: Option<()> = try release_turn(turn, 5_000)
+        if back is .Some(_) { break }
+        std.sys.Clock.sleep(std.time.millis(1_000))
+    }
+}
+
+/// Reports a database failure and waits, so a lasting one does not fill the log.
+priv fn pause_after(doing: str, error: str) needs { std.sys.Clock, std.sys.Stdio } {
+    log_event("error", "database error", [("at", doing.clone()), ("error", error.clone())])
+    std.sys.Clock.sleep(std.time.millis(2_000))
+}
+
+/// Looks for work until the process ends. Worker 0 also opens the threads that schedules call for.
+priv fn work_forever(number: i64, office: Office) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, Outside, Hands } {
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        if number == 0 {
+            let _ = try { sweep_board()? } catch { e => pause_after("the board", "$e") }
+            let opened: u64 = try { start_due_automations()? } catch {
+                Refused.SignedOut | Refused.Missing | Refused.TooLate => 0,
+                Refused.Invalid { why } => { pause_after("schedules", why); 0 },
+                e => { pause_after("schedules", "$e"); 0 },
+            }
+            if opened > 0 { log_event("info", "schedules started threads", [("count", "$opened")]) }
+        }
+        let next: Option<Turn> = try { claim_turn()? } catch { e => { pause_after("next turn", "$e"); Option<Turn>.None } }
+        match next {
+            .Some(turn) => work_safely(turn, office),
+            .None => std.sys.Clock.sleep(std.time.millis(IDLE_MS)),
+        }
+    }
+}
+
+/// One worker, with its own database connection. Opening one takes locks that do not wait, so
+/// connections that start together can turn each other away; that passes, and so may other failures.
+priv fn worker(s: Settings, number: i64) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, http.Client } {
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        try {
+            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Webhooks(s.connectors.clone()) } {
+                settle_disk()?
+                if s.office.sandboxes is .Some(account) { provide { Vercel(account.clone()) } { work_forever(number, s.office) } }
+                else { provide { Hands.Off } { work_forever(number, s.office) } }
+            }
+        } catch {
+            sql.Error.Busy => std.sys.Clock.sleep(std.time.millis(25 + 10 * number)),
+            e => pause_after("opening a worker connection", "$e"),
+        }
+    }
+}
+
+/// Serves until it is asked to stop, which is true, or until the port or the database cannot be used.
+priv fn serve(s: Settings, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Host } {
+    let options: http.ServeOptions = serve_options()
+    if s.everywhere { options.addr = http.ANY_ADDR }
+    loop {
+        try {
+            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Catalogue(s.connectors.clone()), Front(s.office.agents.clone()), muster.wire.Api.App, WithTools } {
+                settle_disk()?
+                let listener: std.os.Fd = http.listen_on(options.addr, s.port)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                log_event("info", "listening", [("port", "${s.port}")])
+                http.serve_on_signals(listener, signals, options, |_ms: u64| -> http.TickAction { .Continue })?
+            }
+            return true
+        } catch {
+            sql.Error.Busy => std.sys.Clock.sleep(std.time.millis(20)),
+            std.sys.IoError { kind, .. } => { log_event("error", "could not listen", [("port", "${s.port}"), ("error", "$kind")]); break },
+            _ => { log_event("error", "the server could not start", [("data", s.data.clone())]); break },
+        }
+    }
+    false
+}
+
+/// Serves a sandbox's tools to the Claude Code that started this program, as the note at `path` says.
+priv fn lend_hands(path: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { Refused } {
+    let note: ToolNote = try { std.json.decode<ToolNote>(std.sys.Fs.read_text(path)?)? } catch { _ => fail Refused.Invalid { why: "That is not a note from Muster." } }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: note.private_network, allow_private_ips: note.private_network }) } {
+        provide { Vercel(note.account.clone()), HangsUp } { serve_toolbox(note) }
+    }
+    0
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+/// The top folder of the git repository at `path`.
+priv fn repository_at(path: str) -> str needs { std.sys.Process } fails { Refused } {
+    let cmd: std.sys.Command = std.sys.command("git")
+    for a in ["-C", path.clone(), "rev-parse", "--show-toplevel"] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let top: str = try { std.sys.decode_utf8_lossy(std.sys.run_bytes(cmd, 4_000)?.stdout).trim().clone() } catch { std.sys.IoError { .. } => "" }
+    if !top.starts_with("/") { fail .Invalid { why: "$path is not a git repository." } }
+    top
+}
+
+/// The commands that change the database and exit.
+priv fn manage(args: [str]) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { sql.Error, Refused, std.os.Errno, std.sys.IoError } {
+    if args.len() < 3 { return usage() }
+    let rest: Vec<str> = args[3..args.len()].to_vec()
+    let name: str = std.text.join(rest, " ")
+    if args[0] == "member" && args[1] == "add" {
+        std.sys.Stdio.write_out("${add_member(args[2], name)?}\n")?
+    } else if args[0] == "member" && args[1] == "rekey" {
+        std.sys.Stdio.write_out("${rekey_member(args[2])?}\n")?
+    } else if args[0] == "project" && args[1] == "add" {
+        let _ = add_project(args[2], name)?
+    } else if args[0] == "project" && args[1] == "folder" {
+        set_project_folder(args[2], if name.len() == 0 { "" } else { repository_at(name)? })?
+    } else { return usage() }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        if args.len() == 0 { return usage() }
+        let serving: bool = args.len() == 1 && args[0] == "serve"
+        let data: str = setting("MUSTER_DATA", "data")
+        try {
+            if !(args.len() == 2 && args[0] == "hands") { std.sys.Fs.make_dir_all(data)? }
+            if args.len() == 3 && args[0] == "agent" && args[1] == "sign-in" { return sign_in_agent(args[2])? }
+            if args.len() == 2 && args[0] == "hands" { return lend_hands(args[1])? }
+            if !serving {
+                provide { sql.sqlite.Open("$data/muster.db", .{}) } {
+                    migrate()?
+                    return manage(args)?
+                }
+            }
+            let s: Settings = read_settings()?
+            provide { sql.sqlite.Open("$data/muster.db", .{}) } {
+                migrate()?
+                let strays: i64 = end_strays()?
+                if strays > 0 { log_event("info", "ended agents left from last time", [("count", "$strays")]) }
+                // Notes from a run that was cut off. They hold a key.
+                let notes: str = s.office.notes.clone()
+                if std.sys.Fs.exists(notes)? { std.sys.Fs.remove_tree(notes)? }
+                let moved: i64 = hand_over(s.office.agents[0].id)?
+                if moved > 0 { log_event("info", "gave the built-in agent's threads to another", [("count", "$moved"), ("agent", s.office.agents[0].id.clone())]) }
+                let resumed: i64 = recover()?
+                enlist(s.office.agents)?
+                if resumed > 0 { log_event("info", "resuming interrupted turns", [("count", "$resumed")]) }
+            }
+            // Watched from before the workers start, or one of them could take the signal instead.
+            let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            scope {
+                let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for number in 0..WORKERS {
+                    crew.push_linear(fork { provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: s.private_network, allow_private_ips: s.private_network }) } { worker(s, number) } })
+                }
+                let asked: bool = serve(s, signals)
+                Vec.drain_with(move crew) { move t => std.tasks.Task.cancel(move t) }
+                if asked {
+                    // The workers let go of their agents within a moment, and then nothing here is worth
+                    // waiting for: every turn is on disk.
+                    std.sys.Clock.sleep(std.time.millis(400))
+                    provide { sql.sqlite.Open("$data/muster.db", .{}) } { let _ = end_strays()? }
+                    log_event("info", "stopped", [])
+                    std.sys.Process.exit(0)
+                }
+            }
+            1
+        } catch {
+            Refused.Invalid { why } => {
+                std.sys.Stdio.eprintln(why)
+                2
+            },
+            Refused.Missing => {
+                std.sys.Stdio.eprintln("There is nobody and nothing by that name.")
+                2
+            },
+            _ => {
+                std.sys.Stdio.eprintln("Muster could not use its data folder, $data.")
+                1
+            },
+        }
+    }
+}

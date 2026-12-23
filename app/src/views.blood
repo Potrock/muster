@@ -1,0 +1,411 @@
+/// The window: the sidebar, the panel beside it, and what floats over both.
+namespace muster.app
+
+pub const SIDE_W: f32 = 280.0
+const INSET: f32 = 8.0
+/// Room for the window's own buttons at the top of the sidebar.
+const TITLE_H: f32 = 52.0
+/// The widest a column of reading gets.
+const COLUMN: f32 = 720.0
+
+/// Where the composer sits on each page, for moving the keyboard to it.
+pub fn composer_id(page: Page) -> ui.Id {
+    let main: ui.Id = ui.key("window").child("body").child("main")
+    match page {
+        .New => main.child("new").child("form").child("card").child("composer"),
+        .Schedules => main.child("schedules").child("form").child("card").child("composer"),
+        .Inbox => main.child("inbox").child("list").child("column").child("picked").child("reply").child("composer"),
+        .Board => main.child("board").child("list").child("column").child("card").child("composer"),
+        .Tasks => main.child("tasks").child("list").child("column").child("card").child("composer"),
+        .Topic => main.child("topic").child("dock").child("card").child("composer"),
+        _ => main.child("thread").child("dock").child("card").child("composer"),
+    }
+}
+
+/// The search box.
+pub const FIND: str = "find"
+
+pub fn find_id() -> ui.Id { ui.key("window").child("body").child("main").child("search").child("top").child(FIND) }
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let l: Look = Look.of(s.dark)
+    let size: ui.Size = v.vp()
+    // On the Mac the sidebar stays clear, so the desktop shows through its blur.
+    let ground: ui.Style = ui.Style { bg: if on_mac() && s.page != .SignIn { .None } else { .Some(l.canvas) } }
+    v.stack("window", ui.Box { w: .Fill, h: .Fill, style: v.style(ground) }) { mut v =>
+        if s.page == .SignIn { sign_in(mut v, l, s, size) }
+        else {
+            let room: f32 = size.w - SIDE_W - INSET
+            v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                sidebar(mut v, l, s, size.h)
+                let panel: ui.StyleId = v.style(ui.Style {
+                    bg: .Some(l.panel), radius: 14.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), clip_children: true,
+                    shadow_blur: 18.0, shadow_dy: 4.0, shadow_alpha: if l.dark { 0.3 } else { 0.06 },
+                })
+                v.col("main", ui.Box { w: pt(room), h: .Fill, pad: ui.Insets { top: INSET, bottom: INSET } }) { mut v =>
+                    pages(mut v, l, s, panel, room, size.h - 2.0 * INSET)
+                }
+            }
+            shortcuts(mut v, s)
+        }
+        if s.snoozing != 0 { snooze_menu(mut v, l, s) }
+        if s.notice.len() > 0 && s.page != .SignIn { notice(mut v, l, s.notice) }
+    }
+}
+
+fn pages(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32, h: f32) {
+    match s.page {
+        .Inbox => inbox(mut v, l, s, panel, w, h),
+        .Thread => thread_page(mut v, l, s, panel, w, h),
+        .New => new_thread(mut v, l, s, panel, w),
+        .Search => search(mut v, l, s, panel, w),
+        .Schedules => schedules(mut v, l, s, panel, w),
+        .Board => board_page(mut v, l, s, panel, w),
+        .Topic => topic_page(mut v, l, s, panel, w),
+        .Tasks => tasks_page(mut v, l, s, panel, w),
+        .SignIn => {},
+    }
+}
+
+fn letter(c: str) -> ui.KeyIn { let b: [u8] = c; .Char { ch: b[0].to_u32() } }
+
+fn shortcuts(mut v: ui.View<Msg>, s: State) {
+    let cmd: ui.Mods = ui.Mods { cmd: true }
+    v.key(letter("n"), cmd, .Go(.New))
+    v.key(letter("f"), cmd, .Go(.Search))
+    v.key(letter("1"), cmd, .Go(.Inbox))
+    v.key(letter("2"), cmd, .Go(.Search))
+    v.key(letter("3"), cmd, .Go(.Schedules))
+    v.key(letter("4"), cmd, .Go(.Board))
+    v.key(letter("5"), cmd, .Go(.Tasks))
+    v.key(.Escape, ui.Mods {}, .Escape)
+    if !s.keys_are_free() || s.snoozing != 0 { return }
+    let none: ui.Mods = ui.Mods {}
+    let thread: i64 = s.subject()
+    v.key(letter("j"), none, .Move(1))
+    v.key(letter("k"), none, .Move(-1))
+    v.key(.Down, none, .Move(1))
+    v.key(.Up, none, .Move(-1))
+    v.key(letter("n"), none, .Go(.New))
+    v.key(letter("i"), none, .Go(.Inbox))
+    v.key(letter("/"), none, .Go(.Search))
+    if thread == 0 { return }
+    for n in 1i64..7i64 { v.key(letter("$n"), none, .Step(n)) }
+    v.key(letter("r"), none, .Focus)
+    v.key(letter("e"), none, .Mark(thread, "read"))
+    v.key(letter("u"), none, .Mark(thread, "unread"))
+    v.key(letter("h"), none, .SnoozeMenu(thread))
+    let pinned: bool = s.card(thread) is .Some(c) && c.pinned
+    v.key(letter("p"), none, .Mark(thread, if pinned { "unpin" } else { "pin" }))
+    if s.page == .Inbox { v.key(.Enter, none, .Open(thread)) }
+}
+
+// ---- the sidebar ----
+
+fn sidebar(mut v: ui.View<Msg>, l: Look, s: State, h: f32) {
+    let inner: f32 = SIDE_W - 20.0
+    v.col("side", ui.Box { w: pt(SIDE_W), h: .Fill, pad: ui.Insets { left: 10.0, right: 10.0, bottom: 10.0 } }) { mut v =>
+        v.row("top", ui.Box { h: pt(TITLE_H), align: .Center, justify: .End }) { mut v =>
+            if s.offline {
+                icon(mut v, "off", .Warn, 14.0, l.amber)
+                v.spacer("gap", pt(6.0), pt(1.0))
+                words(mut v, "off-text", "Offline", 12.0, MEDIUM, l.amber)
+                v.space()
+            }
+            icon_button(mut v, l, "new", "New thread", .Compose, false, .Go(.New))
+        }
+        v.col("places", ui.Box { gap: 1.0 }) { mut v =>
+            let waiting: u64 = s.calls()
+            place(mut v, l, "inbox", "Inbox", .Inbox, s.page == .Inbox, waiting, .Go(.Inbox))
+            place(mut v, l, "search", "Search", .Search, s.page == .Search, 0, .Go(.Search))
+            place(mut v, l, "schedules", "Schedules", .Clock, s.page == .Schedules, 0, .Go(.Schedules))
+            place(mut v, l, "board", "Board", .Board, s.page == .Board || (s.page == .Topic && s.back != .Tasks), 0, .Go(.Board))
+            place(mut v, l, "tasks", "Tasks", .Tasks, s.page == .Tasks || (s.page == .Topic && s.back == .Tasks), 0, .Go(.Tasks))
+        }
+        v.scroll("rest", ui.Box { h: .Fill }) { mut v =>
+            v.col("in", ui.Box { pad: ui.Insets { top: 18.0, bottom: 12.0 }, gap: 18.0 }) { mut v =>
+                if s.on_board() { channel_list(mut v, l, s, inner); return }
+                projects(mut v, l, s, inner)
+                v.col("threads", ui.Box { gap: 14.0 }) { mut v =>
+                    v.row("scope", ui.Box { h: pt(28.0), align: .Center, style: v.style(ui.Style { bg: .Some(l.tint(0.05)), radius: 8.0, corners: .Squircle, pad: ui.Insets.all(2.0) }) }) { mut v =>
+                        tab(mut v, l, "yours", "Yours", s.scope == .Yours, .Show(.Yours))
+                        tab(mut v, l, "all", "Everyone", s.scope == .Everyone, .Show(.Everyone))
+                        tab(mut v, l, "later", "Snoozed", s.scope == .Snoozed, .Show(.Snoozed))
+                    }
+                    roster(mut v, l, s, inner)
+                }
+            }
+        }
+        v.row("me", ui.Box { h: pt(40.0), align: .Center, gap: 9.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            face(mut v, l, "face", s.desk.me.name, 24.0)
+            line(mut v, "name", s.desk.me.name, 13.0, MEDIUM, l.text, inner - 126.0)
+            v.space()
+            push_button(mut v, l, "out", "Sign out", "", .Quiet, .SignOut)
+        }
+    }
+}
+
+fn place(mut v: ui.View<Msg>, l: Look, key: str, name: str, glyph: Glyph, on: bool, n: u64, move msg: Msg) {
+    let style: ui.Style = ui.Style { radius: 8.0, corners: .Squircle, pad: ui.Insets.xy(9.0, 0.0), bg: if on { .Some(l.tint(0.08)) } else { .None }, hover_bg: .Some(l.tint(if on { 0.08 } else { 0.045 })) }
+    v.row(key, ui.Box { h: pt(32.0), align: .Center, gap: 10.0, style: v.style(style) }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "g", glyph, 16.0, if on { l.text } else { l.soft })
+        words(mut v, "t", name, 13.5, MEDIUM, if on { l.text } else { l.soft })
+        v.space()
+        if n > 0 {
+            v.row("n", ui.Box { w: .Hug, h: pt(18.0), min_w: 18.0, align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Capsule, bg: .Some(l.blue), pad: ui.Insets.xy(6.0, 0.0) }) }) { mut v =>
+                words(mut v, "t", "$n", 11.0, SEMIBOLD, if l.dark { l.panel } else { l.on_ink })
+            }
+        }
+    }
+}
+
+fn heading(mut v: ui.View<Msg>, l: Look, key: str, name: str) {
+    v.row(key, ui.Box { h: pt(22.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v => words(mut v, "t", name, 12.0, MEDIUM, l.faint) }
+}
+
+fn tab(mut v: ui.View<Msg>, l: Look, key: str, name: str, on: bool, move msg: Msg) {
+    let style: ui.Style = if on {
+        ui.Style { radius: 6.5, corners: .Squircle, bg: .Some(if l.dark { l.line } else { l.raised }), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.1 }
+    } else { ui.Style { radius: 6.5, corners: .Squircle, hover_bg: .Some(l.tint(0.04)) } }
+    v.row(key, ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(style) }) { mut v =>
+        v.on_click(move msg)
+        words(mut v, "t", name, 12.0, MEDIUM, if on { l.text } else { l.soft })
+    }
+    v.describe(if on { ui.SELECTED } else { 0 }, "")
+}
+
+fn projects(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    v.col("projects", ui.Box { gap: 1.0 }) { mut v =>
+        v.row("head", ui.Box { h: pt(24.0), align: .Center, pad: ui.Insets { left: 9.0 } }) { mut v =>
+            words(mut v, "t", "Projects", 12.0, MEDIUM, l.faint)
+            v.space()
+            v.row("add", ui.Box { w: pt(24.0), h: pt(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(l.tint(0.07)) }) }) { mut v =>
+                v.on_click(.ProjectForm(!s.project_form))
+                icon(mut v, "g", if s.project_form { .Close } else { .Plus }, 13.0, l.faint)
+            }
+            v.describe(0, "Add a project")
+        }
+        if s.project_form {
+            v.field("name", "Project name", s.project_name, ui.FieldSpec { h: pt(30.0), style: v.style(field_style(l, 13.0, 30.0, s.project_name.len() == 0)) }) { move t => .Fill(.ProjectName, move t) }
+            v.on_key(.Enter, ui.Mods {}, .AddProject)
+        }
+        for p in s.desk.projects {
+            let on: bool = s.project == p.id
+            v.row("p${p.id}", ui.Box { h: pt(28.0), align: .Center, gap: 10.0, style: v.style(ui.Style { radius: 7.0, corners: .Squircle, pad: ui.Insets.xy(9.0, 0.0), bg: if on { .Some(l.tint(0.08)) } else { .None }, hover_bg: .Some(l.tint(if on { 0.08 } else { 0.045 })) }) }) { mut v =>
+                v.on_click(.Filter(p.id))
+                chip(mut v, l, "chip", p.id, 9.0)
+                line(mut v, "t", p.name, 13.0, if on { MEDIUM } else { REGULAR }, if on { l.text } else { l.soft }, w - 60.0)
+            }
+        }
+    }
+}
+
+fn roster(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let any: bool = false
+    for (name, cards) in s.roster() {
+        if cards.len() == 0 { continue }
+        any = true
+        v.col("g$name", ui.Box { gap: 1.0 }) { mut v =>
+            heading(mut v, l, "head", name)
+            for c in cards { card_row(mut v, l, s, c, w) }
+        }
+    }
+    if !any {
+        let why: str = match s.scope { .Yours => "Threads you start or join show up here.", .Everyone => "Nobody has started a thread yet.", .Snoozed => "Nothing is snoozed." }
+        v.col("none", ui.Box { pad: ui.Insets.xy(9.0, 2.0) }) { mut v => plain(mut v, l, "t", why, 12.5, 18.0, l.faint, w - 18.0) }
+    }
+}
+
+fn card_row(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, w: f32) {
+    let on: bool = s.page == .Thread && s.open == c.id
+    let strong: bool = needs_you(c)
+    v.row("t${c.id}", ui.Box { h: pt(30.0), align: .Center, gap: 9.0, style: v.style(ui.Style { radius: 7.0, corners: .Squircle, pad: ui.Insets.xy(9.0, 0.0), bg: if on { .Some(l.tint(0.08)) } else { .None }, hover_bg: .Some(l.tint(if on { 0.08 } else { 0.045 })) }) }) { mut v =>
+        v.on_click(.Open(c.id))
+        v.row("mark", ui.Box { w: pt(12.0), h: pt(12.0), align: .Center, justify: .Center }) { mut v => status_mark(mut v, l, c) }
+        let at: str = ago(s.now_ms, c.updated_ms)
+        let taken: f32 = 49.0 + std.f32.ceil(v.measure_text(at, ui.Font.sized(11.5, REGULAR))) + (if c.private { 21.0 } else { 0.0 })
+        line(mut v, "t", c.title, 13.0, if strong { MEDIUM } else { REGULAR }, if strong || on { l.text } else { l.soft }, w - taken)
+        if c.private { icon(mut v, "lock", .Lock, 12.0, l.faint) }
+        words(mut v, "at", at, 11.5, REGULAR, l.faint)
+    }
+}
+
+pub fn status_mark(mut v: ui.View<Msg>, l: Look, c: muster.wire.Card) {
+    if busy(c) { spinner(mut v, "spin", 12.0, l.blue) }
+    else if c.status == "waiting" { dot(mut v, "dot", 8.0, l.amber_dot) }
+    else if c.unread && c.follows { dot(mut v, "dot", 8.0, l.blue) }
+    else { chip(mut v, l, "chip", c.project, 7.0) }
+}
+
+fn dot(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color) {
+    v.rect(key, ui.Box { w: pt(size), h: pt(size), style: v.style(ui.Style { corners: .Circle, bg: .Some(color) }) })
+}
+
+// ---- pieces the pages share ----
+
+/// A single-line box `height` tall, with its text in the middle. While it is `blank` the text is its label.
+pub fn field_style(l: Look, size: f32, height: f32, blank: bool) -> ui.Style {
+    let above: f32 = std.f32.floor((height - size * 1.24) / 2.0) - 1.0
+    ui.Style { font: ui.Font.sized(size, REGULAR), color: .Some(if blank { l.faint } else { l.text }), bg: .Some(l.raised), border_w: 1.0, border: .Some(l.line), pressed_border: .Some(l.blue), radius: 9.0, corners: .Squircle, pad: ui.Insets.xy(12.0, above), caret_ink: .Some(l.blue) }
+}
+
+/// The card around a composer: the text, then a row of `tools` with the send button at its end.
+fn composer(mut v: ui.View<Msg>, l: Look, s: State, key: str, hint: str, w: f32, least: u64, verb: str, tools: |mut ui.View<Msg>| -> ()) {
+    let lit: bool = s.draft.focused
+    let card: ui.StyleId = v.style(ui.Style {
+        bg: .Some(l.raised), radius: 14.0, corners: .Squircle, border_w: 1.0, border: .Some(if lit { l.blue.with_alpha(0.55) } else { l.line }),
+        pad: ui.Insets { left: 16.0, right: 10.0, top: 13.0, bottom: 9.0 }, shadow_blur: 14.0, shadow_dy: 3.0, shadow_alpha: if l.dark { 0.25 } else { 0.05 },
+    })
+    v.col(key, ui.Box { w: pt(w), gap: 8.0, style: card }) { mut v =>
+        draft_box(mut v, l, "composer", s.draft, hint, 14.0, w - 28.0, least, 10, .Send)
+        v.row("tools", ui.Box { h: pt(30.0), align: .Center, gap: 6.0 }) { mut v =>
+            tools(mut v)
+            v.space()
+            let ready: bool = !s.draft.is_blank()
+            let fill: ui.Color = if ready { l.ink } else { l.tint(0.08) }
+            v.row("send", ui.Box { w: pt(30.0), h: pt(30.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(fill), hover_bg: .Some(if ready { l.ink.with_alpha(0.85) } else { fill }) }) }) { mut v =>
+                v.on_click(.Send)
+                icon(mut v, "g", .Send, 16.0, if ready { l.on_ink } else { l.faint })
+            }
+            v.describe(if ready { 0 } else { ui.DISABLED }, verb)
+        }
+    }
+}
+
+/// Who hears a message: the agent, or only the people in the thread.
+fn audience(mut v: ui.View<Msg>, l: Look, s: State) {
+    pill(mut v, l, "agent", "Agent", .Bolt, s.to_agent, .ToAgent(true))
+    pill(mut v, l, "note", "Team note", .Note, !s.to_agent, .ToAgent(false))
+}
+
+fn pill(mut v: ui.View<Msg>, l: Look, key: str, name: str, glyph: Glyph, on: bool, move msg: Msg) {
+    let style: ui.Style = ui.Style { corners: .Capsule, pad: ui.Insets.xy(10.0, 0.0), bg: if on { .Some(l.tint(0.08)) } else { .None }, hover_bg: .Some(l.tint(if on { 0.08 } else { 0.045 })) }
+    v.row(key, ui.Box { w: .Hug, h: pt(26.0), align: .Center, gap: 6.0, style: v.style(style) }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "g", glyph, 13.0, if on { l.text } else { l.faint })
+        words(mut v, "t", name, 12.5, MEDIUM, if on { l.text } else { l.faint })
+    }
+    v.describe(if on { ui.SELECTED } else { 0 }, "")
+}
+
+/// The numbered choices an agent left.
+fn step_list(mut v: ui.View<Msg>, l: Look, steps: [muster.wire.Step], w: f32) {
+    v.col("steps", ui.Box { w: pt(w), gap: 6.0 }) { mut v =>
+        for st in steps {
+            let first: bool = st.recommended
+            let style: ui.Style = ui.Style {
+                radius: 11.0, corners: .Squircle, border_w: 1.0, pad: ui.Insets.xy(10.0, 0.0),
+                border: .Some(if first { l.blue.with_alpha(0.35) } else { l.line }), bg: .Some(if first { l.blue_wash } else { l.raised }),
+                hover_bg: .Some(if first { l.blue.with_alpha(0.14) } else { l.sunken }), pressed_bg: .Some(l.blue.with_alpha(0.2)),
+            }
+            v.row("s${st.position}", ui.Box { h: pt(42.0), align: .Center, gap: 11.0, style: v.style(style) }) { mut v =>
+                v.on_click(.Step(st.position))
+                v.row("n", ui.Box { w: pt(22.0), h: pt(22.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, corners: .Squircle, bg: .Some(if first { l.blue } else { l.tint(0.06) }) }) }) { mut v =>
+                    words(mut v, "t", "${st.position}", 12.0, SEMIBOLD, if first { if l.dark { l.panel } else { l.on_ink } } else { l.soft })
+                }
+                line(mut v, "t", st.label, 14.0, if first { MEDIUM } else { REGULAR }, l.text, w - 76.0 - (if first { 96.0 } else { 0.0 }))
+                v.space()
+                if first { words(mut v, "why", "Recommended", 12.0, MEDIUM, l.blue) }
+            }
+        }
+    }
+}
+
+/// What a server calls a request to run a shell command.
+pub const COMMAND: str = "Run a command"
+
+/// Something an agent wants to know, with the answers it offers.
+fn question_card(mut v: ui.View<Msg>, l: Look, a: muster.wire.Approval, w: f32) {
+    let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.amber_wash), border_w: 1.0, border: .Some(l.amber.with_alpha(0.3)), radius: 13.0, corners: .Squircle, pad: ui.Insets.all(16.0) })
+    v.col("a${a.id}", ui.Box { w: pt(w), gap: 12.0, style: card }) { mut v =>
+        plain(mut v, l, "t", a.title, 14.5, 21.0, l.text, w - 32.0)
+        v.col("c", ui.Box { w: pt(w - 32.0), gap: 6.0 }) { mut v =>
+            for i in 0..a.choices.len() {
+                let style: ui.Style = ui.Style { radius: 10.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), bg: .Some(l.raised), hover_bg: .Some(l.sunken), pressed_bg: .Some(l.tint(0.1)), pad: ui.Insets.xy(13.0, 10.0) }
+                v.col("c$i", ui.Box { w: pt(w - 32.0), style: v.style(style) }) { mut v =>
+                    v.on_click(.Choose(a.id, i.to_i64()))
+                    plain(mut v, l, "t", a.choices[i], 14.0, 20.0, l.text, w - 60.0)
+                }
+            }
+        }
+        v.row("do", ui.Box {}) { mut v => push_button(mut v, l, "no", "Skip", "", .Plain, .Decide(a.id, false)) }
+    }
+}
+
+/// Something an agent will not do until somebody says so.
+fn approval_card(mut v: ui.View<Msg>, l: Look, a: muster.wire.Approval, w: f32) {
+    if a.choices.len() > 0 { question_card(mut v, l, a, w); return }
+    let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.amber_wash), border_w: 1.0, border: .Some(l.amber.with_alpha(0.3)), radius: 13.0, corners: .Squircle, pad: ui.Insets.all(16.0) })
+    v.col("a${a.id}", ui.Box { w: pt(w), gap: 12.0, style: card }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+            icon(mut v, "g", if !a.permission { .Out } else if a.title.starts_with(COMMAND) { .Terminal } else { .Compose }, 15.0, l.amber)
+            line(mut v, "t", if a.permission { "${a.title}?" } else { "Send ${outgoing(a.title)}?" }, 14.0, SEMIBOLD, l.text, w - 60.0)
+        }
+        // All of it, wrapped: nobody should allow what they cannot see.
+        if !a.permission { plain(mut v, l, "body", a.detail, 13.5, 20.0, l.text, w - 32.0) }
+        else if a.detail != a.title {
+            v.col("body", ui.Box { w: pt(w - 32.0), style: v.style(ui.Style { bg: .Some(l.panel), radius: 9.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), pad: ui.Insets.xy(12.0, 9.0) }) }) { mut v =>
+                listing(mut v, l, "t", a.detail, 12.5, l.text, w - 56.0, 0)
+            }
+        }
+        v.row("do", ui.Box { gap: 8.0 }) { mut v =>
+            push_button(mut v, l, "yes", if a.permission { "Allow" } else { "Approve and send" }, "", .Primary, .Decide(a.id, true))
+            push_button(mut v, l, "no", "Decline", "", .Plain, .Decide(a.id, false))
+        }
+    }
+}
+
+const SNOOZES: [(str, i64); 4] = [("For an hour", 60), ("For 3 hours", 180), ("Until tomorrow", 1440), ("For a week", 10_080)]
+
+/// Floats over the window. The number beside each choice picks it.
+fn snooze_menu(mut v: ui.View<Msg>, l: Look, s: State) {
+    // A topic counts down from zero.
+    let (title, snoozed): (str, bool) = if s.snoozing < 0 { (if s.topic_here() is .Some(o) { first_line(o.topic.body) } else { "" }, false) } else { match s.card(s.snoozing) { .Some(c) => (c.title.clone(), c.snoozed), .None => return } }
+    let id: i64 = s.snoozing
+    v.col("snooze", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: SIDE_W, top: 150.0 }, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, if l.dark { 0.4 } else { 0.12 })), fade_enter: true }) }) { mut v =>
+        v.on_click(.SnoozeMenu(0))
+        // While this is up, only what is inside it hears the keyboard.
+        for i in 0..SNOOZES.len() { v.key(letter("${i + 1}"), ui.Mods {}, .Snooze(id, SNOOZES[i].1)) }
+        if snoozed { v.key(letter("${SNOOZES.len() + 1}"), ui.Mods {}, .Snooze(id, 0)) }
+        v.key(.Escape, ui.Mods {}, .Escape)
+        let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.raised), border_w: 1.0, border: .Some(l.line), radius: 16.0, corners: .Squircle, pad: ui.Insets.all(8.0), shadow_blur: 50.0, shadow_dy: 18.0, shadow_alpha: 0.25 })
+        v.col("card", ui.Box { w: pt(320.0), gap: 1.0, style: card }) { mut v =>
+            v.col("t", ui.Box { gap: 3.0, pad: ui.Insets { left: 10.0, top: 8.0, bottom: 10.0 } }) { mut v =>
+                words(mut v, "t", "Snooze", 15.0, SEMIBOLD, l.text)
+                line(mut v, "c", title, 12.5, REGULAR, l.faint, 280.0)
+            }
+            for i in 0..SNOOZES.len() { menu_row(mut v, l, "m$i", SNOOZES[i].0, "${i + 1}", .Snooze(id, SNOOZES[i].1)) }
+            if snoozed { menu_row(mut v, l, "wake", "Bring back now", "${SNOOZES.len() + 1}", .Snooze(id, 0)) }
+        }
+    }
+}
+
+fn menu_row(mut v: ui.View<Msg>, l: Look, key: str, label: str, key_cap: str, move msg: Msg) {
+    v.row(key, ui.Box { h: pt(34.0), align: .Center, style: v.style(ui.Style { radius: 7.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 0.0), hover_bg: .Some(l.tint(0.06)) }) }) { mut v =>
+        v.on_click(move msg)
+        words(mut v, "t", label, 14.0, REGULAR, l.text)
+        v.space()
+        words(mut v, "k", key_cap, 12.0, MEDIUM, l.faint)
+    }
+}
+
+fn notice(mut v: ui.View<Msg>, l: Look, text: str) {
+    v.col("notice", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { bottom: 26.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.row("line", ui.Box { justify: .Center }) { mut v =>
+            v.row("card", ui.Box { w: .Hug, align: .Center, gap: 12.0, style: v.style(ui.Style { bg: .Some(l.ink), radius: 11.0, corners: .Squircle, pad: ui.Insets { left: 15.0, top: 9.0, right: 9.0, bottom: 9.0 }, shadow_blur: 26.0, shadow_dy: 8.0, shadow_alpha: 0.25, fade_enter: true }) }) { mut v =>
+                plain(mut v, l, "t", text, 13.0, 19.0, l.on_ink, notice_width(mut v, text))
+                v.row("x", ui.Box { w: pt(24.0), h: pt(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(l.on_ink.with_alpha(0.12)) }) }) { mut v =>
+                    v.on_click(.Dismiss)
+                    icon(mut v, "g", .Close, 13.0, l.on_ink.with_alpha(0.7))
+                }
+                v.describe(0, "Dismiss")
+            }
+        }
+    }
+}
+
+fn notice_width(mut v: ui.View<Msg>, text: str) -> f32 {
+    let w: f32 = v.measure_text(text, ui.Font.sized(13.0, REGULAR)) + 2.0
+    if w > 460.0 { 460.0 } else { w }
+}

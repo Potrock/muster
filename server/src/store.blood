@@ -1,0 +1,542 @@
+/// Everything Muster remembers. Each write that spans rows runs in one transaction, so a process
+/// that stops at any instruction leaves either the whole step or none of it.
+namespace muster
+
+/// Why a request was turned down. None of these change anything.
+@derive(Eq, Show)
+pub enum Refused {
+    /// No valid session came with the request.
+    SignedOut,
+    /// The thing does not exist, or the asker may not know that it does.
+    Missing,
+    /// It exists, but its state no longer allows this.
+    TooLate,
+    /// The input breaks a rule the asker can fix.
+    Invalid { why: str },
+}
+
+/// Whose eyes a read happens through. Every query that returns thread content takes one, and the
+/// condition it adds is the only thing standing between a private thread and everyone else.
+@derive(Copy, Eq, Show)
+pub enum Reader {
+    /// Threads open to the organisation, and nothing more.
+    Org,
+    /// The same, plus the private threads this member owns.
+    Member { id: i64 },
+}
+
+/// The owner id that unlocks private rows. Ids start at 1, so 0 matches none of them.
+pub fn Reader.owner_key(r: Reader) -> i64 {
+    match r { .Org => 0, .Member { id } => id }
+}
+
+pub const MAX_BODY: u64 = 32_000
+pub const MAX_TITLE: u64 = 140
+pub const SESSION_MS: i64 = 30 * 24 * 3_600_000
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// Cuts `s` to at most `max` bytes without splitting a character.
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let end: u64 = s.floor_char_boundary(max)
+    let head: view str = s[0..end]
+    "$head…"
+}
+
+/// One line of `s`, short enough for a list.
+pub fn one_line(s: str, max: u64) -> str {
+    let flat: str = s.replace("\r", " ").replace("\n", " ")
+    clip(flat.trim(), max)
+}
+
+fn valid_text(s: str, what: str, max: u64) -> str fails { Refused } {
+    let t: str = s.trim()
+    if t.len() == 0 { fail .Invalid { why: "$what is empty." } }
+    if t.len() > max { fail .Invalid { why: "$what is longer than $max characters." } }
+    t
+}
+
+// ---- people and sessions ----
+
+pub fn valid_handle(s: str) -> bool {
+    if s.len() == 0 || s.len() > 24 { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false }
+    }
+    true
+}
+
+fn fresh_key() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.hex_str(std.sys.Random.bytes(32)?)
+}
+
+/// Keys are 256 random bits, so one fast hash is enough: there is nothing to guess.
+fn key_hash(key: str) -> str {
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(key)))
+}
+
+/// Adds a member and returns their access key, which is stored only as a hash.
+pub fn add_member(handle: str, name: str) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+{
+    if !valid_handle(handle) { fail .Invalid { why: "A handle is 1 to 24 lowercase letters, digits or dashes." } }
+    let shown: str = valid_text(name, "The name", 80)?
+    if sql.scalar<i64>("SELECT count(*) FROM members WHERE handle = ?", [sql.text(handle)])? > 0 {
+        fail .Invalid { why: "@$handle is taken." }
+    }
+    let key: str = fresh_key()?
+    let hashed: str = key_hash(key)
+    let at: i64 = now_ms()
+    let _ = sql"INSERT INTO members(handle, name, key_hash, created_ms) VALUES($handle, $shown, $hashed, $at)".exec()?
+    key
+}
+
+/// Replaces a member's access key and ends every session they have.
+pub fn rekey_member(handle: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
+    let .Some(id) = sql.scalar_opt<i64>("SELECT id FROM members WHERE handle = ?", [sql.text(handle)])? else { fail .Missing }
+    let key: str = fresh_key()?
+    let hashed: str = key_hash(key)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"UPDATE members SET key_hash = $hashed WHERE id = $id")?
+        let _ = tx.exec(sql"DELETE FROM sessions WHERE member_id = $id")?
+    })?
+    key
+}
+
+/// Trades an access key for a session id, or `.None` when nobody holds that key.
+pub fn sign_in(key: str) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let hashed: str = key_hash(key.trim())
+    let .Some(member) = sql.scalar_opt<i64>("SELECT id FROM members WHERE key_hash = ?", [sql.text(hashed)])? else { return .None }
+    let session: str = fresh_key()?
+    let session_hash: str = key_hash(session)
+    let at: i64 = now_ms()
+    let expires: i64 = at + SESSION_MS
+    let _ = sql"DELETE FROM sessions WHERE expires_ms <= $at".exec()?
+    let _ = sql"INSERT INTO sessions(id_hash, member_id, expires_ms) VALUES($session_hash, $member, $expires)".exec()?
+    .Some(session)
+}
+
+pub fn sign_out(session: str) needs { sql.Db } fails { sql.Error } {
+    let hashed: str = key_hash(session)
+    let _ = sql"DELETE FROM sessions WHERE id_hash = $hashed".exec()?
+}
+
+pub fn session_member(session: str) -> Option<Member> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let hashed: str = key_hash(session)
+    let at: i64 = now_ms()
+    sql"SELECT m.id, m.handle, m.name FROM sessions s JOIN members m ON m.id = s.member_id WHERE s.id_hash = $hashed AND s.expires_ms > $at".query_opt<Member>()?
+}
+
+pub fn members() -> Vec<Member> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, handle, name FROM members ORDER BY handle".query_as<Member>()?
+}
+
+pub fn member_by_key(key: str) -> Option<Member> needs { sql.Db } fails { sql.Error } {
+    let hashed: str = key_hash(key)
+    sql"SELECT id, handle, name FROM members WHERE key_hash = $hashed".query_opt<Member>()?
+}
+
+pub fn member_by_handle(handle: str) -> Option<Member> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, handle, name FROM members WHERE handle = $handle".query_opt<Member>()?
+}
+
+// ---- projects ----
+
+pub fn projects() -> Vec<Project> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, slug, name FROM projects ORDER BY name".query_as<Project>()?
+}
+
+pub fn add_project(slug: str, name: str) -> i64 needs { sql.Db } fails { sql.Error, Refused } {
+    if !valid_handle(slug) { fail .Invalid { why: "A project slug is 1 to 24 lowercase letters, digits or dashes." } }
+    let shown: str = valid_text(name, "The project name", 60)?
+    if sql.scalar<i64>("SELECT count(*) FROM projects WHERE slug = ?", [sql.text(slug)])? > 0 {
+        fail .Invalid { why: "There is already a project called $slug." }
+    }
+    sql"INSERT INTO projects(slug, name) VALUES($slug, $shown) RETURNING id".scalar<i64>()?
+}
+
+/// Points a project at a git repository on this machine. Command-line agents then get a working copy
+/// of it for each thread.
+pub fn set_project_folder(slug: str, folder: str) needs { sql.Db } fails { sql.Error, Refused } {
+    if sql"UPDATE projects SET folder = $folder WHERE slug = $slug".exec()? == 0 { fail .Missing }
+}
+
+pub fn project_folder(project: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT folder FROM projects WHERE id = $project".scalar<str>()?
+}
+
+pub fn project_by_slug(slug: str) -> Option<Project> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, slug, name FROM projects WHERE slug = $slug".query_opt<Project>()?
+}
+
+// ---- the pulse ----
+
+/// A number that grows with every visible change. Open pages poll it to know when to redraw.
+pub fn beat() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT beat FROM pulse WHERE id = 1".scalar<i64>()?
+}
+
+pub fn touch(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE pulse SET beat = beat + 1 WHERE id = 1")?
+}
+
+// ---- events ----
+
+/// What gets written to the log. `member` is 0 when an agent or Muster itself is speaking.
+pub struct Note {
+    pub thread: i64,
+    pub kind: str,
+    pub body: str,
+    pub member: i64 = 0,
+    pub detail: str = "",
+    pub amount: i64 = 0,
+}
+
+/// Appends one event. The log takes inserts only; triggers refuse everything else.
+pub fn record(tx: sql.Tx, note: Note) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at: i64 = now_ms()
+    let id: i64 = tx.scalar<i64>(sql"INSERT INTO events(thread_id, member_id, kind, body, detail, amount, at_ms) VALUES(${note.thread}, ${note.member}, ${note.kind}, ${note.body}, ${note.detail}, ${note.amount}, $at) RETURNING id")?
+    let _ = tx.exec(sql"UPDATE threads SET updated_ms = $at WHERE id = ${note.thread}")?
+    touch(tx)?
+    id
+}
+
+/// Appends an event that asks people to look: it moves the thread to the top of their roster.
+pub fn record_loud(tx: sql.Tx, note: Note) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id: i64 = record(tx, note)?
+    let _ = tx.exec(sql"UPDATE threads SET attention_event = $id WHERE id = ${note.thread}")?
+    id
+}
+
+pub fn thread_events(thread: i64, limit: i64) -> Vec<Event> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<Event> = sql"SELECT e.id, e.thread_id, e.member_id, coalesce(m.name, '') AS who, e.kind, e.body, e.detail, e.amount, e.at_ms FROM events e LEFT JOIN members m ON m.id = e.member_id WHERE e.thread_id = $thread ORDER BY e.id DESC LIMIT $limit".query_as<Event>()?
+    rows.reverse()
+    rows
+}
+
+/// Finds events whose text contains `needle`, newest first, among threads `reader` may see.
+pub fn search_log(reader: Reader, needle: str, limit: i64) -> Vec<Hit> needs { sql.Db } fails { sql.Error } {
+    let key: i64 = reader.owner_key()
+    let sought: str = needle.trim()
+    if sought.len() == 0 { return [] }
+    sql"SELECT e.thread_id, t.title, coalesce(m.name, '') AS who, e.kind, e.body, e.at_ms FROM events e JOIN threads t ON t.id = e.thread_id LEFT JOIN members m ON m.id = e.member_id WHERE (t.audience = 'org' OR t.owner_id = $key) AND (instr(lower(e.body), lower($sought)) > 0 OR instr(lower(t.title), lower($sought)) > 0) ORDER BY e.id DESC LIMIT $limit".query_as<Hit>()?
+}
+
+// ---- threads ----
+
+const THREAD_COLUMNS: str = "t.id, t.project_id, p.name AS project, t.owner_id, m.name AS owner, t.title, t.audience, t.status, t.attention_event, t.last_turn, t.updated_ms, t.agent FROM threads t JOIN projects p ON p.id = t.project_id JOIN members m ON m.id = t.owner_id"
+
+pub fn thread_for(reader: Reader, id: i64) -> Thread needs { sql.Db } fails { sql.Error, Refused } {
+    let key: i64 = reader.owner_key()
+    let .Some(t) = sql.query_opt<Thread>(
+        "SELECT $THREAD_COLUMNS WHERE t.id = ? AND (t.audience = 'org' OR t.owner_id = ?)",
+        [sql.int(id), sql.int(key)],
+    )? else { fail .Missing }
+    t
+}
+
+/// The same thread for the agent working in it, which has nobody to hide it from.
+pub fn thread_by_id(id: i64) -> Thread needs { sql.Db } fails { sql.Error } {
+    sql.query_one<Thread>("SELECT $THREAD_COLUMNS WHERE t.id = ?", [sql.int(id)])?
+}
+
+/// What an agent working in `t` may read. A private thread sees what its owner sees; a thread the
+/// organisation can read must never quote a private one, so it sees only what everyone does.
+pub fn Thread.reader(t: Thread) -> Reader {
+    if t.audience == "owner" { .Member { id: t.owner_id } } else { .Org }
+}
+
+pub fn live_threads(reader: Reader, limit: i64) -> Vec<Thread> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Thread>(
+        "SELECT $THREAD_COLUMNS WHERE (t.audience = 'org' OR t.owner_id = ?) ORDER BY (t.status IN ('queued', 'running', 'waiting')) DESC, t.updated_ms DESC LIMIT ?",
+        [sql.int(reader.owner_key()), sql.int(limit)],
+    )?
+}
+
+/// The roster `member` sees, newest first. `project` 0 means every project.
+pub fn roster(member: i64, project: i64) -> Vec<Card> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at: i64 = now_ms()
+    sql"SELECT t.id, t.project_id, t.title, p.name AS project, m.name AS owner, t.audience, t.status, t.updated_ms, (t.attention_event > coalesce(s.read_event, 0)) AS unread, (s.member_id IS NOT NULL) AS follows, coalesce(s.pinned, 0) AS pinned, (coalesce(s.snooze_until_ms, 0) > $at) AS snoozed, t.agent FROM threads t JOIN projects p ON p.id = t.project_id JOIN members m ON m.id = t.owner_id LEFT JOIN participants s ON s.thread_id = t.id AND s.member_id = $member WHERE (t.audience = 'org' OR t.owner_id = $member) AND ($project = 0 OR t.project_id = $project) ORDER BY coalesce(s.pinned, 0) DESC, t.updated_ms DESC LIMIT 200".query_as<Card>()?
+}
+
+fn follow(tx: sql.Tx, thread: i64, member: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO participants(thread_id, member_id) VALUES($thread, $member) ON CONFLICT(thread_id, member_id) DO NOTHING")?
+}
+
+/// Acting in a thread means having seen it, and ends any snooze.
+fn mark_seen(tx: sql.Tx, thread: i64, member: i64) needs { sql.Db } fails { sql.Error } {
+    follow(tx, thread, member)?
+    let seen: i64 = tx.scalar<i64>(sql"SELECT attention_event FROM threads WHERE id = $thread")?
+    let _ = tx.exec(sql"UPDATE participants SET read_event = $seen, snooze_until_ms = 0 WHERE thread_id = $thread AND member_id = $member")?
+}
+
+/// Queues a turn unless one is already on its way. A turn in progress picks new messages up itself.
+pub fn wake(tx: sql.Tx, thread: i64, hops: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let active: i64 = tx.scalar<i64>(sql"SELECT count(*) FROM turns WHERE thread_id = $thread AND state IN ('queued', 'running', 'waiting')")?
+    if active > 0 {
+        let _ = tx.exec(sql"UPDATE turns SET hops = max(hops, $hops) WHERE thread_id = $thread AND state IN ('queued', 'running', 'waiting')")?
+        return
+    }
+    let at: i64 = now_ms()
+    let _ = tx.exec(sql"INSERT INTO turns(thread_id, state, hops, created_ms) VALUES($thread, 'queued', $hops, $at)")?
+    let _ = tx.exec(sql"UPDATE threads SET status = 'queued' WHERE id = $thread")?
+}
+
+/// A new thread and the message that starts it.
+pub struct Opening {
+    pub project: i64,
+    pub owner: i64,
+    pub title: str,
+    pub prompt: str,
+    pub private: bool = false,
+    pub agent: str,
+    /// Set when an agent opened it: the thread it came from.
+    pub from_thread: i64 = 0,
+    pub hops: i64 = 0,
+    /// Set when a schedule opened it.
+    pub automation: i64 = 0,
+    /// Set when it is work from the board: the topic, and its channel in `detail`.
+    pub topic: i64 = 0,
+    pub detail: str = "",
+}
+
+pub fn open_thread_in(tx: sql.Tx, o: Opening) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let prompt: str = valid_text(o.prompt, "The message", MAX_BODY)?
+    let title: str = if o.title.trim().len() == 0 { one_line(prompt, 72) } else { clip(o.title.trim(), MAX_TITLE) }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM projects WHERE id = ${o.project}")? == 0 {
+        fail .Invalid { why: "Choose a project." }
+    }
+    let audience: str = if o.private { "owner" } else { "org" }
+    let at: i64 = now_ms()
+    let id: i64 = tx.scalar<i64>(sql"INSERT INTO threads(project_id, owner_id, title, audience, agent, created_ms, updated_ms) VALUES(${o.project}, ${o.owner}, $title, $audience, ${o.agent}, $at, $at) RETURNING id")?
+    follow(tx, id, o.owner)?
+    let machine: bool = o.from_thread > 0 || o.automation > 0 || o.topic > 0
+    let _ = record(tx, Note {
+        thread: id,
+        kind: if o.topic > 0 { "board" } else if o.from_thread > 0 { "nudge" } else if o.automation > 0 { "scheduled" } else { "message" },
+        body: prompt,
+        member: if machine { 0 } else { o.owner },
+        amount: if o.topic > 0 { o.topic } else { o.from_thread },
+        detail: o.detail.clone(),
+    })?
+    wake(tx, id, o.hops)?
+    id
+}
+
+pub fn open_thread(o: Opening) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 { open_thread_in(tx, o)? })?
+}
+
+/// A member speaks in a thread. `to_agent` wakes it; otherwise the words are for teammates, and
+/// the agent reads them the next time it works.
+pub fn say(member: i64, thread: i64, body: str, to_agent: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let text: str = valid_text(body, "The message", MAX_BODY)?
+    let _ = thread_for(.Member { id: member }, thread)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let kind: str = if to_agent { "message" } else { "note" }
+        // A note asks the others to look; a message to the agent does not need them yet.
+        let note: Note = Note { thread, kind, body: text, member }
+        let _ = if to_agent { record(tx, note)? } else { record_loud(tx, note)? }
+        mark_seen(tx, thread, member)?
+        if to_agent { wake(tx, thread, 0)? }
+    })?
+}
+
+/// The numbered choices the agent left when it last finished. Empty once anybody has moved on.
+pub fn next_steps(t: Thread) -> Vec<NextStep> needs { sql.Db } fails { sql.Error } {
+    if t.status != "resting" { return [] }
+    sql"SELECT position, label, prompt, recommended FROM next_steps WHERE turn_id = ${t.last_turn} ORDER BY position".query_as<NextStep>()?
+}
+
+/// The last thing an agent reported, asked for or stumbled on in a thread.
+pub fn last_word(thread: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce((SELECT body FROM events WHERE thread_id = $thread AND kind IN ('finish', 'request', 'trouble') ORDER BY id DESC LIMIT 1), '')".scalar<str>()?
+}
+
+/// Takes choice number `position` of the turn the member was looking at. If someone else got there
+/// first, the turn has moved on and this is `TooLate` rather than a second, stale instruction.
+pub fn take_step(member: i64, thread: i64, turn: i64, position: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let _ = thread_for(.Member { id: member }, thread)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let current: i64 = tx.scalar<i64>(sql"SELECT count(*) FROM threads WHERE id = $thread AND status = 'resting' AND last_turn = $turn")?
+        if current == 0 { fail Refused.TooLate }
+        let .Some(prompt) = tx.scalar_opt<str>(sql"SELECT prompt FROM next_steps WHERE turn_id = $turn AND position = $position")? else { fail Refused.Missing }
+        let _ = record(tx, Note { thread, kind: "message", body: prompt, member })?
+        mark_seen(tx, thread, member)?
+        wake(tx, thread, 0)?
+    })?
+}
+
+pub fn mark_read(member: i64, thread: i64) needs { sql.Db } fails { sql.Error, Refused } {
+    let _ = thread_for(.Member { id: member }, thread)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        // Looking around does not make someone else's thread yours to answer.
+        if tx.scalar_opt<i64>(sql"SELECT 1 FROM participants WHERE thread_id = $thread AND member_id = $member")? is .None { return }
+        mark_seen(tx, thread, member)?
+        touch(tx)?
+    })?
+}
+
+pub fn mark_unread(member: i64, thread: i64) needs { sql.Db } fails { sql.Error, Refused } {
+    let _ = thread_for(.Member { id: member }, thread)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        follow(tx, thread, member)?
+        let _ = tx.exec(sql"UPDATE participants SET read_event = 0 WHERE thread_id = $thread AND member_id = $member")?
+        touch(tx)?
+    })?
+}
+
+pub fn snooze(member: i64, thread: i64, minutes: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    if minutes < 0 || minutes > 60 * 24 * 90 { fail .Invalid { why: "Snooze for up to 90 days." } }
+    let _ = thread_for(.Member { id: member }, thread)?
+    let until: i64 = if minutes == 0 { 0 } else { now_ms() + minutes * 60_000 }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        follow(tx, thread, member)?
+        let _ = tx.exec(sql"UPDATE participants SET snooze_until_ms = $until WHERE thread_id = $thread AND member_id = $member")?
+        touch(tx)?
+    })?
+}
+
+pub fn set_pinned(member: i64, thread: i64, pinned: bool) needs { sql.Db } fails { sql.Error, Refused } {
+    let _ = thread_for(.Member { id: member }, thread)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        follow(tx, thread, member)?
+        let _ = tx.exec(sql"UPDATE participants SET pinned = $pinned WHERE thread_id = $thread AND member_id = $member")?
+        touch(tx)?
+    })?
+}
+
+/// Asks the agent to stop. One that has not started, or is waiting on a person, stops at once; one
+/// that is working stops at its next step.
+pub fn request_stop(member: i64, thread: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let _ = thread_for(.Member { id: member }, thread)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let .Some(turn) = tx.query_opt<Turn>(sql"SELECT id, thread_id, state, hops, steps, stop_requested, claimed_ms, worked_ms FROM turns WHERE thread_id = $thread AND state IN ('queued', 'running', 'waiting')")? else { fail Refused.TooLate }
+        let _ = tx.exec(sql"UPDATE turns SET stop_requested = 1, not_before_ms = 0 WHERE id = ${turn.id}")?
+        if turn.state == "waiting" {
+            let at: i64 = now_ms()
+            let _ = tx.exec(sql"UPDATE approvals SET state = 'withdrawn', decided_by = $member, decided_ms = $at WHERE thread_id = $thread AND state = 'open'")?
+            let _ = tx.exec(sql"UPDATE turns SET state = 'queued' WHERE id = ${turn.id}")?
+            let _ = tx.exec(sql"UPDATE threads SET status = 'queued' WHERE id = $thread")?
+        }
+        follow(tx, thread, member)?
+        touch(tx)?
+    })?
+}
+
+/// Tries again after a failure, from where it left off.
+pub fn retry(member: i64, thread: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let t: Thread = thread_for(.Member { id: member }, thread)?
+    if t.status != "failed" { fail .TooLate }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        mark_seen(tx, thread, member)?
+        wake(tx, thread, 0)?
+        touch(tx)?
+    })?
+}
+
+pub fn active_turn(thread: i64) -> Option<Turn> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, thread_id, state, hops, steps, stop_requested, claimed_ms, worked_ms FROM turns WHERE thread_id = $thread AND state IN ('queued', 'running', 'waiting')".query_opt<Turn>()?
+}
+
+/// The command running right now in a thread, for the page to show.
+pub fn running_call(thread: i64) -> Option<Call> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, turn_id, thread_id, call_key, tool, input, state, approved, failed, output FROM calls WHERE thread_id = $thread AND state = 'running' ORDER BY id DESC LIMIT 1".query_opt<Call>()?
+}
+
+// ---- approvals ----
+
+pub fn open_approvals(thread: i64) -> Vec<Approval> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT a.id, a.call_id, a.thread_id, a.title, a.detail, (c.tool = 'permission') AS permission, a.choices FROM approvals a JOIN calls c ON c.id = a.call_id WHERE a.thread_id = $thread AND a.state = 'open' ORDER BY a.id".query_as<Approval>()?
+}
+
+/// Records one member's decision. The first decision wins; a second gets `TooLate`.
+pub fn decide(member: i64, approval: i64, approve: bool, reason: str, choice: i64 = -1) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let .Some(a) = sql"SELECT a.id, a.call_id, a.thread_id, a.title, a.detail, (c.tool = 'permission') AS permission, a.choices FROM approvals a JOIN calls c ON c.id = a.call_id WHERE a.id = $approval".query_opt<Approval>()? else { fail .Missing }
+    let _ = thread_for(.Member { id: member }, a.thread_id)?
+    let why: str = clip(reason.trim(), 2_000)
+    let offers: Vec<str> = a.offers()
+    let asks: bool = offers.len() > 0
+    let picked: i64 = if asks && approve { choice } else { -1 }
+    if asks && approve && (picked < 0 || picked >= offers.len().to_i64()) { fail .Invalid { why: "Choose one of the answers." } }
+    // The log says what was allowed, not only that something was.
+    let said: str = if picked >= 0 { offers[picked.to_u64()].clone() } else if asks { why.clone() } else if a.permission && why.len() == 0 && a.detail != a.title { one_line(a.detail, 300) } else { why.clone() }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let at: i64 = now_ms()
+        let state: str = if approve { "approved" } else { "declined" }
+        let changed: i64 = tx.exec(sql"UPDATE approvals SET state = $state, choice = $picked, decided_by = $member, decided_ms = $at WHERE id = $approval AND state = 'open'")?
+        if changed == 0 { fail Refused.TooLate }
+        if picked >= 0 {
+            let answer: str = "A teammate chose: $said"
+            let _ = tx.exec(sql"UPDATE calls SET state = 'done', approved = 1, output = $answer WHERE id = ${a.call_id} AND state = 'held'")?
+        } else if approve {
+            let _ = tx.exec(sql"UPDATE calls SET state = 'ready', approved = 1 WHERE id = ${a.call_id} AND state = 'held'")?
+        } else {
+            let answer: str = if asks { "A teammate skipped this question. Use your own judgement." } else if why.len() == 0 { "A teammate declined this. Do not try it again unless they ask for it." } else { "A teammate declined this and said: $why" }
+            let _ = tx.exec(sql"UPDATE calls SET state = 'done', failed = 1, output = $answer WHERE id = ${a.call_id} AND state = 'held'")?
+        }
+        let _ = record(tx, Note { thread: a.thread_id, kind: state, body: a.title, detail: said, member, amount: if asks { 2 } else if a.permission { 1 } else { 0 } })?
+        mark_seen(tx, a.thread_id, member)?
+        let still_open: i64 = tx.scalar<i64>(sql"SELECT count(*) FROM approvals WHERE thread_id = ${a.thread_id} AND state = 'open'")?
+        if still_open == 0 {
+            // A turn that has not parked yet will see the answer itself.
+            let parked: i64 = tx.exec(sql"UPDATE turns SET state = 'queued', not_before_ms = 0 WHERE thread_id = ${a.thread_id} AND state = 'waiting'")?
+            if parked > 0 { let _ = tx.exec(sql"UPDATE threads SET status = 'queued' WHERE id = ${a.thread_id}")? }
+        }
+    })?
+}
+
+// ---- automations ----
+
+const AUTOMATION_COLUMNS: str = "a.id, a.project_id, p.name AS project, a.owner_id, m.name AS owner, a.title, a.prompt, a.every_min, a.enabled, a.next_ms, a.last_thread, a.agent FROM automations a JOIN projects p ON p.id = a.project_id JOIN members m ON m.id = a.owner_id"
+
+pub fn automations() -> Vec<Automation> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Automation>("SELECT $AUTOMATION_COLUMNS ORDER BY a.enabled DESC, a.title", [])?
+}
+
+pub fn add_automation(owner: i64, project: i64, title: str, prompt: str, every_min: i64, first_ms: i64, agent: str) -> i64
+    needs { sql.Db } fails { sql.Error, Refused }
+{
+    let named: str = valid_text(title, "The title", MAX_TITLE)?
+    let text: str = valid_text(prompt, "The instructions", MAX_BODY)?
+    if every_min < 5 || every_min > 60 * 24 * 31 { fail .Invalid { why: "Run every 5 minutes at most, and every 31 days at least." } }
+    if sql.scalar<i64>("SELECT count(*) FROM projects WHERE id = ?", [sql.int(project)])? == 0 { fail .Invalid { why: "Choose a project." } }
+    sql"INSERT INTO automations(project_id, owner_id, title, prompt, every_min, next_ms, agent) VALUES($project, $owner, $named, $text, $every_min, $first_ms, $agent) RETURNING id".scalar<i64>()?
+}
+
+pub fn set_automation_enabled(id: i64, enabled: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let at: i64 = now_ms()
+    let changed: i64 = sql"UPDATE automations SET enabled = $enabled, next_ms = CASE WHEN $enabled THEN max(next_ms, $at + every_min * 60000) ELSE next_ms END WHERE id = $id".exec()?
+    if changed == 0 { fail .Missing }
+}
+
+pub fn run_automation_soon(id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let at: i64 = now_ms()
+    if sql"UPDATE automations SET next_ms = $at, enabled = 1 WHERE id = $id".exec()? == 0 { fail .Missing }
+}
+
+/// Opens one thread for each automation that is due, and returns how many it opened. A schedule
+/// missed while Muster was down runs once, not once per missed slot. One whose last thread is still
+/// working skips its turn instead of piling up behind it.
+pub fn start_due_automations() -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        let at: i64 = now_ms()
+        let due: Vec<Automation> = tx.query_as<Automation>(sql"SELECT a.id, a.project_id, '' AS project, a.owner_id, '' AS owner, a.title, a.prompt, a.every_min, a.enabled, a.next_ms, a.last_thread, a.agent FROM automations a WHERE a.enabled = 1 AND a.next_ms <= $at ORDER BY a.next_ms LIMIT 20")?
+        let opened: u64 = 0
+        for a in due {
+            let step: i64 = a.every_min * 60_000
+            let next: i64 = a.next_ms + ((at - a.next_ms) / step + 1) * step
+            let busy: i64 = tx.scalar<i64>(sql"SELECT count(*) FROM threads WHERE id = ${a.last_thread} AND status IN ('queued', 'running', 'waiting')")?
+            if busy > 0 {
+                let _ = tx.exec(sql"UPDATE automations SET next_ms = $next WHERE id = ${a.id}")?
+            } else {
+                let thread: i64 = open_thread_in(tx, Opening { project: a.project_id, owner: a.owner_id, title: a.title.clone(), prompt: a.prompt.clone(), automation: a.id, agent: a.agent.clone() })?
+                let _ = tx.exec(sql"UPDATE automations SET next_ms = $next, last_thread = $thread WHERE id = ${a.id}")?
+                opened += 1
+            }
+        }
+        opened
+    })?
+}

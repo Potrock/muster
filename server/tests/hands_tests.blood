@@ -1,0 +1,235 @@
+/// Sandboxes: how Vercel is spoken to, the tools Claude Code works there with, and whole turns with the
+/// code going in and the commits coming out. The sandbox in these is a folder.
+namespace muster.tests
+
+fn account() -> muster.VercelAccount { muster.VercelAccount { url: "https://vercel.test", token: "tok", team: "team_1", project: "prj_1" } }
+
+const AWAKE: str = r#"{"sandbox":{"name":"box"},"session":{"id":"s1","status":"running","cwd":"/vercel/sandbox","startedAt":1000,"timeout":600000},"routes":[{"port":3000,"url":"https://no.test"},{"port":4600,"url":"https://door.test"}]}"#
+
+fn awake_place() -> muster.Place { muster.Place { name: "box", session: "s1", home: "/vercel/sandbox", door: "https://door.test", ends_ms: 601_000 } }
+
+/// Time passes at once, and a sandbox that was busy is ready afterwards.
+layer Meanwhile: std.sys.Clock needs { std.sys.Clock, http.ClientStubCtrl } {
+    fn sleep(_d: std.time.Duration) {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Target { target: "/v2/sandboxes/box?teamId=team_1&projectId=prj_1&resume=true" }, 200, AWAKE)
+    }
+    ..
+}
+
+test "Vercel: a sandbox is made when there is none, with its files kept and one port open" {
+    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Target { target: "/v2/sandboxes/box?teamId=team_1&projectId=prj_1&resume=true" }, 404, r#"{"error":{"code":"not_found"}}"#)
+        http.ClientStubCtrl.on(.Post, .Target { target: "/v3/sandboxes?teamId=team_1" }, 200, AWAKE)
+        provide { muster.Vercel(account()) } { assert muster.Hands.open("box")? == awake_place() }
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 2 && sent[1].headers.get("Authorization") == .Some("Bearer tok")
+        let .Json { data } = sent[1].body else { assert false; return }
+        assert data.contains("\"persistent\":true") && data.contains("\"ports\":[4600]") && data.contains("\"projectId\":\"prj_1\"")
+    }
+}
+
+test "Vercel: one that is just going to sleep is waited for, and a refused token is said at once" {
+    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Target { target: "/v2/sandboxes/box?teamId=team_1&projectId=prj_1&resume=true" }, 422, r#"{"error":{"code":"sandbox_stopping","message":"wait"}}"#)
+        provide { Meanwhile } { provide { muster.Vercel(account()) } { assert muster.Hands.open("box")? == awake_place() } }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Target { target: "/v2/sandboxes/box?teamId=team_1&projectId=prj_1&resume=true" }, 403, r#"{"error":{"code":"forbidden","message":"Not authorized"}}"#)
+        provide { muster.Vercel(account()) } {
+            let why: str = try { muster.Hands.open("box")?.session } catch { muster.Adrift.Trouble { why } => why, muster.Adrift.Asleep => "asleep" }
+            assert why.contains("did not accept Muster's token") && why.contains("Not authorized") && !why.contains("tok\"")
+        }
+    }
+}
+
+test "Vercel: what a command printed is put together, and one cut off in the middle did not succeed" {
+    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let at: str = "/v2/sandboxes/sessions/s1/cmd?teamId=team_1"
+        let start: str = "{\"command\":{\"id\":\"c\",\"exitCode\":null}}\n{\"stream\":\"stdout\",\"data\":\"a\"}\n{\"stream\":\"stderr\",\"data\":\"oh\"}\n{\"stream\":\"stdout\",\"data\":\"b\\n\"}\n"
+        provide { muster.Vercel(account()) } {
+            http.ClientStubCtrl.on(.Post, .Target { target: at.clone() }, 200, "$start{\"command\":{\"id\":\"c\",\"exitCode\":3}}\n")
+            assert muster.Hands.run(awake_place(), muster.script("x", [], 1_000))? == muster.Ran { output: "ab\n", errors: "oh", exit: 3 }
+            for (status, body, asleep) in [(200u16, start.clone(), false), (200u16, "$start{\"stream\":\"error\",\"data\":{\"code\":\"x\",\"message\":\"gone\"}}\n", false), (410u16, "{\"error\":{\"code\":\"session_stopped\"}}", true)] {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.on(.Post, .Target { target: at.clone() }, status, body)
+                let end: str = try { let _ = muster.Hands.run(awake_place(), muster.script("x", [], 1_000))?; "fine" } catch { muster.Adrift.Asleep => "asleep", muster.Adrift.Trouble { .. } => "trouble" }
+                assert end == if asleep { "asleep" } else { "trouble" }
+            }
+        }
+    }
+}
+
+// ---- a sandbox that is a folder ----
+
+/// Runs a program in the folder `root/box`.
+fn in_box(root: str, args: [str]) -> muster.Ran needs { std.sys.Process } fails { muster.Adrift } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    for a in ["-c", "exec env \"$$@\"", "sh"] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=$root/box"])
+    std.sys.in_dir(mut cmd, "$root/box")
+    let r: std.sys.BytesOutput = std.sys.run_bytes(cmd, 1_000_000) catch { std.sys.IoError { kind, path } => fail muster.Adrift.Trouble { why: "could not run $kind $path" } }
+    muster.Ran { output: std.sys.decode_utf8_lossy(r.stdout), errors: std.sys.decode_utf8_lossy(r.stderr), exit: if r.status is .Code { code } { code.to_i64() } else { -1 } }
+}
+
+/// A sandbox in `root/box`. It is asleep whenever `root/asleep` is there.
+layer Folder(root: str): muster.Hands needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn open(name: str) -> muster.Place fails { muster.Adrift } {
+        std.sys.Fs.make_dir_all("$root/box") ?? ()
+        std.sys.Fs.remove("$root/asleep") ?? ()
+        muster.Place { name: name.clone(), session: "s", home: "$root/box", door: "http://127.0.0.1:1", ends_ms: muster.now_ms() + 600_000 }
+    }
+    fn run(place: muster.Place, order: muster.Order) -> muster.Ran fails { muster.Adrift } {
+        if std.sys.Fs.exists("$root/asleep") ?? false { fail .Asleep }
+        // Tests run side by side, so nothing here may stop what another has marked.
+        if order.args[2].contains("/environ") { return muster.Ran { output: "", errors: "", exit: 0 } }
+        let args: Vec<str> = [ "$k=$v" for (k, v) in order.env]
+        args.append_cloned(order.args)
+        in_box(root, args)?
+    }
+    fn put(place: muster.Place, archive: Vec<u8>) fails { muster.Adrift } {
+        std.sys.Fs.write("$root/box/in.tgz", archive.clone()) catch { std.sys.IoError { .. } => fail muster.Adrift.Trouble { why: "no room" } }
+        let r: muster.Ran = in_box(root, ["tar", "-xzf", "in.tgz"])?
+        if r.exit != 0 { fail .Trouble { why: r.errors } }
+    }
+    fn get(_place: muster.Place, path: str) -> Option<Vec<u8>> fails { muster.Adrift } { (try std.sys.Fs.read(path)).ok() }
+    fn stay(place: muster.Place, ms: i64) -> i64 fails { muster.Adrift } { place.ends_ms + ms }
+}
+
+/// What Claude Code would write is in `root/ask`; the answers go to `root/said`. The input ends once
+/// there is one.
+layer Wire(root: str): std.sys.Stdio needs { std.sys.Fs, std.sys.Clock } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if std.sys.Fs.exists("$root/ask")? {
+            std.sys.Fs.read_into("$root/ask", mut into)?
+            std.sys.Fs.remove("$root/ask")?
+            return into.len()
+        }
+        for _ in 0..500 {
+            if (std.sys.Fs.read_text("$root/said") ?? "").ends_with("\n") { break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        0
+    }
+    fn write_out(b: [u8]) fails { std.sys.IoError } {
+        let all: Vec<u8> = std.sys.Fs.read("$root/said") ?? []
+        for x in b { all.push(x) }
+        std.sys.Fs.write("$root/said", all)?
+    }
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+/// Uses one tool, and returns its answer.
+fn use_hand(root: str, tool: str, input: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let ask: [u8] = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$input}}\n"
+    std.sys.Fs.write("$root/ask", ask.to_vec())?
+    std.sys.Fs.remove("$root/said") ?? ()
+    std.sys.Fs.make_dir_all("$root/box/work")?
+    provide { Folder(root), Wire(root) } {
+        muster.serve_toolbox(muster.ToolNote { account: account(), name: "box", session: "s", home: "$root/box", door: "", turn: 1, private_network: false })
+    }
+    std.sys.Fs.read_text("$root/said")?
+}
+
+test "the tools write, read, change and find files in the sandbox, and wake it when it sleeps" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("muster-hands") { root =>
+            let big: str = "ü\n"
+            for _ in 0..70_000 { big.push("line\n") }
+            assert use_hand(root, "write", "{\"file_path\":\"src/a b.txt\",\"content\":${std.json.encode(big)}}")?.contains("\"isError\":false")
+            assert std.sys.Fs.read_text("$root/box/work/src/a b.txt")? == big
+            assert use_hand(root, "write", r#"{"file_path":"src/x.ts","content":"one\ntwo\none $HOME `id`\n"}"#)?.contains("\"isError\":false")
+            assert use_hand(root, "read", r#"{"file_path":"src/x.ts","offset":2,"limit":1}"#)?.contains("     2\\ttwo\\n")
+            assert use_hand(root, "edit", r#"{"file_path":"src/x.ts","old_string":"one","new_string":"1"}"#)?.contains("2 times")
+            assert std.sys.Fs.read_text("$root/box/work/src/x.ts")? == "one\ntwo\none $$HOME `id`\n"
+            std.sys.Fs.write("$root/asleep", [])?
+            assert use_hand(root, "edit", r#"{"file_path":"src/x.ts","old_string":"one","new_string":"1","replace_all":true}"#)?.contains("\"isError\":false")
+            assert std.sys.Fs.read_text("$root/box/work/src/x.ts")? == "1\ntwo\n1 $$HOME `id`\n"
+            assert use_hand(root, "glob", r#"{"pattern":"**/*.ts"}"#)?.contains("\"text\":\"src/x.ts\\n\"")
+            assert use_hand(root, "grep", r#"{"pattern":"^TW","ignore_case":true,"glob":"*.ts"}"#)?.contains("src/x.ts:2:two")
+            assert use_hand(root, "grep", r#"{"pattern":"nowhere"}"#)?.contains("Nothing matches.")
+            assert use_hand(root, "read", r#"{"file_path":"gone.ts"}"#)?.contains("\"isError\":true")
+        }?
+    }
+}
+
+test "a command's output comes back with how it ended, cut in the middle when it is long" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("muster-hands") { root =>
+            assert use_hand(root, "bash", r#"{"command":"echo $MUSTER_TURN; pwd"}"#)?.contains("\"text\":\"1\\n$root/box/work\"")
+            assert use_hand(root, "bash", r#"{"command":"true"}"#)?.contains("(Bash completed with no output)")
+            let bad: str = use_hand(root, "bash", r#"{"command":"echo no >&2; exit 4"}"#)?
+            assert bad.contains("Exit code 4\\nno") && bad.contains("\"isError\":true")
+            assert use_hand(root, "bash", r#"{"command":"sleep 9","timeout":1000}"#)?.contains("stopped after 1 seconds")
+            let long: str = use_hand(root, "bash", r#"{"command":"seq 20000"}"#)?
+            assert long.contains("bytes left out") && long.contains("\\n20000\"") && long.len() < 45_000
+        }?
+    }
+}
+
+// ---- whole turns ----
+
+fn git(at: str, line: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    for a in ["-c", "cd \"$$1\" && $line", "sh", at.clone()] { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=/nowhere", "GIT_AUTHOR_NAME=Ana", "GIT_AUTHOR_EMAIL=ana@example.com", "GIT_COMMITTER_NAME=Ana", "GIT_COMMITTER_EMAIL=ana@example.com"])
+    std.sys.decode_utf8_lossy(std.sys.run_bytes(cmd, 100_000)?.stdout).trim().clone()
+}
+
+fn away_office(root: str) -> muster.Office {
+    let o: muster.Office = office(root, 60_000)
+    o.sandboxes = .Some(account())
+    o.notes = "$root/notes"
+    o.muster = "/bin/false"
+    o
+}
+
+test "with sandboxes, the code goes in, commits come back to the thread's branch, and a branch with work of its own is left alone" {
+    provide { std.sys.Host, sql.sqlite.Memory, News } {
+        std.test.with_temp_dir("muster-hands") { root => provide { Folder(root) } {
+            let c: Crew = crew()?
+            set_stage(root)?
+            std.sys.Fs.make_dir_all("$root/project")?
+            let _ = git("$root/project", "git init -q -b main . && echo 'Use tabs.' > AGENTS.md && git add . && git commit -q -m first && echo draft > unsaved")?
+            let _ = sql"UPDATE projects SET folder = ${"$root/project"} WHERE id = ${c.project}".exec()?
+            let t: i64 = asked_of_claude(c, "SHIP one")?
+            assert attend_next(away_office(root))?
+            assert last_event(t)?.kind == "finish"
+            assert kinds(t)? == "message lookup finish"
+            assert !std.sys.Fs.exists("$root/box/work/unsaved")?
+            let branch: str = "muster/thread-$t"
+            assert git("$root/project", "git log --format=%s $branch")? == "shipped\nfirst"
+            // Nothing of the server's own is left there, and the note with the token is gone.
+            assert git("$root/box/work", "git remote")? == "" && git(root, "ls notes work/away-$t")?.contains("json") == false
+            muster.say(c.ana, t, "SHIP two", true)?
+            std.sys.Fs.write("$root/asleep", [])?
+            assert attend_next(away_office(root))?
+            assert git("$root/project", "git log --format=%s $branch")? == "shipped\nshipped\nfirst"
+            // Somebody works on the branch themselves.
+            let _ = git("$root/project", "git checkout -q $branch && git commit -q --allow-empty -m mine && git checkout -q main")?
+            muster.say(c.ana, t, "SHIP three", true)?
+            assert attend_next(away_office(root))?
+            assert git("$root/project", "git log -1 --format=%s $branch")? == "mine"
+            assert git("$root/project", "git rev-list --count sandbox/thread-$t")? == "4"
+            let told: Vec<muster.Event> = muster.thread_events(t, 100)?
+            assert told[told.len() - 2].body.contains("was left alone")
+        } }?
+    }
+}
+
+test "with sandboxes, an agent that cannot work in one does nothing at all" {
+    provide { std.sys.Host, sql.sqlite.Memory, News } {
+        std.test.with_temp_dir("muster-hands") { root => provide { Folder(root) } {
+            let c: Crew = crew()?
+            set_stage(root)?
+            let o: muster.Office = away_office(root)
+            o.agents = [muster.Agent { id: "claude", name: "Antigravity", program: "$root/played", tongue: .Acp }]
+            let t: i64 = asked_of_claude(c, "Look")?
+            assert attend_next(o)?
+            assert last_event(t)?.kind == "trouble" && last_event(t)?.body.contains("cannot work in a sandbox")
+            assert !std.sys.Fs.exists("$root/prompts")?
+        } }?
+    }
+}

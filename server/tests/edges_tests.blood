@@ -1,0 +1,25 @@
+/// The edge of the server: what is sent to connectors.
+namespace muster.tests
+
+fn json_of(r: http.ClientRequest) -> str { match r.body { .Json { data } => data.clone(), _ => "" } }
+
+test "a connector gets its own token and a key to spot repeats, and is tried once" {
+    let list: Vec<muster.Connector> = [muster.Connector { name: "news", about: "The channel", url: "https://hooks.example.test/in", token: "t0k" }]
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), muster.Webhooks(move list) } {
+        http.ClientStubCtrl.on_post("/in", 200, "ok")
+        assert muster.Outside.send("news", "Launch", "It is \"live\".", "muster-7").ok
+        let sent: http.ClientRequest = http.ClientStubCtrl.requests()[0].clone()
+        assert sent.headers.get("authorization") == .Some("Bearer t0k")
+        assert sent.headers.get("idempotency-key") == .Some("muster-7")
+        assert json_of(sent) == "{\"title\":\"Launch\",\"body\":\"It is \\\"live\\\".\",\"text\":\"Launch\\n\\nIt is \\\"live\\\".\",\"id\":\"muster-7\"}"
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/in", 503, "")
+        let refused: muster.Dispatch = muster.Outside.send("news", "Launch", "x", "muster-8")
+        assert !refused.ok
+        assert refused.answer == "news refused it with status 503."
+        assert http.ClientStubCtrl.request_count() == 2
+        assert !muster.Outside.send("other", "Launch", "x", "muster-9").ok
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}

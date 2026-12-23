@@ -1,0 +1,183 @@
+/// The store's rules: who sees what, what wakes an agent, and what a second click does.
+namespace muster.tests
+
+pub struct Crew {
+    pub ana: i64,
+    pub ben: i64,
+    pub project: i64,
+}
+
+/// Two members and one project in a fresh database.
+pub fn crew() -> Crew needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, muster.Refused, std.os.Errno } {
+    muster.migrate()?
+    let _ = muster.add_member("ana", "Ana Ortiz")?
+    let _ = muster.add_member("ben", "Ben Achebe")?
+    Crew { ana: 1, ben: 2, project: muster.add_project("web", "Web")? }
+}
+
+/// How taking a next step went: "taken", or why not.
+fn taking(member: i64, thread: i64, turn: i64, position: i64) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    try {
+        muster.take_step(member, thread, turn, position)?
+        "taken"
+    } catch {
+        muster.Refused.SignedOut => "signed out",
+        muster.Refused.Missing => "missing",
+        muster.Refused.TooLate => "too late",
+        muster.Refused.Invalid { .. } => "invalid",
+        _ => ?,
+    }
+}
+
+pub fn opened(c: Crew, title: str, private: bool) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error, muster.Refused } {
+    muster.open_thread(muster.Opening { project: c.project, owner: c.ana, title: title.clone(), prompt: "Start on $title", private, agent: "claude" })?
+}
+
+test "an access key signs in once hashed, and a new key ends old sessions" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        muster.migrate()?
+        let key = muster.add_member("ana", "Ana Ortiz")?
+        let stored = sql.scalar<str>("SELECT key_hash FROM members", [])?
+        assert stored != key
+        let .Some(session) = muster.sign_in(key)? else { assert false; return }
+        let .Some(who) = muster.session_member(session)? else { assert false; return }
+        assert who.handle == "ana"
+        assert muster.sign_in("nope")? is .None
+        let fresh = muster.rekey_member("ana")?
+        assert muster.session_member(session)? is .None
+        assert muster.sign_in(key)? is .None
+        assert muster.sign_in(fresh)? is .Some(_)
+    }
+}
+
+test "a private thread is missing for everyone but its owner, in every read" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c = crew()?
+        let open = opened(c, "harbour lights", false)?
+        let secret = opened(c, "harbour payroll", true)?
+        let refused1: Option<muster.Thread> = try muster.thread_for(.Member { id: c.ben }, secret)
+        assert refused1 is .None
+        let refused2: Option<muster.Thread> = try muster.thread_for(.Org, secret)
+        assert refused2 is .None
+        assert muster.thread_for(.Member { id: c.ana }, secret)?.id == secret
+        assert muster.roster(c.ben, 0)?.len() == 1
+        assert muster.roster(c.ana, 0)?.len() == 2
+        assert muster.live_threads(.Org, 50)?.len() == 1
+        assert muster.search_log(.Member { id: c.ben }, "PAYROLL", 50)?.len() == 0
+        assert muster.search_log(.Org, "harbour", 50)?.len() == 1
+        assert muster.search_log(.Member { id: c.ana }, "harbour", 50)?.len() == 2
+        let refused3: Option<()> = try muster.say(c.ben, secret, "hi", true)
+        assert refused3 is .None
+        let refused4: Option<()> = try muster.mark_read(c.ben, secret)
+        assert refused4 is .None
+        let refused5: Option<()> = try muster.request_stop(c.ben, secret)
+        assert refused5 is .None
+        // An agent in a thread the organisation can read is held to what the organisation can read.
+        assert muster.thread_for(.Org, open)?.reader() == .Org
+        assert muster.thread_for(.Member { id: c.ana }, secret)?.reader() == .Member { id: c.ana }
+    }
+}
+
+test "the event log refuses edits and deletes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c = crew()?
+        let t = opened(c, "log", false)?
+        assert (try sql.exec("UPDATE events SET body = 'x' WHERE thread_id = ?", [sql.int(t)])) is .Err(_)
+        assert (try sql.exec("DELETE FROM events", [])) is .Err(_)
+        let events = muster.thread_events(t, 10)?
+        assert events.len() == 1
+        assert events[0].body == "Start on log"
+        assert events[0].who == "Ana Ortiz"
+    }
+}
+
+test "messages queue one turn at a time and notes queue none" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c = crew()?
+        let t = opened(c, "one", false)?
+        muster.say(c.ben, t, "and this", true)?
+        assert sql.scalar<i64>("SELECT count(*) FROM turns", [])? == 1
+        let _ = sql.exec("UPDATE turns SET state = 'done'", [])?
+        let _ = sql.exec("UPDATE threads SET status = 'resting'", [])?
+        muster.say(c.ben, t, "for Ana only", false)?
+        assert sql.scalar<i64>("SELECT count(*) FROM turns", [])? == 1
+        // Ben has seen his own note; Ana has not.
+        assert !muster.roster(c.ben, 0)?[0].unread
+        assert muster.roster(c.ana, 0)?[0].unread
+        muster.mark_read(c.ana, t)?
+        assert !muster.roster(c.ana, 0)?[0].unread
+        muster.mark_unread(c.ana, t)?
+        assert muster.roster(c.ana, 0)?[0].unread
+        let refused6: Option<()> = try muster.say(c.ana, t, "   ", true)
+        assert refused6 is .None
+    }
+}
+
+test "looking at someone else's thread leaves it out of your inbox, and answering puts it in" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let t: i64 = opened(c, "Footer", false)?
+        muster.mark_read(c.ben, t)?
+        assert !muster.roster(c.ben, 0)?[0].follows
+        muster.say(c.ben, t, "Use the short links", false)?
+        assert muster.roster(c.ben, 0)?[0].follows
+    }
+}
+
+test "snooze, pin and project filters shape the roster" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c = crew()?
+        let first = opened(c, "first", false)?
+        let _ = opened(c, "second", false)?
+        muster.set_pinned(c.ana, first, true)?
+        let cards = muster.roster(c.ana, 0)?
+        assert cards[0].id == first && cards[0].pinned
+        assert !muster.roster(c.ben, 0)?[0].pinned
+        muster.snooze(c.ana, first, 60)?
+        assert muster.roster(c.ana, 0)?[0].snoozed
+        muster.snooze(c.ana, first, 0)?
+        assert !muster.roster(c.ana, 0)?[0].snoozed
+        assert muster.roster(c.ana, 99)?.len() == 0
+        let refused7: Option<()> = try muster.snooze(c.ana, first, -1)
+        assert refused7 is .None
+    }
+}
+
+test "a next step can be taken once, by whoever is first" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c = crew()?
+        let t = opened(c, "steps", false)?
+        let _ = sql.exec("UPDATE turns SET state = 'done'", [])?
+        let _ = sql.exec("UPDATE threads SET status = 'resting', last_turn = 1", [])?
+        let _ = sql.exec("INSERT INTO next_steps(thread_id, turn_id, position, label, prompt, recommended) VALUES(?, 1, 1, 'Ship it', 'Go ahead and ship it.', 1)", [sql.int(t)])?
+        let view = muster.thread_for(.Org, t)?
+        assert muster.next_steps(view)?.len() == 1
+        assert taking(c.ben, t, 1, 7)? == "missing"
+        assert taking(c.ben, t, 1, 1)? == "taken"
+        assert taking(c.ana, t, 1, 1)? == "too late"
+        assert muster.next_steps(muster.thread_for(.Org, t)?)?.len() == 0
+        let events = muster.thread_events(t, 10)?
+        assert events[events.len() - 1].body == "Go ahead and ship it."
+    }
+}
+
+test "a missed schedule runs once, and a busy one waits its turn" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c = crew()?
+        let long_ago = muster.now_ms() - 10 * 24 * 3_600_000
+        let _ = muster.add_automation(c.ana, c.project, "Morning sweep", "Check the queue", 60, long_ago, "claude")?
+        assert muster.start_due_automations()? == 1
+        assert muster.start_due_automations()? == 0
+        let a = muster.automations()?[0]
+        assert a.next_ms > muster.now_ms()
+        assert a.next_ms <= muster.now_ms() + 3_600_000
+        muster.run_automation_soon(a.id)?
+        assert muster.start_due_automations()? == 0
+        assert sql.scalar<i64>("SELECT count(*) FROM threads", [])? == 1
+        let _ = sql.exec("UPDATE threads SET status = 'resting'", [])?
+        muster.run_automation_soon(a.id)?
+        assert muster.start_due_automations()? == 1
+        let refused8: Option<i64> = try muster.add_automation(c.ana, c.project, "Too often", "x", 1, 0, "claude")
+        assert refused8 is .None
+    }
+}
