@@ -230,3 +230,7 @@ blood test app/tests/app_tests.blood        # on a Mac
 
 The app builds and tests on a Mac only: on Linux, Blood does not allow its window toolkit in a package
 outside its own source tree.
+
+## License
+
+[MIT](LICENSE)
