@@ -18,7 +18,7 @@ pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
         kind: .Standard {
             initial_size: ui.app.Size.new(1240.0, 820.0),
             min: .Some(ui.app.Size.new(880.0, 560.0)),
-            toolbar: .Unified { sidebar_w: if s.page == .SignIn { 0.0 } else { SIDE_W } },
+            toolbar: .Unified,
         },
         theme: if s.dark { .Dark } else { .Light },
         capacity: 2048,
@@ -66,7 +66,7 @@ priv fn at_end(mut r: ui.app.Runner<Win, Msg>, log: ui.Id) -> bool {
 /// What scrolls on this page.
 pub fn State.log_id(s: State) -> ui.Id {
     let main: ui.Id = ui.key("window").child("body").child("main")
-    if s.page == .Topic { main.child("topic").child("log${s.topic}") } else { main.child("thread").child("log${s.open}") }
+    if s.page == .Topic { main.child("topic").child("page").child("log${s.topic}") } else { main.child("thread").child("page").child("log${s.open}") }
 }
 
 priv const SERVICE: str = "app.muster"
@@ -99,6 +99,17 @@ priv fn settle(mut r: ui.app.Runner<Win, Msg>, mut s: State, jobs: std.sync.Sink
             let _ = r.with_window(.Main) { mut w => { pasted = w.clipboard_read() ?? "" } }
             if pasted.len() > 0 { let _ = r.send(mut s, .Main, .Type(.Put { text: pasted.replace("\r\n", "\n") }), update) }
         },
+    }
+    // The desktop shows through the whole window, as glass where the Mac has it and as a blur where it does not.
+    if s.glazed is .None || s.glazed != .Some(s.dark) {
+        s.glazed = .Some(s.dark)
+        let _ = r.with_window(.Main) { mut w => { let _ = w.set_glass(ui.GlassKnobs { appearance: if s.dark { .Dark } else { .Light }, ..ui.GlassKnobs.glass(.Regular, 0.0) }) } }
+    }
+    // The composer floats over the page and grows with what is written, so the end moves up with it.
+    if s.page == .Thread || s.page == .Topic {
+        let written: u64 = s.draft.text().len()
+        if written != s.written { s.written = written; if s.ended { s.to_end = true } }
+        else if s.end_by_ns == 0 { s.ended = at_end(mut r, s.log_id()) }
     }
     if s.to_end { s.to_end = false; s.end_by_ns = r.now_ns() + END_MS * 1_000_000 }
     if s.end_by_ns > 0 {

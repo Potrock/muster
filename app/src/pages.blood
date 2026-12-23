@@ -8,9 +8,10 @@ fn column_width(w: f32) -> f32 { if w - 64.0 > COLUMN { COLUMN } else { w - 64.0
 fn inbox(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32, h: f32) {
     let col: f32 = column_width(w)
     let waiting: Vec<muster.wire.Card> = s.waiting()
-    v.col("inbox", ui.Box { w: pt(w), h: .Fill, style: panel }) { mut v =>
+    v.stack("inbox", ui.Box { w: pt(w), h: .Fill, style: panel }) { mut v =>
         v.scroll("list", ui.Box { h: .Fill }) { mut v =>
-            v.col("column", ui.Box { w: pt(w), gap: 10.0, pad: ui.Insets { left: (w - col) / 2.0, top: 44.0, bottom: 44.0 } }) { mut v =>
+            v.col("column", ui.Box { w: pt(w), gap: 10.0, pad: ui.Insets { left: (w - col) / 2.0, top: 44.0, bottom: 84.0 } }) { mut v =>
+                if s.calls() == 0 && s.desk.beat >= 0 { emblem(mut v, "emblem", 76.0) }
                 v.col("head", ui.Box { gap: 5.0, pad: ui.Insets { bottom: 14.0 } }) { mut v =>
                     words(mut v, "t", if s.desk.beat < 0 { "Inbox" } else { waiting_line(waiting.len(), s.desk.board.len()) }, 26.0, SEMIBOLD, l.text)
                     words(mut v, "sub", underway_line(s), 14.0, REGULAR, l.soft)
@@ -86,14 +87,14 @@ fn picked_card(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, w: f
                 if preview(mut v, l, "word", i.word, 14.5, l.text, inner, 9) {
                     v.row("more", ui.Box { w: .Hug, h: pt(20.0), align: .Center, gap: 5.0 }) { mut v =>
                         v.on_click(.Open(c.id))
-                        words(mut v, "t", "Read the rest", 13.0, MEDIUM, l.blue)
-                        icon(mut v, "g", .Arrow, 12.0, l.blue)
+                        words(mut v, "t", "Read the rest", 13.0, MEDIUM, l.accent)
+                        icon(mut v, "g", .Arrow, 12.0, l.accent)
                     }
                 }
                 if i.steps.len() > 0 { step_list(mut v, l, i.steps, inner) }
             }
         }
-        composer(mut v, l, s, "reply", if s.to_agent { "Or tell the agent what to do instead" } else { "Leave a note for the team" }, inner, 1, "Send") { mut v => audience(mut v, l, s) }
+        composer(mut v, l, s, "reply", if s.to_agent { "Or tell the agent what to do instead" } else { "Leave a note for the team" }, inner, 1, false, "Send") { mut v => audience(mut v, l, s) }
     }
 }
 
@@ -104,13 +105,15 @@ fn project_name(s: State, id: i64) -> str {
 
 /// The keys that work here, along the bottom of the panel.
 fn key_bar(mut v: ui.View<Msg>, l: Look, w: f32) {
-    v.row("keys", ui.Box { w: pt(w), h: pt(38.0), align: .Center, justify: .Center, gap: 18.0, style: v.style(ui.Style { bg: .Some(l.panel) }) }) { mut v =>
+    v.col("under", ui.Box { w: pt(w), h: .Fill, justify: .End, align: .Center, pad: ui.Insets { bottom: 14.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+      v.row("keys", ui.Box { w: .Hug, h: pt(38.0), align: .Center, gap: 18.0, style: v.style(ui.Style { corners: .Capsule, glass: .Pill, pad: ui.Insets.xy(18.0, 0.0), ..l.sheet(19.0) }) }) { mut v =>
         for (key, what) in [("J K", "move"), ("1–6", "take a step"), ("R", "reply"), ("↩", "open"), ("H", "snooze"), ("E", "done")] {
             v.row("k$what", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 v.row("cap", ui.Box { w: .Hug, h: pt(18.0), min_w: 18.0, align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, bg: .Some(l.tint(0.06)), pad: ui.Insets.xy(5.0, 0.0) }) }) { mut v => words(mut v, "t", key, 11.0, MEDIUM, l.soft) }
-                words(mut v, "t", what, 12.0, REGULAR, l.faint)
+                words(mut v, "t", what, 12.0, REGULAR, l.soft)
             }
         }
+      }
     }
 }
 
@@ -124,9 +127,11 @@ fn thread_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32
             return
         }
         thread_head(mut v, l, s, c, w)
+        let tall: f32 = composer_height(mut v, s, col)
+        v.stack("page", ui.Box { w: pt(w), h: .Fill }) { mut v =>
         // Each thread keeps its own place.
         v.scroll("log${c.id}", ui.Box { h: .Fill }) { mut v =>
-            v.row("in", ui.Box { w: pt(w), justify: .Center, pad: ui.Insets { top: 26.0, bottom: 26.0 } }) { mut v =>
+            v.row("in", ui.Box { w: pt(w), justify: .Center, pad: ui.Insets { top: 26.0, bottom: tall + 42.0 } }) { mut v =>
                 v.col("column", ui.Box { w: pt(col), gap: 22.0 }) { mut v =>
                     match s.thread {
                         .Some(t) => log(mut v, l, s, c, t, col),
@@ -135,11 +140,12 @@ fn thread_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32
                 }
             }
         }
-        v.row("dock", ui.Box { w: pt(w), justify: .Center, pad: ui.Insets { top: 6.0, bottom: 16.0 } }) { mut v =>
-            composer(mut v, l, s, "card", if !s.to_agent { "Leave a note for the team" } else if busy(c) { "Add something while it works" } else { "Tell the agent what to do next" }, col, 1, "Send") { mut v =>
+        dock(mut v, l, w, tall) { mut v =>
+            composer(mut v, l, s, "card", if !s.to_agent { "Leave a note for the team" } else if busy(c) { "Add something while it works" } else { "Tell the agent what to do next" }, col, 1, true, "Send") { mut v =>
                 audience(mut v, l, s)
                 if busy(c) || c.status == "waiting" { push_button(mut v, l, "stop", "Stop", "", .Quiet, .Mark(c.id, "stop")) }
             }
+        }
         }
     }
 }
@@ -186,7 +192,7 @@ fn log(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, t: muster.wi
     if work.len() > 0 { live_work(mut v, l, "work", work, w) }
     if busy(c) {
         v.row("now", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            spinner(mut v, "spin", 15.0, l.blue)
+            spinner(mut v, "spin", 15.0, l.accent)
             let since: str = if t.since_ms > 0 && s.now_ms > t.since_ms { duration(s.now_ms - t.since_ms) } else { "" }
             words(mut v, "t", if c.status == "queued" { "Waiting for an agent" } else { "Working" }, 13.5, MEDIUM, l.text)
             if since.len() > 0 { words(mut v, "s", since, 13.0, REGULAR, l.faint) }
@@ -347,7 +353,7 @@ fn entry(mut v: ui.View<Msg>, l: Look, s: State, e: muster.wire.Entry, w: f32) {
                     words(mut v, "at", ago(s.now_ms, e.at_ms), 12.0, REGULAR, l.faint)
                 }
             }
-            let bubble: ui.Style = ui.Style { radius: 15.0, corners: .Squircle, pad: ui.Insets.xy(15.0, 10.0), bg: .Some(if note { l.amber_wash } else { l.tint(if l.dark { 0.07 } else { 0.05 }) }) }
+            let bubble: ui.Style = ui.Style { radius: 18.0, corners: .Squircle, pad: ui.Insets.xy(15.0, 10.0), bg: .Some(if note { l.amber_wash } else if mine { l.accent_wash } else { l.tint(if l.dark { 0.07 } else { 0.05 }) }) }
             v.col("b", ui.Box { w: .Hug, style: v.style(bubble) }) { mut v => plain(mut v, l, "t", e.body, 14.5, 22.0, l.text, most) }
         }
     }
@@ -360,7 +366,7 @@ fn new_thread(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32)
     v.col("new", ui.Box { w: pt(w), h: .Fill, justify: .Center, style: panel }) { mut v =>
         v.col("form", ui.Box { w: pt(w), gap: 18.0, pad: ui.Insets { left: (w - col) / 2.0, bottom: 60.0 } }) { mut v =>
             words(mut v, "t", "What needs doing?", 28.0, SEMIBOLD, l.text)
-            composer(mut v, l, s, "card", "Describe the outcome you want. The agent works in its own folder and comes back with next steps.", col, 4, "Start") { mut v =>
+            composer(mut v, l, s, "card", "Describe the outcome you want. The agent works in its own folder and comes back with next steps.", col, 4, false, "Start") { mut v =>
                 pill(mut v, l, "public", "Everyone can see it", .Inbox, !s.private, .Private(false))
                 pill(mut v, l, "private", "Only you", .Lock, s.private, .Private(true))
             }
@@ -464,7 +470,7 @@ fn schedules(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32) 
         }
         if s.schedule_form {
             v.col("form", ui.Box { w: pt(w), gap: 12.0, pad: ui.Insets { left: side, right: side, bottom: 22.0 } }) { mut v =>
-                composer(mut v, l, s, "card", "What should the agent do each time?", col, 3, "Create schedule") { mut v =>
+                composer(mut v, l, s, "card", "What should the agent do each time?", col, 3, false, "Create schedule") { mut v =>
                     for (label, minutes) in RHYTHMS { pill(mut v, l, "e$minutes", label, .Clock, s.every == minutes, .Every(minutes)) }
                 }
                 v.field("title", "Name", s.title, ui.FieldSpec { h: pt(36.0), style: v.style(field_style(l, 14.0, 36.0, s.title.len() == 0)) }) { move t => .Fill(.Title, move t) }
@@ -499,7 +505,7 @@ fn schedule_card(mut v: ui.View<Msg>, l: Look, s: State, a: muster.wire.Schedule
 }
 
 fn toggle(mut v: ui.View<Msg>, l: Look, key: str, on: bool, name: str, move msg: Msg) {
-    v.row(key, ui.Box { w: pt(38.0), h: pt(23.0), align: .Center, justify: if on { .End } else { .Start }, style: v.style(ui.Style { corners: .Capsule, pad: ui.Insets.all(2.5), bg: .Some(if on { l.blue } else { l.tint(0.16) }), animate: true }) }) { mut v =>
+    v.row(key, ui.Box { w: pt(38.0), h: pt(23.0), align: .Center, justify: if on { .End } else { .Start }, style: v.style(ui.Style { corners: .Capsule, pad: ui.Insets.all(2.5), bg: .Some(if on { l.accent } else { l.tint(0.16) }), animate: true }) }) { mut v =>
         v.on_click(move msg)
         v.rect("knob", ui.Box { w: pt(18.0), h: pt(18.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0)), animate: true, shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.2 }) })
     }
@@ -511,8 +517,9 @@ fn toggle(mut v: ui.View<Msg>, l: Look, key: str, on: bool, name: str, move msg:
 fn sign_in(mut v: ui.View<Msg>, l: Look, s: State, size: ui.Size) {
     v.col("sign-in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
         if s.starting { spinner(mut v, "spin", 22.0, l.faint); return }
-        let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.panel), radius: 22.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), pad: ui.Insets.all(30.0), shadow_blur: 50.0, shadow_dy: 18.0, shadow_alpha: if l.dark { 0.5 } else { 0.1 } })
+        let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.pane), glass: .Surface, glass_rim: l.edge(), radius: 28.0, corners: .Squircle, border_w: 1.0, border: .Some(l.rim), pad: ui.Insets.all(30.0), shadow_blur: 50.0, shadow_dy: 18.0, shadow_alpha: if l.dark { 0.5 } else { 0.12 } })
         v.col("card", ui.Box { w: pt(380.0), gap: 18.0, style: card }) { mut v =>
+            emblem(mut v, "emblem", 68.0)
             v.col("t", ui.Box { gap: 6.0 }) { mut v =>
                 words(mut v, "t", "Sign in to Muster", 22.0, SEMIBOLD, l.text)
                 plain(mut v, l, "sub", "Use the access key you were given when you were added.", 13.5, 20.0, l.soft, 320.0)

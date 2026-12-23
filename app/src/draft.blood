@@ -197,7 +197,7 @@ pub fn draft_box(mut v: ui.View<Msg>, l: Look, key: str, d: Draft, hint: str, si
     let below: u64 = if on + 1 >= lines.len() { text.len() } else { lines[on + 1].from + nearest(stops(mut v, text[lines[on + 1].from..lines[on + 1].to], font), caret_x) }
 
     let glyphs: ui.StyleId = v.style(ui.Style { font, color: .Some(l.text) })
-    let wash: ui.StyleId = v.style(ui.Style { bg: .Some(l.blue.with_alpha(if l.dark { 0.34 } else { 0.18 })), radius: 3.0 })
+    let wash: ui.StyleId = v.style(ui.Style { bg: .Some(l.accent.with_alpha(if l.dark { 0.34 } else { 0.18 })), radius: 3.0 })
     v.col(key, ui.Box { w: pt(width), h: pt(DRAFT_LEAD * shown.to_f32()) }) { mut v =>
         for i in top..bottom {
             let s: Span = lines[i]
@@ -213,7 +213,7 @@ pub fn draft_box(mut v: ui.View<Msg>, l: Look, key: str, d: Draft, hint: str, si
                 }
                 if d.focused && i == on {
                     v.row("caret", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: caret_x } }) { mut v =>
-                        v.rect("c", ui.Box { w: pt(2.0), h: pt(size + 4.0), style: v.style(ui.Style { bg: .Some(l.blue), radius: 1.0 }) })
+                        v.rect("c", ui.Box { w: pt(2.0), h: pt(size + 4.0), style: v.style(ui.Style { bg: .Some(l.accent), radius: 1.0 }) })
                     }
                 }
             }

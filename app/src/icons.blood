@@ -95,3 +95,15 @@ pub fn spinner(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     }
     v.decorative()
 }
+
+/// The app's mark: an M folded from four strips of glass, with a dot of gold resting in it.
+pub fn emblem(mut v: ui.View<Msg>, key: str, size: f32) {
+    v.canvas_static(key, ui.Size { w: size, h: size * 0.84 }) { mut c =>
+        let k: f32 = size / 548.0
+        for (x0, y0, x1, y1, tone) in [(62.0f32, 154.0f32, 62.0f32, 396.0f32, 0x22BF98u32), (486.0, 154.0, 486.0, 396.0, 0x22BF98), (62.0, 154.0, 274.0, 336.0, 0x17AEC4), (486.0, 154.0, 274.0, 336.0, 0x3179EE)] {
+            c.line(at(k, x0, y0), at(k, x1, y1), ui.canvas.StrokeStyle { width: 124.0 * k, ink: ui.Color.from_rgb(tone, 0.84), caps: ui.CAP_ROUND })
+        }
+        c.arc(at(k, 274.0, 70.0), 32.0 * k, 0.0, 6.28318, ui.canvas.StrokeStyle { width: 64.0 * k, ink: ui.Color.from_rgb(0xFFB027, 1.0) })
+    }
+    v.decorative()
+}

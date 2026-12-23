@@ -144,7 +144,12 @@ pub struct State {
     pub wish: Wish = .Nothing,
     /// What the keychain should hold from now on: a session, or nothing when it is empty.
     pub keep: Option<str> = .None,
+    /// Whether the window was last made glass for dark or for light.
+    pub glazed: Option<bool> = .None,
     pub to_end: bool = false,
+    /// How much was written when the window last looked, and whether the end was in view then.
+    pub written: u64 = 0,
+    pub ended: bool = true,
     /// Until when the end is still being looked for. 0 when it is not.
     pub end_by_ns: u64 = 0,
     pub alerts: Vec<Alert> = [],

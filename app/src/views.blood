@@ -17,8 +17,8 @@ pub fn composer_id(page: Page) -> ui.Id {
         .Inbox => main.child("inbox").child("list").child("column").child("picked").child("reply").child("composer"),
         .Board => main.child("board").child("list").child("column").child("card").child("composer"),
         .Tasks => main.child("tasks").child("list").child("column").child("card").child("composer"),
-        .Topic => main.child("topic").child("dock").child("card").child("composer"),
-        _ => main.child("thread").child("dock").child("card").child("composer"),
+        .Topic => main.child("topic").child("page").child("dock").child("card").child("composer"),
+        _ => main.child("thread").child("page").child("dock").child("card").child("composer"),
     }
 }
 
@@ -28,10 +28,9 @@ pub const FIND: str = "find"
 pub fn find_id() -> ui.Id { ui.key("window").child("body").child("main").child("search").child("top").child(FIND) }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let l: Look = Look.of(s.dark)
+    let l: Look = Look.of(s.dark, on_mac())
     let size: ui.Size = v.vp()
-    // On the Mac the sidebar stays clear, so the desktop shows through its blur.
-    let ground: ui.Style = ui.Style { bg: if on_mac() && s.page != .SignIn { .None } else { .Some(l.canvas) } }
+    let ground: ui.Style = ui.Style { gradient: .Some(ui.Gradient { from: l.ground.0, to: l.ground.1, vertical: true }) }
     v.stack("window", ui.Box { w: .Fill, h: .Fill, style: v.style(ground) }) { mut v =>
         if s.page == .SignIn { sign_in(mut v, l, s, size) }
         else {
@@ -39,8 +38,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 sidebar(mut v, l, s, size.h)
                 let panel: ui.StyleId = v.style(ui.Style {
-                    bg: .Some(l.panel), radius: 14.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), clip_children: true,
-                    shadow_blur: 18.0, shadow_dy: 4.0, shadow_alpha: if l.dark { 0.3 } else { 0.06 },
+                    bg: .Some(l.pane), glass: .Surface, glass_rim: l.edge(), radius: 18.0, corners: .Squircle, border_w: 1.0, border: .Some(l.rim), clip_children: true,
+                    shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: if l.dark { 0.3 } else { 0.08 },
                 })
                 v.col("main", ui.Box { w: pt(room), h: .Fill, pad: ui.Insets { top: INSET, bottom: INSET } }) { mut v =>
                     pages(mut v, l, s, panel, room, size.h - 2.0 * INSET)
@@ -127,7 +126,7 @@ fn sidebar(mut v: ui.View<Msg>, l: Look, s: State, h: f32) {
                 if s.on_board() { channel_list(mut v, l, s, inner); return }
                 projects(mut v, l, s, inner)
                 v.col("threads", ui.Box { gap: 14.0 }) { mut v =>
-                    v.row("scope", ui.Box { h: pt(28.0), align: .Center, style: v.style(ui.Style { bg: .Some(l.tint(0.05)), radius: 8.0, corners: .Squircle, pad: ui.Insets.all(2.0) }) }) { mut v =>
+                    v.row("scope", ui.Box { h: pt(28.0), align: .Center, style: v.style(ui.Style { bg: .Some(l.tint(0.06)), corners: .Capsule, pad: ui.Insets.all(2.0) }) }) { mut v =>
                         tab(mut v, l, "yours", "Yours", s.scope == .Yours, .Show(.Yours))
                         tab(mut v, l, "all", "Everyone", s.scope == .Everyone, .Show(.Everyone))
                         tab(mut v, l, "later", "Snoozed", s.scope == .Snoozed, .Show(.Snoozed))
@@ -146,15 +145,14 @@ fn sidebar(mut v: ui.View<Msg>, l: Look, s: State, h: f32) {
 }
 
 fn place(mut v: ui.View<Msg>, l: Look, key: str, name: str, glyph: Glyph, on: bool, n: u64, move msg: Msg) {
-    let style: ui.Style = ui.Style { radius: 8.0, corners: .Squircle, pad: ui.Insets.xy(9.0, 0.0), bg: if on { .Some(l.tint(0.08)) } else { .None }, hover_bg: .Some(l.tint(if on { 0.08 } else { 0.045 })) }
-    v.row(key, ui.Box { h: pt(32.0), align: .Center, gap: 10.0, style: v.style(style) }) { mut v =>
+    v.row(key, ui.Box { h: pt(33.0), align: .Center, gap: 10.0, style: v.style(l.chosen(on, 10.0)) }) { mut v =>
         v.on_click(move msg)
-        icon(mut v, "g", glyph, 16.0, if on { l.text } else { l.soft })
+        icon(mut v, "g", glyph, 16.0, if on { l.accent } else { l.soft })
         words(mut v, "t", name, 13.5, MEDIUM, if on { l.text } else { l.soft })
         v.space()
         if n > 0 {
-            v.row("n", ui.Box { w: .Hug, h: pt(18.0), min_w: 18.0, align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Capsule, bg: .Some(l.blue), pad: ui.Insets.xy(6.0, 0.0) }) }) { mut v =>
-                words(mut v, "t", "$n", 11.0, SEMIBOLD, if l.dark { l.panel } else { l.on_ink })
+            v.row("n", ui.Box { w: .Hug, h: pt(18.0), min_w: 18.0, align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Capsule, bg: .Some(l.amber_dot), pad: ui.Insets.xy(6.0, 0.0) }) }) { mut v =>
+                words(mut v, "t", "$n", 11.0, SEMIBOLD, rgb(0x2B1A00))
             }
         }
     }
@@ -166,8 +164,8 @@ fn heading(mut v: ui.View<Msg>, l: Look, key: str, name: str) {
 
 fn tab(mut v: ui.View<Msg>, l: Look, key: str, name: str, on: bool, move msg: Msg) {
     let style: ui.Style = if on {
-        ui.Style { radius: 6.5, corners: .Squircle, bg: .Some(if l.dark { l.line } else { l.raised }), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.1 }
-    } else { ui.Style { radius: 6.5, corners: .Squircle, hover_bg: .Some(l.tint(0.04)) } }
+        ui.Style { corners: .Capsule, bg: .Some(if l.dark { ui.Color.from_rgb(0xBFEFF2, 0.06) } else { ui.Color.from_rgb(0xFFFFFF, 0.82) }), glass: .Pill, glass_rim: l.edge(), border_w: 1.0, border: .Some(l.rim) }
+    } else { ui.Style { corners: .Capsule, hover_bg: .Some(l.tint(0.04)) } }
     v.row(key, ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(style) }) { mut v =>
         v.on_click(move msg)
         words(mut v, "t", name, 12.0, MEDIUM, if on { l.text } else { l.soft })
@@ -192,7 +190,7 @@ fn projects(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
         }
         for p in s.desk.projects {
             let on: bool = s.project == p.id
-            v.row("p${p.id}", ui.Box { h: pt(28.0), align: .Center, gap: 10.0, style: v.style(ui.Style { radius: 7.0, corners: .Squircle, pad: ui.Insets.xy(9.0, 0.0), bg: if on { .Some(l.tint(0.08)) } else { .None }, hover_bg: .Some(l.tint(if on { 0.08 } else { 0.045 })) }) }) { mut v =>
+            v.row("p${p.id}", ui.Box { h: pt(28.0), align: .Center, gap: 10.0, style: v.style(l.chosen(on, 9.0)) }) { mut v =>
                 v.on_click(.Filter(p.id))
                 chip(mut v, l, "chip", p.id, 9.0)
                 line(mut v, "t", p.name, 13.0, if on { MEDIUM } else { REGULAR }, if on { l.text } else { l.soft }, w - 60.0)
@@ -220,7 +218,7 @@ fn roster(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
 fn card_row(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, w: f32) {
     let on: bool = s.page == .Thread && s.open == c.id
     let strong: bool = needs_you(c)
-    v.row("t${c.id}", ui.Box { h: pt(30.0), align: .Center, gap: 9.0, style: v.style(ui.Style { radius: 7.0, corners: .Squircle, pad: ui.Insets.xy(9.0, 0.0), bg: if on { .Some(l.tint(0.08)) } else { .None }, hover_bg: .Some(l.tint(if on { 0.08 } else { 0.045 })) }) }) { mut v =>
+    v.row("t${c.id}", ui.Box { h: pt(30.0), align: .Center, gap: 9.0, style: v.style(l.chosen(on, 9.0)) }) { mut v =>
         v.on_click(.Open(c.id))
         v.row("mark", ui.Box { w: pt(12.0), h: pt(12.0), align: .Center, justify: .Center }) { mut v => status_mark(mut v, l, c) }
         let at: str = ago(s.now_ms, c.updated_ms)
@@ -232,9 +230,9 @@ fn card_row(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, w: f32)
 }
 
 pub fn status_mark(mut v: ui.View<Msg>, l: Look, c: muster.wire.Card) {
-    if busy(c) { spinner(mut v, "spin", 12.0, l.blue) }
+    if busy(c) { spinner(mut v, "spin", 12.0, l.accent) }
     else if c.status == "waiting" { dot(mut v, "dot", 8.0, l.amber_dot) }
-    else if c.unread && c.follows { dot(mut v, "dot", 8.0, l.blue) }
+    else if c.unread && c.follows { dot(mut v, "dot", 8.0, l.accent) }
     else { chip(mut v, l, "chip", c.project, 7.0) }
 }
 
@@ -247,26 +245,45 @@ fn dot(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color) {
 /// A single-line box `height` tall, with its text in the middle. While it is `blank` the text is its label.
 pub fn field_style(l: Look, size: f32, height: f32, blank: bool) -> ui.Style {
     let above: f32 = std.f32.floor((height - size * 1.24) / 2.0) - 1.0
-    ui.Style { font: ui.Font.sized(size, REGULAR), color: .Some(if blank { l.faint } else { l.text }), bg: .Some(l.raised), border_w: 1.0, border: .Some(l.line), pressed_border: .Some(l.blue), radius: 9.0, corners: .Squircle, pad: ui.Insets.xy(12.0, above), caret_ink: .Some(l.blue) }
+    ui.Style { font: ui.Font.sized(size, REGULAR), color: .Some(if blank { l.faint } else { l.text }), bg: .Some(l.raised), border_w: 1.0, border: .Some(l.line), pressed_border: .Some(l.accent), radius: 9.0, corners: .Squircle, pad: ui.Insets.xy(12.0, above), caret_ink: .Some(l.accent) }
+}
+
+const DRAFT_MOST: u64 = 10
+
+/// How tall a composer `w` wide is with what is written in it now.
+fn composer_height(mut v: ui.View<Msg>, s: State, w: f32) -> f32 {
+    let n: u64 = break_lines(mut v, "${s.draft.text()}${s.draft.marked}", ui.Font.sized(14.0, REGULAR), w - 28.0).len()
+    60.0 + DRAFT_LEAD * (if n < 1 { 1u64 } else if n > DRAFT_MOST { DRAFT_MOST } else { n }).to_f32()
+}
+
+/// A composer that floats at the bottom of a page, over what scrolls there. Under it the page fades out.
+fn dock(mut v: ui.View<Msg>, l: Look, w: f32, tall: f32, body: |mut ui.View<Msg>| -> ()) {
+    let over: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("under", ui.Box { w: pt(w), h: .Fill, justify: .End, style: over }) { mut v =>
+        v.rect("fade", ui.Box { w: pt(w), h: pt(tall * 0.5 + 16.0), style: v.style(ui.Style { overlay: true, blocks_input: false, gradient: .Some(ui.Gradient { from: l.panel.with_alpha(0.0), to: l.panel.with_alpha(0.94), vertical: true }) }) })
+    }
+    v.col("dock", ui.Box { w: pt(w), h: .Fill, justify: .End, align: .Center, pad: ui.Insets { bottom: 16.0 }, style: over }) { mut v => body(mut v) }
 }
 
 /// The card around a composer: the text, then a row of `tools` with the send button at its end.
-fn composer(mut v: ui.View<Msg>, l: Look, s: State, key: str, hint: str, w: f32, least: u64, verb: str, tools: |mut ui.View<Msg>| -> ()) {
-    let lit: bool = s.draft.focused
-    let card: ui.StyleId = v.style(ui.Style {
-        bg: .Some(l.raised), radius: 14.0, corners: .Squircle, border_w: 1.0, border: .Some(if lit { l.blue.with_alpha(0.55) } else { l.line }),
-        pad: ui.Insets { left: 16.0, right: 10.0, top: 13.0, bottom: 9.0 }, shadow_blur: 14.0, shadow_dy: 3.0, shadow_alpha: if l.dark { 0.25 } else { 0.05 },
+fn composer(mut v: ui.View<Msg>, l: Look, s: State, key: str, hint: str, w: f32, least: u64, afloat: bool, verb: str, tools: |mut ui.View<Msg>| -> ()) {
+    let lit: ui.Color = if s.draft.focused { l.accent.with_alpha(0.6) } else if afloat { l.brink() } else { l.line }
+    let pad: ui.Insets = ui.Insets { left: 16.0, right: 10.0, top: 13.0, bottom: 9.0 }
+    let card: ui.StyleId = v.style(if afloat { ui.Style { pad, border: .Some(lit), ..l.sheet(20.0) } } else {
+        ui.Style { pad, border: .Some(lit), bg: .Some(l.raised), radius: 20.0, corners: .Squircle, border_w: 1.0, shadow_blur: 22.0, shadow_dy: 6.0, shadow_alpha: if l.dark { 0.25 } else { 0.07 } }
     })
     v.col(key, ui.Box { w: pt(w), gap: 8.0, style: card }) { mut v =>
-        draft_box(mut v, l, "composer", s.draft, hint, 14.0, w - 28.0, least, 10, .Send)
+        // A press on the card itself is for the composer, not for what is under it.
+        if afloat { v.on_click(.Focus) }
+        draft_box(mut v, l, "composer", s.draft, hint, 14.0, w - 28.0, least, DRAFT_MOST, .Send)
         v.row("tools", ui.Box { h: pt(30.0), align: .Center, gap: 6.0 }) { mut v =>
             tools(mut v)
             v.space()
             let ready: bool = !s.draft.is_blank()
-            let fill: ui.Color = if ready { l.ink } else { l.tint(0.08) }
-            v.row("send", ui.Box { w: pt(30.0), h: pt(30.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(fill), hover_bg: .Some(if ready { l.ink.with_alpha(0.85) } else { fill }) }) }) { mut v =>
+            let fill: ui.Color = if ready { l.accent } else { l.tint(0.08) }
+            v.row("send", ui.Box { w: pt(30.0), h: pt(30.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(fill), hover_bg: .Some(if ready { l.accent.with_alpha(0.85) } else { fill }) }) }) { mut v =>
                 v.on_click(.Send)
-                icon(mut v, "g", .Send, 16.0, if ready { l.on_ink } else { l.faint })
+                icon(mut v, "g", .Send, 16.0, if ready { l.on_accent } else { l.faint })
             }
             v.describe(if ready { 0 } else { ui.DISABLED }, verb)
         }
@@ -295,18 +312,18 @@ fn step_list(mut v: ui.View<Msg>, l: Look, steps: [muster.wire.Step], w: f32) {
         for st in steps {
             let first: bool = st.recommended
             let style: ui.Style = ui.Style {
-                radius: 11.0, corners: .Squircle, border_w: 1.0, pad: ui.Insets.xy(10.0, 0.0),
-                border: .Some(if first { l.blue.with_alpha(0.35) } else { l.line }), bg: .Some(if first { l.blue_wash } else { l.raised }),
-                hover_bg: .Some(if first { l.blue.with_alpha(0.14) } else { l.sunken }), pressed_bg: .Some(l.blue.with_alpha(0.2)),
+                radius: 14.0, corners: .Squircle, border_w: 1.0, pad: ui.Insets.xy(11.0, 0.0),
+                border: .Some(if first { l.accent.with_alpha(0.35) } else { l.line }), bg: .Some(if first { l.accent_wash } else { l.raised }),
+                hover_bg: .Some(if first { l.accent.with_alpha(0.14) } else { l.sunken }), pressed_bg: .Some(l.accent.with_alpha(0.2)),
             }
             v.row("s${st.position}", ui.Box { h: pt(42.0), align: .Center, gap: 11.0, style: v.style(style) }) { mut v =>
                 v.on_click(.Step(st.position))
-                v.row("n", ui.Box { w: pt(22.0), h: pt(22.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, corners: .Squircle, bg: .Some(if first { l.blue } else { l.tint(0.06) }) }) }) { mut v =>
-                    words(mut v, "t", "${st.position}", 12.0, SEMIBOLD, if first { if l.dark { l.panel } else { l.on_ink } } else { l.soft })
+                v.row("n", ui.Box { w: pt(22.0), h: pt(22.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(if first { l.accent } else { l.tint(0.06) }) }) }) { mut v =>
+                    words(mut v, "t", "${st.position}", 12.0, SEMIBOLD, if first { l.on_accent } else { l.soft })
                 }
                 line(mut v, "t", st.label, 14.0, if first { MEDIUM } else { REGULAR }, l.text, w - 76.0 - (if first { 96.0 } else { 0.0 }))
                 v.space()
-                if first { words(mut v, "why", "Recommended", 12.0, MEDIUM, l.blue) }
+                if first { words(mut v, "why", "Recommended", 12.0, MEDIUM, l.accent) }
             }
         }
     }
@@ -369,7 +386,7 @@ fn snooze_menu(mut v: ui.View<Msg>, l: Look, s: State) {
         for i in 0..SNOOZES.len() { v.key(letter("${i + 1}"), ui.Mods {}, .Snooze(id, SNOOZES[i].1)) }
         if snoozed { v.key(letter("${SNOOZES.len() + 1}"), ui.Mods {}, .Snooze(id, 0)) }
         v.key(.Escape, ui.Mods {}, .Escape)
-        let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.raised), border_w: 1.0, border: .Some(l.line), radius: 16.0, corners: .Squircle, pad: ui.Insets.all(8.0), shadow_blur: 50.0, shadow_dy: 18.0, shadow_alpha: 0.25 })
+        let card: ui.StyleId = v.style(ui.Style { pad: ui.Insets.all(8.0), blocks_input: true, ..l.sheet(20.0) })
         v.col("card", ui.Box { w: pt(320.0), gap: 1.0, style: card }) { mut v =>
             v.col("t", ui.Box { gap: 3.0, pad: ui.Insets { left: 10.0, top: 8.0, bottom: 10.0 } }) { mut v =>
                 words(mut v, "t", "Snooze", 15.0, SEMIBOLD, l.text)
@@ -382,7 +399,7 @@ fn snooze_menu(mut v: ui.View<Msg>, l: Look, s: State) {
 }
 
 fn menu_row(mut v: ui.View<Msg>, l: Look, key: str, label: str, key_cap: str, move msg: Msg) {
-    v.row(key, ui.Box { h: pt(34.0), align: .Center, style: v.style(ui.Style { radius: 7.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 0.0), hover_bg: .Some(l.tint(0.06)) }) }) { mut v =>
+    v.row(key, ui.Box { h: pt(34.0), align: .Center, style: v.style(ui.Style { radius: 12.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 0.0), hover_bg: .Some(l.tint(0.06)) }) }) { mut v =>
         v.on_click(move msg)
         words(mut v, "t", label, 14.0, REGULAR, l.text)
         v.space()

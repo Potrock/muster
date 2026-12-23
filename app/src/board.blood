@@ -67,12 +67,12 @@ pub fn happened(s: State, e: muster.wire.Entry) -> str {
 // ---- pieces ----
 
 priv fn state_ink(l: Look, state: str) -> ui.Color {
-    if state == "blocked" { l.amber } else if state == "claimed" { l.blue } else if state == "completed" { l.green } else if state == "failed" { l.red } else { l.soft }
+    if state == "blocked" { l.amber } else if state == "claimed" { l.accent } else if state == "completed" { l.green } else if state == "failed" { l.red } else { l.soft }
 }
 
 fn state_mark(mut v: ui.View<Msg>, l: Look, state: str) {
     v.row("mark", ui.Box { w: pt(14.0), h: pt(14.0), align: .Center, justify: .Center }) { mut v =>
-        if state == "claimed" { spinner(mut v, "g", 13.0, l.blue) }
+        if state == "claimed" { spinner(mut v, "g", 13.0, l.accent) }
         else if state == "completed" { icon(mut v, "g", .Check, 14.0, l.green) }
         else if state == "failed" { icon(mut v, "g", .Warn, 14.0, l.red) }
         else if state == "canceled" { icon(mut v, "g", .Close, 13.0, l.faint) }
@@ -117,7 +117,7 @@ fn board_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32)
                 }
                 if s.watch_form && one { watch_form(mut v, l, s, col) }
                 if one {
-                    composer(mut v, l, s, "card", if s.as_task { "What has to be done, and how will you know that it is?" } else { "Start a topic. Write @ and a name to call somebody in." }, col, 2, "Post") { mut v =>
+                    composer(mut v, l, s, "card", if s.as_task { "What has to be done, and how will you know that it is?" } else { "Start a topic. Write @ and a name to call somebody in." }, col, 2, false, "Post") { mut v =>
                         pill(mut v, l, "message", "Message", .Note, !s.as_task, .AsTask(false))
                         pill(mut v, l, "task", "Task", .Tasks, s.as_task, .AsTask(true))
                         if !s.as_task { callers(mut v, l, s) }
@@ -259,8 +259,10 @@ fn topic_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32)
                 label_row(mut v, l, s, t, col)
             }
         }
+        let tall: f32 = composer_height(mut v, s, col)
+        v.stack("page", ui.Box { w: pt(w), h: .Fill }) { mut v =>
         v.scroll("log${t.id}", ui.Box { h: .Fill }) { mut v =>
-            v.row("in", ui.Box { w: pt(w), justify: .Center, pad: ui.Insets { top: 20.0, bottom: 26.0 } }) { mut v =>
+            v.row("in", ui.Box { w: pt(w), justify: .Center, pad: ui.Insets { top: 20.0, bottom: tall + 42.0 } }) { mut v =>
                 v.col("column", ui.Box { w: pt(col), gap: 18.0 }) { mut v =>
                     let shown: u64 = 0
                     for i in 0..o.posts.len() {
@@ -271,11 +273,12 @@ fn topic_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32)
                 }
             }
         }
-        v.row("dock", ui.Box { w: pt(w), justify: .Center, pad: ui.Insets { top: 6.0, bottom: 16.0 } }) { mut v =>
+        dock(mut v, l, w, tall) { mut v =>
             let asked: bool = t.task.any({ k => k.state == "blocked" })
-            composer(mut v, l, s, "card", if s.editing != 0 { "Change your post" } else if asked { "Answer, and the task goes on" } else { "Write a reply" }, col, 1, if s.editing != 0 { "Save" } else { "Post" }) { mut v =>
+            composer(mut v, l, s, "card", if s.editing != 0 { "Change your post" } else if asked { "Answer, and the task goes on" } else { "Write a reply" }, col, 1, true, if s.editing != 0 { "Save" } else { "Post" }) { mut v =>
                 if s.editing != 0 { push_button(mut v, l, "stop", "Cancel", "", .Quiet, .Escape) } else { callers(mut v, l, s) }
             }
+        }
         }
     }
 }
@@ -347,7 +350,7 @@ fn post_view(mut v: ui.View<Msg>, l: Look, s: State, p: muster.wire.Post, w: f32
                 words(mut v, "n", voice(s, p.who, p.agent), 13.5, MEDIUM, l.text)
                 words(mut v, "at", "${ago(s.now_ms, p.at_ms)}${if p.edited && !p.removed { ", edited" } else { "" }}", 12.0, REGULAR, l.faint)
                 if p.thread > 0 && s.card(p.thread) is .Some(_) {
-                    v.row("thread", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v => v.on_click(.Open(p.thread)); words(mut v, "t", "Open thread", 12.0, MEDIUM, l.blue); icon(mut v, "g", .Arrow, 11.0, l.blue) }
+                    v.row("thread", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v => v.on_click(.Open(p.thread)); words(mut v, "t", "Open thread", 12.0, MEDIUM, l.accent); icon(mut v, "g", .Arrow, 11.0, l.accent) }
                 }
                 v.space()
                 if !p.removed { icon_button(mut v, l, "more", "React or change", .More, s.post_menu == p.id, .PostMenu(p.id)) }
@@ -365,10 +368,10 @@ fn post_view(mut v: ui.View<Msg>, l: Look, s: State, p: muster.wire.Post, w: f32
             if p.reactions.len() > 0 {
                 v.row("marks", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
                     for r in p.reactions {
-                        v.row("r${r.emoji}", ui.Box { w: .Hug, h: pt(26.0), align: .Center, gap: 6.0, style: v.style(ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(if r.mine { l.blue.with_alpha(0.5) } else { l.line }), bg: .Some(if r.mine { l.blue_wash } else { l.raised }), pad: ui.Insets.xy(9.0, 0.0) }) }) { mut v =>
+                        v.row("r${r.emoji}", ui.Box { w: .Hug, h: pt(26.0), align: .Center, gap: 6.0, style: v.style(ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(if r.mine { l.accent.with_alpha(0.5) } else { l.line }), bg: .Some(if r.mine { l.accent_wash } else { l.raised }), pad: ui.Insets.xy(9.0, 0.0) }) }) { mut v =>
                             v.on_click(.Act(.React { post: p.id, emoji: r.emoji.clone() }))
                             words(mut v, "e", r.emoji, 13.0, REGULAR, l.text)
-                            words(mut v, "n", "${r.count}", 12.0, MEDIUM, if r.mine { l.blue } else { l.soft })
+                            words(mut v, "n", "${r.count}", 12.0, MEDIUM, if r.mine { l.accent } else { l.soft })
                         }
                     }
                 }
@@ -403,7 +406,7 @@ fn tasks_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32)
                     words(mut v, "sub", if one { "A task given to an agent starts right away." } else { "Choose a channel in the sidebar to add one." }, 14.0, REGULAR, l.soft)
                 }
                 if one {
-                    composer(mut v, l, s, "card", "What has to be done, and how will you know that it is?", col, 2, "Add task") { mut v => words(mut v, "n", "", 12.0, REGULAR, l.faint) }
+                    composer(mut v, l, s, "card", "What has to be done, and how will you know that it is?", col, 2, false, "Add task") { mut v => words(mut v, "n", "", 12.0, REGULAR, l.faint) }
                     givers(mut v, l, s, s.whose) { who => .Whose(who.clone()) }
                 }
                 let .Some(b) = s.board else {
@@ -478,7 +481,7 @@ fn channel_row(mut v: ui.View<Msg>, l: Look, s: State, path: str, name: str, unr
         icon(mut v, "g", if path.len() == 0 { .Board } else { .Hash }, 13.0, l.faint)
         line(mut v, "t", name, 13.0, if unread || on { MEDIUM } else { REGULAR }, if unread || on { l.text } else { l.soft }, w - 66.0)
         v.space()
-        if unread { dot(mut v, "dot", 7.0, l.blue) }
+        if unread { dot(mut v, "dot", 7.0, l.accent) }
     }
 }
 
@@ -490,7 +493,7 @@ fn board_calls(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
         let style: ui.Style = ui.Style { radius: 13.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), pad: ui.Insets.xy(16.0, 10.0), hover_bg: .Some(l.sunken) }
         v.row("b${b.topic.id}", ui.Box { w: pt(w), align: .Center, gap: 12.0, style: v.style(style) }) { mut v =>
             v.on_click(.OpenTopic(b.topic.id))
-            dot(mut v, "dot", 8.0, if b.why == "news" { l.blue } else { l.amber_dot })
+            dot(mut v, "dot", 8.0, if b.why == "news" { l.accent } else { l.amber_dot })
             v.col("what", ui.Box { w: pt(w - 100.0), gap: 3.0 }) { mut v =>
                 line(mut v, "t", first_line(b.topic.body), 14.0, MEDIUM, l.text, w - 100.0)
                 let question: str = if b.why == "blocked" && b.topic.task.len() > 0 { first_line(b.topic.task[0].note) } else { "" }
