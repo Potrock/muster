@@ -70,6 +70,8 @@ pub enum Msg {
     Window(ui.WindowInfo),
     Dismiss,
     Tick,
+    /// Nothing happened, but the window should take another turn.
+    Again,
 }
 
 pub struct State {
@@ -143,6 +145,8 @@ pub struct State {
     /// What the keychain should hold from now on: a session, or nothing when it is empty.
     pub keep: Option<str> = .None,
     pub to_end: bool = false,
+    /// Until when the end is still being looked for. 0 when it is not.
+    pub end_by_ns: u64 = 0,
     pub alerts: Vec<Alert> = [],
 }
 
@@ -622,5 +626,6 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .Dismiss => s.notice = "",
         .Tick => s.now_ms += 1000,
+        .Again => {},
     }
 }

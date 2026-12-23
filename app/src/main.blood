@@ -26,16 +26,27 @@ pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
     sh.on_change { w => .Window(w) }
     // Only a running clock needs drawing again every second.
     if s.page == .Thread && s.card(s.open) is .Some(c) && busy(c) { sh.every("tick", std.time.millis(1000), .Tick) }
+    if s.end_by_ns > 0 { sh.every("end", std.time.millis(40), .Again) }
 }
 
-/// Puts the end of the open thread or topic in view. It is held to the end of what is there when next laid out.
+/// How long the end is looked for after it was asked for. What is new has to be on screen before it can
+/// be measured, which takes a few frames.
+priv const END_MS: u64 = 400
+
+/// Puts the end of the open thread or topic in view, as far as what is on screen now reaches. It never
+/// goes further than that, because nothing would be left to see.
 priv fn scroll_to_end(mut r: ui.app.Runner<Win, Msg>, log: ui.Id) {
     let .Some(ix) = r.find_slot(.Main) else { return }
     let at: u64 = r.now_ns()
+    let moved: bool = false
     if r.take_slot(ix) is .Some(slot) {
-        let _ = slot.session.scene.eph.scroll_by(log, 1_000_000.0, 1_000_000.0, at)
+        let size: ui.Size = slot.session.scene.vp()
+        if slot.session.scene.scroll_range(SIDE_W + 60.0, size.h / 2.0) is .Some(range) {
+            if range.key == log.bits { moved = slot.session.scene.eph.scroll_by(log, range.most - slot.session.scene.scroll_of(log), range.most, at) }
+        }
         r.restore_slot(ix, move slot)
     }
+    if moved { r.invalidate(.Main); r.wake_now() }
 }
 
 /// Whether the open thread or topic is scrolled to its end, or near enough that new lines should follow.
@@ -44,7 +55,7 @@ priv fn at_end(mut r: ui.app.Runner<Win, Msg>, log: ui.Id) -> bool {
     let near: bool = true
     if r.take_slot(ix) is .Some(slot) {
         let size: ui.Size = slot.session.scene.vp()
-        if slot.session.scene.scroll_range(SIDE_W + 60.0, size.h / 2.0) is .Some(range) {
+        if slot.session.scene.scroll_range(SIDE_W + 60.0, size.h / 2.0) is .Some(range) && range.key == log.bits {
             near = range.most - slot.session.scene.scroll_of(log) < 80.0
         }
         r.restore_slot(ix, move slot)
@@ -89,7 +100,11 @@ priv fn settle(mut r: ui.app.Runner<Win, Msg>, mut s: State, jobs: std.sync.Sink
             if pasted.len() > 0 { let _ = r.send(mut s, .Main, .Type(.Put { text: pasted.replace("\r\n", "\n") }), update) }
         },
     }
-    if s.to_end { s.to_end = false; scroll_to_end(mut r, s.log_id()); r.invalidate(.Main); r.wake_now() }
+    if s.to_end { s.to_end = false; s.end_by_ns = r.now_ns() + END_MS * 1_000_000 }
+    if s.end_by_ns > 0 {
+        scroll_to_end(mut r, s.log_id())
+        if r.now_ns() > s.end_by_ns { s.end_by_ns = 0 }
+    }
     // Where it leads travels in the notification, so clicking it can go there.
     for a in s.alerts { ui.desktop.notify(ui.desktop.Notification { title: a.title.clone(), body: a.body.clone(), identifier: .Some(if a.topic > 0 { "topic-${a.topic}" } else { "thread-${a.thread}" }) }) ?? () }
     s.alerts.clear()
