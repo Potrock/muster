@@ -291,12 +291,17 @@ fn entry(mut v: ui.View<Msg>, l: Look, s: State, e: muster.wire.Entry, w: f32) {
     let note: bool = e.kind == "note"
     let most: f32 = w * 0.86 - 32.0
     v.row(key, ui.Box { w: pt(w), gap: 10.0, justify: if mine { .End } else { .Start } }) { mut v =>
-        if !mine { face(mut v, l, "face", e.who, 26.0) }
+        if !mine && e.who.len() > 0 { face(mut v, l, "face", e.who, 26.0) }
+        if !mine && e.who.len() == 0 {
+            v.row("face", ui.Box { w: pt(26.0), h: pt(26.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 13.0, bg: .Some(l.tint(0.07)) }) }) { mut v =>
+                icon(mut v, "g", if e.kind == "scheduled" { .Clock } else { .Branch }, 14.0, l.soft)
+            }
+        }
         v.col("said", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
             if !mine {
                 v.row("who", ui.Box { w: .Hug, align: .Center, gap: 7.0, h: pt(18.0) }) { mut v =>
-                    words(mut v, "n", e.who, 13.0, MEDIUM, l.text)
-                    let how: str = if note { "note for the team" } else if e.kind == "nudge" { "from another thread" } else if e.kind == "scheduled" { "on a schedule" } else { "" }
+                    words(mut v, "n", if e.who.len() > 0 { e.who } else if e.kind == "scheduled" { "Scheduled" } else { "Another thread" }, 13.0, MEDIUM, l.text)
+                    let how: str = if note { "note for the team" } else if e.kind == "nudge" && e.who.len() > 0 { "from another thread" } else { "" }
                     if how.len() > 0 { words(mut v, "how", how, 12.0, REGULAR, l.faint) }
                     words(mut v, "at", ago(s.now_ms, e.at_ms), 12.0, REGULAR, l.faint)
                 }

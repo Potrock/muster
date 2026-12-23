@@ -67,7 +67,6 @@ pub fn dispatch_body(title: str, body: str, once_key: str) -> str {
     "{\"title\":$t,\"body\":$b,\"text\":$whole,\"id\":$k}"
 }
 
-/// Posts JSON to each connector's address. Nothing here retries: a repeat could send twice.
 /// Whether a request failed before any of it could have reached the other side.
 priv fn never_left(kind: http.RequestError) -> bool {
     match kind {
@@ -77,6 +76,7 @@ priv fn never_left(kind: http.RequestError) -> bool {
     }
 }
 
+/// Posts JSON to each connector's address. Nothing here retries: a repeat could send twice.
 pub layer Webhooks(move list: Vec<Connector>): Outside needs { http.Client } {
     fn offered() -> Vec<(str, str)> {
         [(c.name.clone(), c.about.clone()) for c in list]

@@ -113,6 +113,17 @@ test "messages queue one turn at a time and notes queue none" {
     }
 }
 
+test "looking at someone else's thread leaves it out of your inbox, and answering puts it in" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let t: i64 = opened(c, "Footer", false)?
+        muster.mark_read(c.ben, t)?
+        assert !muster.roster(c.ben, 0)?[0].follows
+        muster.say(c.ben, t, "Use the short links", false)?
+        assert muster.roster(c.ben, 0)?[0].follows
+    }
+}
+
 test "snooze, pin and project filters shape the roster" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         let c = crew()?

@@ -57,6 +57,8 @@ pub struct State {
     pub desk: muster.wire.Desk = nothing(),
     pub scope: Scope = .Yours,
     pub project: i64 = 0,
+    /// The inbox as it was last listed.
+    pub order: Vec<i64> = [],
     /// The thread selected in the inbox.
     pub picked: i64 = 0,
     /// The thread that is open, and what is known of it.
@@ -130,7 +132,16 @@ pub fn State.roster(s: State) -> Vec<(str, Vec<muster.wire.Card>)> {
 
 /// The threads waiting for this member, in the order the inbox lists them.
 pub fn State.waiting(s: State) -> Vec<muster.wire.Card> {
-    [c.clone() for c in s.desk.cards if needs_you(c) && (s.project == 0 || c.project == s.project)]
+    [c.clone() for c in s.queue() if s.project == 0 || c.project == s.project]
+}
+
+/// Every waiting thread: the ones already listed keep their places and new ones join at the end, so
+/// nothing moves under the pointer.
+priv fn State.queue(s: State) -> Vec<muster.wire.Card> {
+    let out: Vec<muster.wire.Card> = []
+    for id in s.order { if s.card(id) is .Some(c) && needs_you(c) { out.push(c) } }
+    for c in s.desk.cards { if needs_you(c) && !s.order.contains(c.id) { out.push(c.clone()) } }
+    out
 }
 
 /// Whether plain letters are shortcuts right now, rather than something being typed.
@@ -194,6 +205,7 @@ priv fn State.leave_thread(mut s: State) {
 priv fn State.settle_pick(mut s: State, before: [i64]) {
     let now: Vec<i64> = [c.id for c in s.waiting()]
     if now.contains(s.picked) { return }
+    if !before.any({ id => id == s.picked }) { s.pick(if now.len() > 0 { now[0] } else { 0 }); return }
     let at: u64 = 0
     for i in 0..before.len() { if before[i] == s.picked { at = i } }
     // The threads after the one that left have moved up by one.
@@ -296,6 +308,7 @@ priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
             s.now_ms = desk.now_ms
             if desk.thread.len() > 0 && desk.thread[0].id == s.open { s.thread = .Some(desk.thread[0].clone()) }
             s.desk = desk
+            s.order = [c.id for c in s.queue()]
             if s.into == 0 && s.desk.projects.len() > 0 { s.into = s.desk.projects[0].id }
             s.settle_pick(before)
             // The composer can only take the keyboard once it has been drawn.
@@ -312,6 +325,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Heard(news) => s.hear(move news, mut cmds),
         .Go(page) => {
             if page != .Thread { s.leave_thread() }
+            // Coming back to the inbox lists it afresh, newest first.
+            if page == .Inbox && s.page != .Inbox { s.order = []; s.order = [c.id for c in s.queue()] }
             s.turn_to(page)
             s.notice = ""
             s.snoozing = 0
@@ -341,7 +356,12 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 if words.len() > 1 { s.jobs.push(.Find { text: words }) } else { s.found = []; s.found_for = "" }
             },
         },
-        .Send => s.send(),
+        .Send => {
+            let blank: bool = s.draft.is_blank()
+            s.send()
+            // The next thread in the inbox answers to number keys right away.
+            if !blank && s.page == .Inbox { cmds.focus(ui.Id.none()) }
+        },
         .Focus => cmds.focus(composer_id(s.page)),
         .Escape => {
             if s.snoozing != 0 { s.snoozing = 0 }
@@ -369,7 +389,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.do(.Snooze { thread, minutes })
             if minutes > 0 && s.page == .Thread { cmds.send(.Go(.Inbox)) }
         },
-        .ToAgent(yes) => s.to_agent = yes,
+        .ToAgent(yes) => { s.to_agent = yes; cmds.focus(composer_id(s.page)) },
         .Unfold(entry) => if s.unfolded.contains(entry) { s.unfolded.retain { e => e != entry } } else { s.unfolded.push(entry) },
         .ChooseProject(project) => s.into = project,
         .Private(yes) => s.private = yes,
@@ -383,7 +403,18 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .CopyText(text) => s.wish = .Copy { text },
         .SignIn => if s.key.trim().len() > 0 && !s.signing_in { s.signing_in = true; s.notice = ""; s.jobs.push(.SignIn { address: s.address.clone(), key: s.key.clone() }) },
-        .SignOut => s.jobs.push(.SignOut),
+        .SignOut => {
+            s.jobs.push(.SignOut)
+            // Whoever signs in next must not find this member's unsent words or searches.
+            s.draft = Draft.new("")
+            s.kept = []
+            s.writing_to = 0
+            s.find = ""
+            s.found = []
+            s.found_for = ""
+            s.project = 0
+            s.into = 0
+        },
         .Window(info) => {
             if info.focused && !s.active { s.jobs.push(.Appearance) }
             s.active = info.focused

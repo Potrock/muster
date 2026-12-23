@@ -101,6 +101,7 @@ pub fn chip(mut v: ui.View<Msg>, l: Look, key: str, project: i64, size: f32) {
     v.rect(key, ui.Box { w: pt(size), h: pt(size), style: v.style(ui.Style { radius: size * 0.32, corners: .Squircle, bg: .Some(tone(project.to_u64(), l.dark)) }) })
 }
 
+@derive(Copy)
 pub enum Weight { Primary, Plain, Quiet }
 
 /// A button with a word on it, and the key that does the same thing when it has one.

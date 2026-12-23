@@ -347,6 +347,8 @@ pub fn take_step(member: i64, thread: i64, turn: i64, position: i64) needs { sql
 pub fn mark_read(member: i64, thread: i64) needs { sql.Db } fails { sql.Error, Refused } {
     let _ = thread_for(.Member { id: member }, thread)?
     sql.tx_write(|mut tx: sql.Tx| -> () {
+        // Looking around does not make someone else's thread yours to answer.
+        if tx.scalar_opt<i64>(sql"SELECT 1 FROM participants WHERE thread_id = $thread AND member_id = $member")? is .None { return }
         mark_seen(tx, thread, member)?
         touch(tx)?
     })?

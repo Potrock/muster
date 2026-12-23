@@ -37,8 +37,9 @@ pub fn every(minutes: i64) -> str {
 /// `Ana Ortiz` is `AO`.
 pub fn initials(name: str) -> str {
     let out: str = ""
+    let letters: u64 = 0
     for part in name.split(" ") {
-        if part.len() > 0 && out.len() < 2 { out.push(std.text.ascii_upper_str(first_char(part))) }
+        if part.len() > 0 && letters < 2 { out.push(std.text.ascii_upper_str(first_char(part))); letters += 1 }
     }
     if out.len() == 0 { "?" } else { out }
 }

@@ -1,0 +1,181 @@
+/// What the app decides on its own: the inbox, the composer, shortcuts and wording.
+namespace muster.app.tests
+
+fn card(id: i64, status: str, unread: bool) -> muster.wire.Card {
+    muster.wire.Card { id, title: "Thread $id", project: 1, owner: "Ana Ortiz", private: false, status: status.clone(), updated_ms: 0, unread, follows: true, pinned: false, snoozed: false }
+}
+
+fn item(thread: i64) -> muster.wire.Item {
+    let steps: Vec<muster.wire.Step> = [
+        muster.wire.Step { position: 1, label: "Ship it", prompt: "Ship it", recommended: true },
+        muster.wire.Step { position: 2, label: "Wait", prompt: "Wait", recommended: false },
+    ]
+    muster.wire.Item { thread, word: "Done with $thread", turn: thread * 10, steps, approvals: [] }
+}
+
+fn desk(cards: Vec<muster.wire.Card>) -> muster.wire.Desk {
+    let d: muster.wire.Desk = muster.app.nothing()
+    d.beat = 1
+    d.projects = [muster.wire.Project { id: 1, slug: "web", name: "Web" }]
+    d.inbox = [item(c.id) for c in cards if muster.app.needs_you(c)]
+    d.cards = cards.clone()
+    d
+}
+
+/// Hands the app one message and drops what it asks of the window.
+fn tell(mut s: muster.app.State, move msg: muster.app.Msg) {
+    let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+    muster.app.update(mut s, move msg, mut cmds)
+}
+
+fn write(mut s: muster.app.State, text: str) { tell(mut s, .Type(.Put { text: text.clone() })) }
+
+/// Signed in, looking at an inbox of `ids`.
+fn inbox(ids: [i64]) -> muster.app.State {
+    let s: muster.app.State = muster.app.State {}
+    tell(mut s, .Heard(.SignedIn { address: "http://local", token: "t" }))
+    tell(mut s, .Heard(.Fresh { desk: desk([card(id, "resting", true) for id in ids]) }))
+    s.jobs.clear()
+    s
+}
+
+test "signing in opens the inbox on the first waiting thread and asks to keep the session" {
+    let s: muster.app.State = inbox([3, 2, 1])
+    assert s.page == .Inbox
+    assert s.picked == 3
+    assert s.keep == .Some("http://local\nt")
+}
+
+test "dealing with a thread moves the inbox on to the one after it, then back to the last" {
+    let s: muster.app.State = inbox([3, 2, 1])
+    tell(mut s, .Move(1))
+    assert s.picked == 2
+    tell(mut s, .Heard(.Fresh { desk: desk([card(3, "resting", true), card(2, "resting", false), card(1, "resting", true)]) }))
+    assert s.picked == 1
+    tell(mut s, .Heard(.Fresh { desk: desk([card(3, "resting", true), card(2, "resting", false), card(1, "resting", false)]) }))
+    assert s.picked == 3
+    tell(mut s, .Heard(.Fresh { desk: desk([card(3, "resting", false)]) }))
+    assert s.picked == 0
+}
+
+test "a new arrival joins the inbox at the end, and coming back lists it newest first" {
+    let s: muster.app.State = inbox([3, 2])
+    let more: Vec<muster.wire.Card> = [card(4, "resting", true), card(3, "resting", true), card(2, "resting", true)]
+    tell(mut s, .Heard(.Fresh { desk: desk(more) }))
+    assert [c.id for c in s.waiting()] == [3i64, 2, 4]
+    assert s.picked == 3
+    tell(mut s, .Go(.Search))
+    tell(mut s, .Go(.Inbox))
+    assert [c.id for c in s.waiting()] == [4i64, 3, 2]
+    assert s.picked == 3
+}
+
+test "a number takes that step on the selected thread, and only if it is offered" {
+    let s: muster.app.State = inbox([3, 2])
+    tell(mut s, .Step(5))
+    assert s.jobs.len() == 0
+    tell(mut s, .Step(2))
+    assert s.jobs.len() == 1
+    assert s.jobs[0] is .Do { deed: .Step { thread: 3, ask } } && ask == muster.wire.TakeStep { turn: 30, position: 2 }
+}
+
+test "unsent words stay with the thread they were written to" {
+    let s: muster.app.State = inbox([3, 2])
+    write(mut s, "for three")
+    tell(mut s, .Move(1))
+    assert s.draft.text() == ""
+    write(mut s, "for two")
+    tell(mut s, .Open(3))
+    assert s.draft.text() == "for three"
+    tell(mut s, .Go(.Inbox))
+    tell(mut s, .Pick(2))
+    assert s.draft.text() == "for two"
+}
+
+test "signing out leaves nothing of the member behind" {
+    let s: muster.app.State = inbox([3, 2])
+    write(mut s, "private")
+    tell(mut s, .Move(1))
+    write(mut s, "also private")
+    tell(mut s, .SignOut)
+    tell(mut s, .Heard(.SignedOut { why: "" }))
+    assert s.page == .SignIn
+    assert s.draft.text() == ""
+    assert s.kept.len() == 0
+    assert s.desk.cards.len() == 0
+    assert s.keep == .Some("")
+}
+
+test "words the server turned down come back to the composer" {
+    let s: muster.app.State = inbox([3])
+    write(mut s, "  Try again  ")
+    tell(mut s, .Send)
+    assert s.draft.text() == ""
+    let ask: muster.wire.Say = muster.wire.Say { body: "Try again", to_agent: true }
+    assert s.jobs[0] is .Do { deed: .Say { thread: 3, ask: sent } } && sent == ask
+    tell(mut s, .Heard(.Refused { why: "Too long.", deed: .Say { thread: 3, ask } }))
+    assert s.draft.text() == "Try again"
+    assert s.notice == "Too long."
+}
+
+test "letters are shortcuts until something is being typed, and leaving a page frees them again" {
+    let s: muster.app.State = inbox([3])
+    assert s.keys_are_free()
+    tell(mut s, .Type(.Focus { on: true }))
+    assert !s.keys_are_free()
+    tell(mut s, .Open(3))
+    assert s.keys_are_free()
+}
+
+test "news arriving in the background is announced once, and never on the first look" {
+    let s: muster.app.State = inbox([3])
+    assert s.alerts.len() == 0
+    s.active = false
+    tell(mut s, .Heard(.Fresh { desk: desk([card(3, "resting", true), card(4, "waiting", true)]) }))
+    assert s.alerts == [muster.app.Alert { thread: 4, title: "Thread 4", body: "Done with 4" }]
+    tell(mut s, .Heard(.Fresh { desk: desk([card(3, "resting", true), card(4, "waiting", true)]) }))
+    assert s.alerts.len() == 1
+}
+
+test "a thread at work is not in the inbox, one waiting for a yes is, even when read" {
+    assert !muster.app.needs_you(card(1, "running", true))
+    assert !muster.app.needs_you(card(1, "resting", false))
+    assert muster.app.needs_you(card(1, "waiting", false))
+    let away: muster.wire.Card = card(1, "waiting", true)
+    away.snoozed = true
+    assert !muster.app.needs_you(away)
+}
+
+test "the composer replaces a selection, cuts, and undoes" {
+    let d: muster.app.Draft = muster.app.Draft.new("fix the header")
+    let _ = d.press(.Span { from: 8, to: 14 })
+    let _ = d.press(.Put { text: "footer" })
+    assert d.text() == "fix the footer"
+    let _ = d.press(.Undo)
+    assert d.text() == "fix the header"
+    let _ = d.press(.Span { from: 14, to: 3 })
+    assert d.press(.Cut) == muster.app.Wish.Copy { text: " the header" }
+    assert d.text() == "fix"
+    assert d.press(.Copy) == muster.app.Wish.Nothing
+}
+
+test "replies are split into paragraphs, bullets and code, with code left as written" {
+    let b: Vec<muster.app.Block> = muster.app.blocks("## Done\nTwo lines\nmake one.\n\n- first\n- second\n\n```\na  = 1\n\n**b**\n```")
+    assert [x.shape for x in b] == [muster.app.Shape.Head, .Para, .Bullet, .Bullet, .Code]
+    assert b[4].text == "a  = 1\n\n**b**"
+    assert muster.app.spans("run `a_b` **now**") == [("run ", muster.app.Ink.Plain), ("a_b", .Code), (" ", .Plain), ("now", .Strong)]
+    assert muster.app.spans("2 * 3 ** 4 `x") == [("2 * 3 ** 4 `x", muster.app.Ink.Plain)]
+}
+
+test "times, names and addresses read the way people write them" {
+    assert muster.app.duration(94_000) == "1m 34s"
+    assert muster.app.ago(7_200_000, 0) == "2h"
+    assert muster.app.every(2880) == "Every 2 days"
+    assert muster.app.initials("Élodie van Dam") == "ÉV"
+    assert muster.app.initials("") == "?"
+    assert muster.app.outgoing("announcements: Launch: today") == "“Launch: today” to announcements"
+    assert muster.app.slug_of("  Data  pipeline ") == "data-pipeline"
+    assert muster.app.tidy_address("muster.example.com/") == "https://muster.example.com"
+    assert muster.app.tidy_address("localhost:4242") == "http://localhost:4242"
+    assert muster.app.tidy_address("") == "http://127.0.0.1:4242"
+}
