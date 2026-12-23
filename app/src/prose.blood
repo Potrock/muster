@@ -1,0 +1,309 @@
+/// Setting text: line breaking, one-line trimming, and the little Markdown agents write.
+namespace muster.app
+
+/// A stretch of one line in one face, `x` points from the line's start.
+pub struct Piece { pub text: str, pub kind: Ink, pub x: f32, pub w: f32 }
+
+@derive(Copy, Eq, Show)
+pub enum Ink { Plain, Strong, Code }
+
+pub struct Row { pub pieces: Vec<Piece> }
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Para, Head, Bullet, Code, Rule }
+
+/// One block of a message. `mark` is a list item's bullet or number, `depth` how far it is indented.
+@derive(Eq, Show)
+pub struct Block { pub shape: Shape, pub text: str, pub mark: str = "", pub depth: u64 = 0 }
+
+/// Splits a message into blocks. Lines that belong together in a paragraph are joined.
+pub fn blocks(source: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let fenced: bool = false
+    let open: bool = false
+    for raw in source.split("\n") {
+        let line: str = raw.trim().clone()
+        if line.starts_with("```") {
+            fenced = !fenced
+            if fenced { out.push(Block { shape: .Code, text: "" }) }
+            open = false
+            continue
+        }
+        let last: u64 = out.len()
+        if fenced {
+            if out[last - 1].text.len() > 0 { out[last - 1].text.push("\n") }
+            out[last - 1].text.push(raw)
+            continue
+        }
+        if line.len() == 0 { open = false; continue }
+        if line == "---" || line == "***" { out.push(Block { shape: .Rule, text: "" }); open = false; continue }
+        if line.starts_with("#") {
+            out.push(Block { shape: .Head, text: heading_text(line) })
+            open = false
+            continue
+        }
+        let depth: u64 = indent(raw) / 2
+        if line.starts_with("- ") || line.starts_with("* ") {
+            out.push(Block { shape: .Bullet, text: line[2..].trim().clone(), mark: "•", depth })
+            open = true
+            continue
+        }
+        let digits: u64 = leading_digits(line)
+        if digits > 0 && digits < 4 && line[digits..].starts_with(". ") {
+            out.push(Block { shape: .Bullet, text: line[digits + 2..].trim().clone(), mark: "${line[0..digits]}.", depth })
+            open = true
+            continue
+        }
+        if open { out[last - 1].text.push(" $line") } else { out.push(Block { shape: .Para, text: line }); open = true }
+    }
+    out
+}
+
+priv fn heading_text(line: str) -> str {
+    let bytes: [u8] = line
+    let n: u64 = 0
+    while n < bytes.len() && bytes[n] == '#' { n += 1 }
+    line[n..].trim().clone()
+}
+
+priv fn indent(line: str) -> u64 {
+    let bytes: [u8] = line
+    let n: u64 = 0
+    while n < bytes.len() && bytes[n] == ' ' { n += 1 }
+    n
+}
+
+priv fn leading_digits(line: str) -> u64 {
+    let bytes: [u8] = line
+    let n: u64 = 0
+    while n < bytes.len() && bytes[n] >= '0' && bytes[n] <= '9' { n += 1 }
+    n
+}
+
+/// The spans of a paragraph: `**strong**`, `` `code` `` and `[label](address)`, which keeps its label.
+pub fn spans(source: str) -> Vec<(str, Ink)> {
+    let out: Vec<(str, Ink)> = []
+    let bytes: [u8] = source
+    let from: u64 = 0
+    let i: u64 = 0
+    let strong: bool = false
+    while i < bytes.len() {
+        if bytes[i] == '`' {
+            if closing(source, i + 1, "`") is .Some(end) {
+                if i > from { out.push((source[from..i].clone(), if strong { .Strong } else { .Plain })) }
+                out.push((source[i + 1..end].clone(), .Code))
+                i = end + 1
+                from = i
+                continue
+            }
+        }
+        if i + 1 < bytes.len() && bytes[i] == '*' && bytes[i + 1] == '*' && (strong || closing(source, i + 2, "**") is .Some(_)) {
+            if i > from { out.push((source[from..i].clone(), if strong { .Strong } else { .Plain })) }
+            strong = !strong
+            i += 2
+            from = i
+            continue
+        }
+        if bytes[i] == '[' {
+            if closing(source, i + 1, "](") is .Some(label) {
+                if closing(source, label + 2, ")") is .Some(end) {
+                    if i > from { out.push((source[from..i].clone(), if strong { .Strong } else { .Plain })) }
+                    out.push((source[i + 1..label].clone(), if strong { .Strong } else { .Plain }))
+                    i = end + 1
+                    from = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if from < bytes.len() { out.push((source[from..].clone(), if strong { .Strong } else { .Plain })) }
+    out
+}
+
+/// Where `needle` next starts at or after `from`.
+priv fn closing(source: str, from: u64, needle: str) -> Option<u64> {
+    if from >= source.len() { return .None }
+    let found: u64 = source[from..].find(needle) catch { _ => return .None }
+    .Some(from + found)
+}
+
+pub fn ink_font(kind: Ink, size: f32) -> ui.Font {
+    match kind {
+        .Plain => ui.Font.sized(size, REGULAR),
+        .Strong => ui.Font.sized(size, SEMIBOLD),
+        .Code => ui.Font.sized(size - 1.0, MONO),
+    }
+}
+
+/// Moves everything in `from` to the end of `to`.
+pub fn add_all<T>(mut to: Vec<T>, move from: Vec<T>) {
+    from.reverse()
+    loop {
+        let x: T = from.pop() catch { _ => break }
+        to.push(move x)
+    }
+}
+
+/// Breaks spans into rows no wider than `width`. Words longer than a row are split.
+pub fn set_rows(mut v: ui.View<Msg>, parts: [(str, Ink)], size: f32, width: f32) -> Vec<Row> {
+    let rows: Vec<Row> = [Row { pieces: [] }]
+    let x: f32 = 0.0
+    for (text, kind) in parts {
+        let font: ui.Font = ink_font(kind, size)
+        for word in tokens(text) {
+            let rest: str = word.clone()
+            while rest.len() > 0 {
+                let w: f32 = v.measure_text(rest, font)
+                let solid: f32 = v.measure_text(rest.trim_end(), font)
+                let room: f32 = width - x
+                if solid <= room || (x == 0.0 && solid <= width) {
+                    add_piece(mut rows, rest, kind, x, w)
+                    x += w
+                    break
+                }
+                if x > 0.0 { rows.push(Row { pieces: [] }); x = 0.0; continue }
+                let cut: u64 = fitting(mut v, rest, font, width)
+                add_piece(mut rows, rest[0..cut].clone(), kind, 0.0, width)
+                rows.push(Row { pieces: [] })
+                rest = rest[cut..].clone()
+            }
+        }
+    }
+    rows
+}
+
+priv fn add_piece(mut rows: Vec<Row>, text: str, kind: Ink, x: f32, w: f32) {
+    let row: u64 = rows.len() - 1
+    let n: u64 = rows[row].pieces.len()
+    if n > 0 && rows[row].pieces[n - 1].kind == kind {
+        rows[row].pieces[n - 1].text.push(text)
+        rows[row].pieces[n - 1].w += w
+    } else {
+        rows[row].pieces.push(Piece { text: text.clone(), kind, x, w })
+    }
+}
+
+/// Words with the spaces that follow them.
+pub fn tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let from: u64 = 0
+    for i in 1..bytes.len() {
+        if bytes[i - 1] == ' ' && bytes[i] != ' ' { out.push(text[from..i].clone()); from = i }
+    }
+    if from < bytes.len() { out.push(text[from..].clone()) }
+    out
+}
+
+/// How many bytes of `text` fit in `width`: at least one character, always whole ones. Adds up
+/// single characters, whose widths are remembered between frames.
+pub fn fitting(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> u64 {
+    let bytes: [u8] = text
+    let used: f32 = 0.0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let next: u64 = ui.next_utf8_cluster(bytes, i, bytes.len())
+        used += v.measure_bytes(bytes[i..next], font)
+        if used > width && i > 0 { return i }
+        i = next
+    }
+    i
+}
+
+/// `text` on one line, ending in … when it is wider than `width`.
+pub fn elide(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> str {
+    let line: str = text.replace("\n", " ")
+    if v.measure_text(line, font) <= width { return line }
+    let cut: u64 = fitting(mut v, line, font, width - v.measure_text("…", font) - 1.0)
+    "${line[0..cut].trim_end()}…"
+}
+
+/// One trimmed line in a box exactly `width` wide.
+pub fn line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color, width: f32) {
+    let shown: str = elide(mut v, text, ui.Font.sized(size, face), width)
+    v.text_box(key, shown, pt(width), .Hug, v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) }))
+}
+
+/// Draws rows with `lead` points from one to the next.
+priv fn draw_rows(mut v: ui.View<Msg>, l: Look, key: str, rows: [Row], size: f32, lead: f32, color: ui.Color) {
+    v.col(key, ui.Box { w: .Hug }) { mut v =>
+        for i in 0..rows.len() {
+            v.row_ix(i, ui.Box { w: .Hug, h: pt(lead), align: .Center }) { mut v =>
+                for n in 0..rows[i].pieces.len() {
+                    let p: Piece = rows[i].pieces[n]
+                    let style: ui.Style = ui.Style { font: ink_font(p.kind, size), color: .Some(color) }
+                    if p.kind == .Code { style = ui.Style { bg: .Some(l.tint(0.06)), radius: 4.0, ..style } }
+                    v.text("p$n", p.text, v.style(style))
+                }
+            }
+        }
+    }
+}
+
+/// Plain text, wrapped, keeping its own line breaks.
+pub fn plain(mut v: ui.View<Msg>, l: Look, key: str, text: str, size: f32, lead: f32, color: ui.Color, width: f32) {
+    let rows: Vec<Row> = []
+    for part in text.split("\n") { add_all(mut rows, set_rows(mut v, [(part.clone(), .Plain)], size, width)) }
+    draw_rows(mut v, l, key, rows, size, lead, color)
+}
+
+/// The opening of a message, about `most` lines of it. Returns whether there is more.
+pub fn preview(mut v: ui.View<Msg>, l: Look, key: str, source: str, size: f32, color: ui.Color, width: f32, most: u64) -> bool {
+    let kept: Vec<Block> = []
+    let used: u64 = 0
+    let all: Vec<Block> = blocks(source)
+    for b in all {
+        let need: u64 = if b.shape == .Code { b.text.split("\n").len() + 1 } else { set_rows(mut v, spans(b.text), size, width).len() }
+        if used > 0 && used + need > most { break }
+        used += need
+        kept.push(b.clone())
+    }
+    // A heading or a line that introduces a list says nothing without what follows it.
+    while kept.len() > 1 && kept.len() < all.len() && (kept[kept.len() - 1].shape == .Head || kept[kept.len() - 1].text.ends_with(":")) { let _ = kept.pop() ?? Block { shape: .Rule, text: "" } }
+    draw_blocks(mut v, l, key, kept, size, color, width)
+    kept.len() < all.len()
+}
+
+/// A message an agent wrote.
+pub fn markdown(mut v: ui.View<Msg>, l: Look, key: str, source: str, size: f32, color: ui.Color, width: f32) {
+    draw_blocks(mut v, l, key, blocks(source), size, color, width)
+}
+
+fn draw_blocks(mut v: ui.View<Msg>, l: Look, key: str, list: [Block], size: f32, color: ui.Color, width: f32) {
+    let lead: f32 = std.f32.round(size * 1.55)
+    v.col(key, ui.Box { w: pt(width), gap: 10.0 }) { mut v =>
+        for i in 0..list.len() {
+            let b: Block = list[i]
+            match b.shape {
+                .Para => draw_rows(mut v, l, "b$i", set_rows(mut v, spans(b.text), size, width), size, lead, color),
+                .Head => draw_rows(mut v, l, "b$i", set_rows(mut v, [(b.text.clone(), .Strong)], size + 1.0, width), size + 1.0, lead, color),
+                .Rule => v.rect("b$i", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }),
+                .Code => {
+                    let box: ui.StyleId = v.style(ui.Style { bg: .Some(l.sunken), border_w: 1.0, border: .Some(l.line), radius: 10.0, corners: .Squircle, pad: ui.Insets.xy(14.0, 10.0) })
+                    v.col("b$i", ui.Box { style: box }) { mut v => mono(mut v, "t", b.text, size - 1.5, l.text, width - 28.0) }
+                },
+                .Bullet => {
+                    let inset: f32 = 20.0 * b.depth.to_f32()
+                    v.row("b$i", ui.Box { pad: ui.Insets { left: inset } }) { mut v =>
+                        v.row("m", ui.Box { w: pt(22.0), h: pt(lead), align: .Center }) { mut v => words(mut v, "t", b.mark, size, MEDIUM, l.faint) }
+                        draw_rows(mut v, l, "t", set_rows(mut v, spans(b.text), size, width - 22.0 - inset), size, lead, color)
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Terminal output: fixed-width, each line cut at the edge rather than wrapped.
+pub fn mono(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: ui.Color, width: f32) {
+    v.col(key, ui.Box { w: pt(width) }) { mut v =>
+        let i: u64 = 0
+        for part in text.trim_end().split("\n") {
+            v.row_ix(i, ui.Box { h: pt(size * 1.5), align: .Center }) { mut v =>
+                line(mut v, "t", part.replace("\t", "    "), size, MONO, color, width)
+            }
+            i += 1
+        }
+    }
+}

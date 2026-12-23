@@ -1,0 +1,137 @@
+/// `pictures FOLDER [SCREEN]` draws each screen, or only one, from made-up threads and saves it there.
+namespace muster.pictures
+
+const NOW: i64 = 1_790_000_000_000
+const MIN: i64 = 60_000
+
+fn card(id: i64, title: str, project: i64, owner: str, status: str, ago: i64, unread: bool, follows: bool, pinned: bool, private: bool) -> muster.wire.Card {
+    muster.wire.Card { id, title: title.clone(), project, owner: owner.clone(), private, status: status.clone(), updated_ms: NOW - ago * MIN, unread, follows, pinned, snoozed: false }
+}
+
+fn step(position: i64, label: str, recommended: bool) -> muster.wire.Step { muster.wire.Step { position, label: label.clone(), prompt: label.clone(), recommended } }
+
+fn event(id: i64, kind: str, who: str, body: str, detail: str, amount: i64, ago: i64) -> muster.wire.Entry {
+    muster.wire.Entry { id, kind: kind.clone(), who: who.clone(), body: body.clone(), detail: detail.clone(), amount, at_ms: NOW - ago * MIN }
+}
+
+const ANSWER: str = """
+Found it. The retry job picks up a charge that is still settling, so about **1 in 400** invoices gets billed twice.
+
+The guard belongs in `retry_failed_charges`, before the lock is taken:
+
+```
+if charge.state == .Settling { return .Skip }
+```
+
+What I checked:
+
+- Replayed last week's 12,408 retries with the guard in place: no duplicates
+- The 31 affected customers are listed in `affected.csv`
+- Refunds still go through the normal path
+"""
+
+fn desk() -> muster.wire.Desk {
+    let steps: Vec<muster.wire.Step> = [step(1, "Open a pull request with the guard and a regression test", true), step(2, "Draft the refund email for the 31 customers", false), step(3, "Check whether subscriptions have the same gap", false)]
+    muster.wire.Desk {
+        beat: 9, now_ms: NOW,
+        me: muster.wire.Person { id: 1, handle: "mira", name: "Mira Okafor" },
+        projects: [muster.wire.Project { id: 1, slug: "storefront", name: "Storefront" }, muster.wire.Project { id: 2, slug: "billing", name: "Billing" }, muster.wire.Project { id: 3, slug: "data-pipeline", name: "Data pipeline" }],
+        cards: [
+            card(1, "Customers charged twice after a retry", 2, "Mira Okafor", "resting", 4, true, true, false, false),
+            card(2, "Announce the new checkout to customers", 1, "Mira Okafor", "waiting", 11, true, true, false, false),
+            card(3, "Why did Tuesday’s import take six hours?", 3, "Tomás Rey", "resting", 38, true, true, false, false),
+            card(4, "Move the search index to the new cluster", 1, "Mira Okafor", "running", 1, false, true, false, false),
+            card(5, "Reconcile October payouts", 2, "Mira Okafor", "queued", 2, false, true, false, false),
+            card(6, "Release checklist for 4.2", 1, "Mira Okafor", "resting", 190, false, true, true, false),
+            card(7, "Shrink product photos on the home page", 1, "Mira Okafor", "resting", 1500, false, true, false, false),
+            card(8, "Notes for my review", 2, "Mira Okafor", "resting", 3100, false, true, false, true),
+            card(9, "Backfill missing country codes", 3, "Tomás Rey", "running", 6, false, false, false, false),
+        ],
+        inbox: [
+            muster.wire.Item { thread: 1, word: ANSWER, turn: 3, steps, approvals: [] },
+            muster.wire.Item { thread: 2, word: "The post is ready.", turn: 4, steps: [], approvals: [approval()] },
+            muster.wire.Item { thread: 3, word: "One table lost its index during Monday’s migration, so every batch scanned 80 million rows.", turn: 5, steps: [step(1, "Rebuild the index tonight", true)], approvals: [] },
+        ],
+        schedules: [
+            muster.wire.Schedule { id: 1, title: "Morning import check", prompt: "Look at last night’s import, compare row counts with the day before, and flag anything unusual.", project: 3, owner: "Tomás Rey", every_min: 1440, next_ms: NOW + 9 * 60 * MIN, enabled: true },
+            muster.wire.Schedule { id: 2, title: "Weekly payout summary", prompt: "Summarise payouts by region and list any that failed.", project: 2, owner: "Mira Okafor", every_min: 10_080, next_ms: NOW + 3000 * MIN, enabled: true },
+            muster.wire.Schedule { id: 3, title: "Dependency updates", prompt: "Open one pull request per safe update.", project: 1, owner: "Mira Okafor", every_min: 10_080, next_ms: NOW + 3000 * MIN, enabled: false },
+        ],
+        thread: [],
+    }
+}
+
+fn approval() -> muster.wire.Approval {
+    muster.wire.Approval { id: 1, title: "announcements: New checkout", detail: "Checkout is now one page. Saved cards, gift codes and delivery slots are all in one place, and paying takes about half as long.\n\nNothing changes for orders already placed." }
+}
+
+fn talk() -> muster.wire.Thread {
+    let steps: Vec<muster.wire.Step> = [step(1, "Open a pull request with the guard and a regression test", true), step(2, "Draft the refund email for the 31 customers", false), step(3, "Check whether subscriptions have the same gap", false)]
+    muster.wire.Thread {
+        id: 1, turn: 3, steps, approvals: [], since_ms: 0, doing: "",
+        entries: [
+            event(1, "message", "Mira Okafor", "A few customers say they were charged twice this week. Find out why, how many are affected, and what the fix is.", "", 0, 9),
+            event(2, "lookup", "Agent", "Searched threads for “double charge”", "2 threads", 0, 8),
+            event(3, "command", "Agent", "rg -n \"retry_failed_charges\" src/", "src/billing/retry.py:41:def retry_failed_charges(batch):\nsrc/jobs/nightly.py:18:    retry_failed_charges(batch)", 0, 8),
+            event(4, "command", "Agent", "python replay.py --week 42 --guard on", "replayed 12408 retries\nduplicates: 0", 0, 6),
+            event(5, "finish", "Agent", ANSWER, "", 94_000, 4),
+            event(6, "note", "Tomás Rey", "Support has been asking about this since Monday. I’ll tell them we have a cause.", "", 0, 3),
+        ],
+    }
+}
+
+fn working() -> muster.wire.Thread {
+    muster.wire.Thread {
+        id: 4, turn: 7, steps: [], approvals: [], since_ms: NOW - 72_000, doing: "python verify.py --sample 5000",
+        entries: [
+            event(21, "message", "Mira Okafor", "Move the search index to the new cluster without downtime.", "", 0, 2),
+            event(22, "reply", "Agent", "I’ll copy the index first, then compare a sample before switching reads over.", "", 0, 2),
+            event(23, "command", "Agent", "python copy_index.py --to search-b", "copied 1,204,331 documents\nlag: 0", 0, 1),
+            event(24, "command", "Agent", "python verify.py --sample 500", "3 of 500 differ: stale price", 1, 1),
+            event(25, "handoff", "Agent", "Asked the thread “Backfill missing country codes” to pause", "", 0, 1),
+        ],
+    }
+}
+
+fn scene(name: str, dark: bool) -> muster.app.State {
+    let s: muster.app.State = muster.app.State { dark, starting: false, page: .Inbox, desk: desk(), now_ms: NOW, picked: 1, writing_to: 1, into: 2, address: "https://muster.example.com" }
+    if name == "approval" { s.picked = 2; s.writing_to = 2 }
+    if name == "thread" || name == "unfolded" { s.page = .Thread; s.open = 1; s.thread = .Some(talk()) }
+    if name == "unfolded" { s.unfolded = [5] }
+    if name == "working" { s.page = .Thread; s.open = 4; s.writing_to = 4; s.thread = .Some(working()) }
+    if name == "new" {
+        s.page = .New
+        s.draft = muster.app.Draft.new("Compare what customers search for with what we stock, and list the twenty biggest gaps.\n\nUse the last 90 days, and leave out anything we already have on order.")
+        s.draft.focused = true
+    }
+    if name == "search" {
+        s.page = .Search; s.find = "index"; s.found_for = "index"
+        s.found = [
+            muster.wire.Found { thread: 3, title: "Why did Tuesday’s import take six hours?", who: "Agent", kind: "finish", text: "One table lost its index during Monday’s migration, so every batch scanned 80 million rows.", at_ms: NOW - 38 * MIN },
+            muster.wire.Found { thread: 4, title: "Move the search index to the new cluster", who: "Mira Okafor", kind: "message", text: "Move the search index to the new cluster without downtime.", at_ms: NOW - 2 * MIN },
+        ]
+    }
+    if name == "schedules" { s.page = .Schedules }
+    if name == "clear" { for i in 0..s.desk.cards.len() { s.desk.cards[i].unread = false; if s.desk.cards[i].status == "waiting" { s.desk.cards[i].status = "resting" } } }
+    if name == "sign-in" { s.page = .SignIn }
+    s
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let folder: str = std.sys.Env.arg(0) ?? "."
+        let only: str = std.sys.Env.arg(1) ?? ""
+        for name in ["inbox", "approval", "thread", "unfolded", "working", "new", "search", "schedules", "clear", "sign-in"] {
+            if only.len() > 0 && only != name { continue }
+            for dark in [false, true] { shoot(scene(name, dark), "$folder/$name-${if dark { "dark" } else { "light" }}.png") }
+        }
+    }
+    0
+}
+
+fn shoot(move s: muster.app.State, path: str) needs { ui.WindowHost } {
+    let r: ui.app.Runner<muster.app.Win, muster.app.Msg> = ui.app.Runner.open_headless<muster.app.Win, muster.app.Msg>()
+    defer r.close()
+    for _ in 0..4 { let _ = r.next(mut s, muster.app.shell, { _, s, mut v => muster.app.draw(s, mut v) }, muster.app.update); r.invalidate(.Main) }
+    let _ = r.with_window(.Main) { mut w => { let _ = w.screenshot(path) } }
+}

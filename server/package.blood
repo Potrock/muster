@@ -1,0 +1,12 @@
+/// The Muster server: threads, agents, approvals and schedules behind a JSON API.
+Package {
+    name: "muster"
+    version: "0.1.0"
+    entry: "muster.main"
+    deps: [
+        Dep { name: "muster.wire", source: .Path { path: "../wire" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

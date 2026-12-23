@@ -1,0 +1,63 @@
+/// What things are called on screen, and what counts as needing someone.
+namespace muster.app
+
+/// Whether an agent has something for this member that they have not dealt with.
+pub fn needs_you(c: muster.wire.Card) -> bool { c.follows && !c.snoozed && (c.status == "waiting" || (c.unread && !busy(c))) }
+
+/// Whether an agent is working on it right now, or about to.
+pub fn busy(c: muster.wire.Card) -> bool { c.status == "queued" || c.status == "running" }
+
+pub fn by_agent(kind: str) -> bool { kind != "message" && kind != "note" && kind != "nudge" && kind != "scheduled" }
+
+/// Events that show even when a turn's work is folded away, because they reached beyond Muster or stopped it.
+pub fn reaches_out(kind: str) -> bool { kind == "sent" || kind == "approved" || kind == "declined" || kind == "stopped" }
+
+/// `94000` is `1m 34s`.
+pub fn duration(ms: i64) -> str {
+    let s: i64 = if ms < 1000 { 1 } else { ms / 1000 }
+    if s < 60 { "${s}s" } else if s < 3600 { "${s / 60}m ${s % 60}s" } else { "${s / 3600}h ${s % 3600 / 60}m" }
+}
+
+pub fn ago(now_ms: i64, at_ms: i64) -> str {
+    let s: i64 = (now_ms - at_ms) / 1000
+    if s < 60 { "now" } else if s < 3600 { "${s / 60}m" } else if s < 86_400 { "${s / 3600}h" } else { "${s / 86_400}d" }
+}
+
+/// When a schedule runs next.
+pub fn until(now_ms: i64, at_ms: i64) -> str {
+    let s: i64 = (at_ms - now_ms) / 1000
+    if s < 60 { "any moment" } else if s < 3600 { "in ${s / 60}m" } else if s < 86_400 { "in ${s / 3600}h" } else { "in ${s / 86_400}d" }
+}
+
+pub fn every(minutes: i64) -> str {
+    if minutes == 60 { "Every hour" } else if minutes == 1440 { "Every day" } else if minutes == 10_080 { "Every week" }
+    else if minutes % 1440 == 0 { "Every ${minutes / 1440} days" } else if minutes % 60 == 0 { "Every ${minutes / 60} hours" } else { "Every $minutes minutes" }
+}
+
+/// `Ana Ortiz` is `AO`.
+pub fn initials(name: str) -> str {
+    let out: str = ""
+    for part in name.split(" ") {
+        if part.len() > 0 && out.len() < 2 { out.push(std.text.ascii_upper_str(first_char(part))) }
+    }
+    if out.len() == 0 { "?" } else { out }
+}
+
+priv fn first_char(s: str) -> str {
+    let bytes: [u8] = s
+    let end: u64 = ui.next_utf8_cluster(bytes, 0, bytes.len())
+    s[0..end].clone()
+}
+
+/// The server names an outgoing request `connector: title`; people read it as `“title” to connector`.
+pub fn outgoing(title: str) -> str {
+    let pair = title.split_once(": ") catch { _ => return title.clone() }
+    "“${pair.after}” to ${pair.before}"
+}
+
+/// `3 threads need you`, in words that fit the count.
+pub fn waiting_line(n: u64) -> str {
+    if n == 0 { "You’re all caught up" } else if n == 1 { "One thread needs you" } else { "$n threads need you" }
+}
+
+pub fn count(n: i64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }

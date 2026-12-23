@@ -1,0 +1,16 @@
+/// The Muster app for the Mac.
+Package {
+    name: "muster.app"
+    version: "0.1.0"
+    entry: "muster.app.main"
+    deps: [
+        Dep { name: "muster.wire", source: .Path { path: "../wire" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    // Lets the network thread wake the window; every other window call stays on the main thread.
+    ffi: Ffi { symbols: ["blood_ui_post_event"] }
+}

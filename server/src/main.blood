@@ -1,0 +1,223 @@
+/// The command line: settings, the server, its workers, and adding people and projects.
+namespace muster
+
+const USAGE: str = """
+Muster: a shared inbox for people and agents.
+
+  muster serve                         run the server and its workers
+  muster member add HANDLE NAME        add someone and print their access key
+  muster member rekey HANDLE           replace a lost or leaked key
+  muster project add SLUG NAME         add a project
+
+Settings come from the environment; README.md lists them.
+"""
+
+/// How many threads can be worked on at the same moment.
+const WORKERS: i64 = 4
+const IDLE_MS: i64 = 400
+
+pub struct Settings {
+    pub data: str,
+    pub port: u16,
+    pub everywhere: bool,
+    pub rehearsal: bool,
+    pub claude: ClaudeOptions,
+    pub bench: Bench,
+    pub connectors: Vec<Connector>,
+    /// Lets connectors use `http://` and addresses that are not on the public internet.
+    pub private_network: bool,
+}
+
+priv fn setting(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let found: str = (std.sys.Env.var(name) ?? "").trim()
+    if found.len() == 0 { fallback.clone() } else { found }
+}
+
+/// Reads the settings, and refuses any it cannot make sense of instead of guessing.
+pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let data: str = setting("MUSTER_DATA", "data")
+    // Commands and containers need the folder's full path.
+    if !data.starts_with("/") { data = "${setting("PWD", ".")}/$data" }
+    let port: u64 = std.num.parse_u64(setting("MUSTER_PORT", "4242")) catch { _ => 0 }
+    if port == 0 || port > 65_535 { fail .Invalid { why: "MUSTER_PORT must be a port number." } }
+    let bind: str = setting("MUSTER_BIND", "local")
+    if bind != "local" && bind != "all" { fail .Invalid { why: "MUSTER_BIND is local or all." } }
+    let model: str = setting("MUSTER_MODEL", "claude")
+    if model != "claude" && model != "rehearsal" { fail .Invalid { why: "MUSTER_MODEL is claude or rehearsal." } }
+    let rehearsal: bool = model == "rehearsal"
+    let key: str = setting("ANTHROPIC_API_KEY", "")
+    if !rehearsal && key.len() == 0 { fail .Invalid { why: "Set ANTHROPIC_API_KEY, or MUSTER_MODEL=rehearsal to look around without one." } }
+    let hands: str = setting("MUSTER_HANDS", if rehearsal { "local" } else { "docker" })
+    let bench: Bench = if hands == "off" { .Off }
+        else if hands == "local" { .Local }
+        else if hands == "docker" { .Container { image: setting("MUSTER_HANDS_IMAGE", "debian:stable-slim") } }
+        else { fail .Invalid { why: "MUSTER_HANDS is docker, local or off." } }
+    let private_network: bool = setting("MUSTER_PRIVATE_NETWORK", "0") == "1"
+    let list: str = setting("MUSTER_CONNECTORS", "")
+    let connectors: Vec<Connector> = if list.len() == 0 { [] } else {
+        let text: str = std.sys.Fs.read_text(list) catch { _ => fail Refused.Invalid { why: "Could not read the connector file $list." } }
+        parse_connectors(text, private_network)?
+    }
+    Settings {
+        data,
+        port: port.to_u16(),
+        everywhere: bind == "all",
+        rehearsal,
+        claude: ClaudeOptions { key, model: setting("MUSTER_MODEL_ID", "claude-opus-5-6"), effort: setting("MUSTER_EFFORT", "medium") },
+        bench,
+        connectors,
+        private_network,
+    }
+}
+
+/// Waits for the disk on every commit, so a step that was reported done stays done.
+priv fn settle_disk() needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+}
+
+/// Works on one turn. A database failure puts the turn back, because nothing else would.
+priv fn work_safely(turn: Turn) needs { sql.Db, std.sys.Clock, std.sys.Stdio, Model, Hands, Outside } {
+    try { work(turn)? } catch {
+        e => {
+            log_event("error", "turn interrupted", [("turn", "${turn.id}"), ("error", "$e")])
+            loop {
+                let back: Option<()> = try release_turn(turn, 5_000)
+                if back is .Some(_) { break }
+                std.sys.Clock.sleep(std.time.millis(1_000))
+            }
+        },
+    }
+}
+
+/// Reports a database failure and waits, so a lasting one does not fill the log.
+priv fn pause_after(doing: str, error: str) needs { std.sys.Clock, std.sys.Stdio } {
+    log_event("error", "database error", [("at", doing.clone()), ("error", error.clone())])
+    std.sys.Clock.sleep(std.time.millis(2_000))
+}
+
+/// Looks for work until the process ends. Worker 0 also opens the threads that schedules call for.
+priv fn work_forever(number: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio, Model, Hands, Outside } {
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        if number == 0 {
+            let opened: u64 = try { start_due_automations()? } catch {
+                Refused.SignedOut | Refused.Missing | Refused.TooLate => 0,
+                Refused.Invalid { why } => { pause_after("schedules", why); 0 },
+                e => { pause_after("schedules", "$e"); 0 },
+            }
+            if opened > 0 { log_event("info", "schedules started threads", [("count", "$opened")]) }
+        }
+        let next: Option<Turn> = try { claim_turn()? } catch { e => { pause_after("next turn", "$e"); Option<Turn>.None } }
+        match next {
+            .Some(turn) => work_safely(turn),
+            .None => std.sys.Clock.sleep(std.time.millis(IDLE_MS)),
+        }
+    }
+}
+
+/// One worker, with its own database connection. Opening one takes locks that do not wait, so
+/// connections that start together can turn each other away; that passes, and so may other failures.
+priv fn worker(s: Settings, number: i64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, http.Client } {
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        try {
+            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Workbench(s.bench.clone(), "${s.data}/work"), Webhooks(s.connectors.clone()) } {
+                settle_disk()?
+                if s.rehearsal {
+                    provide { Rehearsal(1_200) } { work_forever(number) }
+                } else {
+                    provide { Claude(s.claude.clone()) } { work_forever(number) }
+                }
+            }
+        } catch {
+            sql.Error.Busy => std.sys.Clock.sleep(std.time.millis(25 + 10 * number)),
+            e => pause_after("opening a worker connection", "$e"),
+        }
+    }
+}
+
+/// Serves until the port or the database cannot be used, and says which it was.
+priv fn serve(s: Settings) needs { std.sys.Host } {
+    let options: http.ServeOptions = serve_options()
+    if s.everywhere { options.addr = http.ANY_ADDR }
+    loop {
+        try {
+            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Front, muster.wire.Api.App } {
+                settle_disk()?
+                log_event("info", "listening", [("port", "${s.port}")])
+                http.serve_with(s.port, options, |_ms: u64| -> http.TickAction { .Continue })?
+            }
+            break
+        } catch {
+            sql.Error.Busy => std.sys.Clock.sleep(std.time.millis(20)),
+            std.sys.IoError { kind, .. } => { log_event("error", "could not listen", [("port", "${s.port}"), ("error", "$kind")]); break },
+            _ => { log_event("error", "the server could not start", [("data", s.data.clone())]); break },
+        }
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+/// The commands that change the database and exit.
+priv fn manage(args: [str]) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, Refused, std.os.Errno, std.sys.IoError } {
+    if args.len() < 3 { return usage() }
+    let rest: Vec<str> = args[3..args.len()].to_vec()
+    let name: str = std.text.join(rest, " ")
+    if args[0] == "member" && args[1] == "add" {
+        std.sys.Stdio.write_out("${add_member(args[2], name)?}\n")?
+    } else if args[0] == "member" && args[1] == "rekey" {
+        std.sys.Stdio.write_out("${rekey_member(args[2])?}\n")?
+    } else if args[0] == "project" && args[1] == "add" {
+        let _ = add_project(args[2], name)?
+    } else { return usage() }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        if args.len() == 0 { return usage() }
+        let serving: bool = args.len() == 1 && args[0] == "serve"
+        let data: str = setting("MUSTER_DATA", "data")
+        try {
+            std.sys.Fs.make_dir_all(data)?
+            if !serving {
+                provide { sql.sqlite.Open("$data/muster.db", .{}) } {
+                    migrate()?
+                    return manage(args)?
+                }
+            }
+            let s: Settings = read_settings()?
+            provide { sql.sqlite.Open("$data/muster.db", .{}) } {
+                migrate()?
+                let resumed: i64 = recover()?
+                if resumed > 0 { log_event("info", "resuming interrupted turns", [("count", "$resumed")]) }
+            }
+            scope {
+                let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for number in 0..WORKERS {
+                    crew.push_linear(fork { provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: s.private_network, allow_private_ips: s.private_network }) } { worker(s, number) } })
+                }
+                serve(s)
+                Vec.drain_with(move crew) { move t => std.tasks.Task.cancel(move t) }
+            }
+            1
+        } catch {
+            Refused.Invalid { why } => {
+                std.sys.Stdio.eprintln(why)
+                2
+            },
+            Refused.Missing => {
+                std.sys.Stdio.eprintln("There is no such member.")
+                2
+            },
+            _ => {
+                std.sys.Stdio.eprintln("Muster could not use its data folder, $data.")
+                1
+            },
+        }
+    }
+}

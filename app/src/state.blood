@@ -1,0 +1,394 @@
+/// Everything the window knows, and what each action does to it.
+namespace muster.app
+
+@derive(Copy, Eq, Show)
+pub enum Page { SignIn, Inbox, Thread, New, Search, Schedules }
+
+@derive(Copy, Eq, Show)
+pub enum Scope { Yours, Everyone, Snoozed }
+
+/// The forms' single-line boxes.
+@derive(Copy, Eq, Show)
+pub enum Box { Address, Key, Find, Title, ProjectName }
+
+pub enum Msg {
+    Go(Page),
+    Open(i64),
+    Show(Scope),
+    /// Shows one project's threads. 0 shows them all.
+    Filter(i64),
+    /// Moves to the thread after (1) or before (-1) this one.
+    Move(i64),
+    Pick(i64),
+    Type(Stroke),
+    Fill(Box, str),
+    Send,
+    Focus,
+    Escape,
+    /// Takes the next step with this number on the selected or open thread.
+    Step(i64),
+    Mark(i64, str),
+    Decide(i64, bool),
+    SnoozeMenu(i64),
+    Snooze(i64, i64),
+    ToAgent(bool),
+    Unfold(i64),
+    ChooseProject(i64),
+    Private(bool),
+    Every(i64),
+    ScheduleForm(bool),
+    MarkSchedule(i64, str),
+    ProjectForm(bool),
+    AddProject,
+    CopyText(str),
+    SignIn,
+    SignOut,
+    Heard(News),
+    Window(ui.WindowInfo),
+    Dismiss,
+    Tick,
+}
+
+pub struct State {
+    pub page: Page = .SignIn,
+    /// Until the first answer from the network thread there is nothing true to show.
+    pub starting: bool = true,
+    pub signing_in: bool = false,
+    pub desk: muster.wire.Desk = nothing(),
+    pub scope: Scope = .Yours,
+    pub project: i64 = 0,
+    /// The thread selected in the inbox.
+    pub picked: i64 = 0,
+    /// The thread that is open, and what is known of it.
+    pub open: i64 = 0,
+    pub thread: Option<muster.wire.Thread> = .None,
+    pub unfolded: Vec<i64> = [],
+    pub draft: Draft = Draft.new(""),
+    /// Unsent words for threads other than the one being written to. 0 is the new thread.
+    pub kept: Vec<(i64, str)> = [],
+    pub writing_to: i64 = 0,
+    pub to_agent: bool = true,
+    pub into: i64 = 0,
+    pub private: bool = false,
+    pub snoozing: i64 = 0,
+    pub address: str = "",
+    pub key: str = "",
+    pub find: str = "",
+    pub found: Vec<muster.wire.Found> = [],
+    pub found_for: str = "",
+    pub schedule_form: bool = false,
+    pub title: str = "",
+    pub every: i64 = 1440,
+    pub project_form: bool = false,
+    pub project_name: str = "",
+    /// Something that went wrong, shown until it is read.
+    pub notice: str = "",
+    pub offline: bool = false,
+    pub dark: bool = false,
+    pub active: bool = true,
+    /// Move the keyboard to the composer once the thread just started is there to show one.
+    pub keep_typing: bool = false,
+    /// The clock, as the server has it.
+    pub now_ms: i64 = 0,
+
+    // What the main loop does once the state has settled.
+    pub jobs: Vec<Job> = [],
+    pub wish: Wish = .Nothing,
+    /// What the keychain should hold from now on: a session, or nothing when it is empty.
+    pub keep: Option<str> = .None,
+    pub to_end: bool = false,
+    pub alerts: Vec<Alert> = [],
+}
+
+/// A notification for when the window is in the background.
+@derive(Eq, Show)
+pub struct Alert { pub thread: i64, pub title: str, pub body: str }
+
+pub fn nothing() -> muster.wire.Desk {
+    muster.wire.Desk { beat: -1, now_ms: 0, me: muster.wire.Person { id: 0, handle: "", name: "" }, projects: [], cards: [], inbox: [], schedules: [], thread: [] }
+}
+
+// ---- reading ----
+
+pub fn State.card(s: State, thread: i64) -> Option<muster.wire.Card> { s.desk.cards.find({ c => c.id == thread }) }
+pub fn State.item(s: State, thread: i64) -> Option<muster.wire.Item> { s.desk.inbox.find({ i => i.thread == thread }) }
+
+/// The threads in the sidebar, in the groups they are shown in.
+pub fn State.roster(s: State) -> Vec<(str, Vec<muster.wire.Card>)> {
+    let pinned: Vec<muster.wire.Card> = []
+    let needy: Vec<muster.wire.Card> = []
+    let working: Vec<muster.wire.Card> = []
+    let rest: Vec<muster.wire.Card> = []
+    for c in s.desk.cards {
+        if s.project != 0 && c.project != s.project { continue }
+        let shown: bool = match s.scope { .Yours => c.follows && !c.snoozed, .Everyone => true, .Snoozed => c.snoozed }
+        if !shown { continue }
+        if c.pinned { pinned.push(c.clone()) } else if needs_you(c) { needy.push(c.clone()) } else if busy(c) { working.push(c.clone()) } else { rest.push(c.clone()) }
+    }
+    [("Pinned", pinned), ("Needs you", needy), ("Working", working), ("Recent", rest)]
+}
+
+/// The threads waiting for this member, in the order the inbox lists them.
+pub fn State.waiting(s: State) -> Vec<muster.wire.Card> {
+    [c.clone() for c in s.desk.cards if needs_you(c) && (s.project == 0 || c.project == s.project)]
+}
+
+/// Whether plain letters are shortcuts right now, rather than something being typed.
+pub fn State.keys_are_free(s: State) -> bool { !s.draft.focused && !s.project_form && (s.page == .Inbox || s.page == .Thread) }
+
+/// The thread that shortcuts and next steps act on.
+pub fn State.subject(s: State) -> i64 { if s.page == .Thread { s.open } else if s.page == .Inbox { s.picked } else { 0 } }
+
+/// The steps offered in `thread`, with the turn they belong to.
+pub fn State.steps(s: State, thread: i64) -> (i64, Vec<muster.wire.Step>) {
+    if s.page == .Thread && s.thread is .Some(t) { if t.id == thread { return (t.turn, t.steps.clone()) } }
+    if s.item(thread) is .Some(i) { return (i.turn, i.steps.clone()) }
+    (0, [])
+}
+
+// ---- changing ----
+
+/// Puts the draft away and takes out the one for `thread`.
+priv fn State.write_to(mut s: State, thread: i64) {
+    if s.writing_to == thread { return }
+    let words: str = s.draft.text()
+    s.kept.retain { k => k.0 != s.writing_to }
+    if words.trim().len() > 0 { s.kept.push((s.writing_to, words)) }
+    let saved: str = ""
+    for (id, text) in s.kept { if id == thread { saved = text.clone() } }
+    let focused: bool = s.draft.focused
+    s.draft = Draft.new(saved)
+    s.draft.focused = focused
+    s.writing_to = thread
+    s.to_agent = true
+}
+
+/// Changes page. The composer of the page being left goes away without ever hearing that it lost the keyboard.
+priv fn State.turn_to(mut s: State, page: Page) {
+    if s.page != page { s.draft.focused = false }
+    s.page = page
+}
+
+priv fn State.do(mut s: State, move deed: Deed) { s.jobs.push(.Do { deed: move deed }) }
+
+priv fn State.open_thread(mut s: State, thread: i64) {
+    s.turn_to(.Thread)
+    s.open = thread
+    s.snoozing = 0
+    s.write_to(thread)
+    let known: bool = s.thread is .Some(t) && t.id == thread
+    if !known { s.thread = .None; s.unfolded = [] }
+    s.to_end = true
+    s.jobs.push(.Look { thread })
+    if s.card(thread) is .Some(c) && c.unread { s.do(.Mark { thread, mark: "read" }) }
+}
+
+priv fn State.leave_thread(mut s: State) {
+    if s.open == 0 { return }
+    s.open = 0
+    s.thread = .None
+    s.jobs.push(.Look { thread: 0 })
+}
+
+/// Keeps the inbox selection on a thread that is still waiting, moving on to the next when it is not.
+priv fn State.settle_pick(mut s: State, before: [i64]) {
+    let now: Vec<i64> = [c.id for c in s.waiting()]
+    if now.contains(s.picked) { return }
+    let at: u64 = 0
+    for i in 0..before.len() { if before[i] == s.picked { at = i } }
+    // The threads after the one that left have moved up by one.
+    for i in at..before.len() { if now.contains(before[i]) { s.pick(before[i]); return } }
+    s.pick(if now.len() > 0 { now[now.len() - 1] } else { 0 })
+}
+
+priv fn State.pick(mut s: State, thread: i64) {
+    if thread == 0 && s.page == .Inbox { s.draft.focused = false }
+    s.picked = thread
+    s.snoozing = 0
+    if s.page == .Inbox { s.write_to(thread) }
+}
+
+/// The thread `by` places along the list this page moves through.
+priv fn State.neighbour(s: State, by: i64) -> i64 {
+    let ids: Vec<i64> = []
+    if s.page == .Inbox { ids = [c.id for c in s.waiting()] }
+    else { for (_, group) in s.roster() { for c in group { ids.push(c.id) } } }
+    let from: i64 = s.subject()
+    for i in 0..ids.len() {
+        if ids[i] == from {
+            let next: i64 = i.to_i64() + by
+            return if next >= 0 && next < ids.len().to_i64() { ids[next.to_u64()] } else { from }
+        }
+    }
+    if ids.len() > 0 { ids[0] } else { 0 }
+}
+
+priv fn State.send(mut s: State) {
+    let body: str = s.draft.text().trim().clone()
+    if body.len() == 0 { return }
+    if s.page == .New {
+        if s.into == 0 { s.notice = "Choose a project first."; return }
+        s.do(.Open { ask: muster.wire.NewThread { project: s.into, prompt: body, private: s.private } })
+    } else if s.page == .Schedules {
+        if s.into == 0 { s.notice = "Choose a project first."; return }
+        s.do(.AddSchedule { ask: muster.wire.NewSchedule { project: s.into, title: if s.title.trim().len() > 0 { s.title.trim().clone() } else { clip_words(body, 48) }, prompt: body, every_min: s.every } })
+        s.schedule_form = false
+        s.draft.focused = false
+        s.title = ""
+    } else {
+        let thread: i64 = s.subject()
+        if thread == 0 { return }
+        s.do(.Say { thread, ask: muster.wire.Say { body, to_agent: s.to_agent } })
+        s.to_end = true
+    }
+    let focused: bool = s.draft.focused
+    s.draft = Draft.new("")
+    s.draft.focused = focused
+}
+
+/// The start of `text`, cut at a space.
+pub fn clip_words(text: str, most: u64) -> str {
+    let out: str = ""
+    for word in tokens(text.replace("\n", " ")) {
+        if out.len() + word.trim_end().len() > most { break }
+        out.push(word)
+    }
+    if out.len() == 0 { "Schedule" } else { out.trim_end().clone() }
+}
+
+/// `Data pipeline` is `data-pipeline`.
+pub fn slug_of(name: str) -> str {
+    let out: str = ""
+    for part in std.text.ascii_lower_str(name.trim()).split(" ") {
+        if part.len() == 0 { continue }
+        if out.len() > 0 { out.push("-") }
+        out.push(part)
+    }
+    out
+}
+
+priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
+    match move news {
+        .Stranger { address } => { s.keep = .Some(""); s.starting = false; s.signing_in = false; s.address = address; s.turn_to(.SignIn); s.desk = nothing(); s.thread = .None; s.open = 0 },
+        .SignedIn { address, token } => { s.keep = .Some("$address\n$token"); s.starting = false; s.signing_in = false; s.address = address; s.key = ""; s.notice = ""; if s.page == .SignIn { s.turn_to(.Inbox) } },
+        .SignedOut { why } => { s.keep = .Some(""); s.starting = false; s.signing_in = false; s.notice = why; s.turn_to(.SignIn); s.desk = nothing(); s.thread = .None; s.open = 0 },
+        .Offline { yes } => s.offline = yes,
+        .Dark { yes } => s.dark = yes,
+        .Found { text, found } => if text == s.find.trim() { s.found = found; s.found_for = text },
+        .Opened { thread } => { s.turn_to(.Thread); s.draft.focused = false; s.keep_typing = true; s.open = thread; s.writing_to = thread; s.thread = .None; s.unfolded = []; s.to_end = true; },
+        .Refused { why, deed } => {
+            s.notice = why
+            // Give the words back rather than losing them.
+            let words: str = match deed { .Say { ask, .. } => ask.body.clone(), .Open { ask } => ask.prompt.clone(), .AddSchedule { ask } => ask.prompt.clone(), _ => "" }
+            if words.len() > 0 && s.draft.is_blank() { let on: bool = s.draft.focused; s.draft = Draft.new(words); s.draft.focused = on }
+        },
+        .Fresh { desk } => {
+            let before: Vec<i64> = [c.id for c in s.waiting()]
+            let first: bool = s.desk.beat < 0
+            if !s.active && !first {
+                for c in desk.cards {
+                    if !needs_you(c) || before.contains(c.id) { continue }
+                    let word: str = ""
+                    for i in desk.inbox { if i.thread == c.id { word = i.word.clone() } }
+                    s.alerts.push(Alert { thread: c.id, title: c.title.clone(), body: clip_words(if word.len() > 0 { word } else { "Has something for you" }, 160) })
+                }
+            }
+            s.now_ms = desk.now_ms
+            if desk.thread.len() > 0 && desk.thread[0].id == s.open { s.thread = .Some(desk.thread[0].clone()) }
+            s.desk = desk
+            if s.into == 0 && s.desk.projects.len() > 0 { s.into = s.desk.projects[0].id }
+            s.settle_pick(before)
+            // The composer can only take the keyboard once it has been drawn.
+            if s.keep_typing && s.card(s.open) is .Some(_) { s.keep_typing = false; cmds.after(std.time.millis(20), .Focus) }
+            // Looking at a thread is reading it.
+            if s.page == .Thread && s.active && s.card(s.open) is .Some(c) && c.unread && c.follows { s.do(.Mark { thread: s.open, mark: "read" }) }
+            if first && s.page == .Inbox { cmds.focus(ui.Id.none()) }
+        },
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Heard(news) => s.hear(move news, mut cmds),
+        .Go(page) => {
+            if page != .Thread { s.leave_thread() }
+            s.turn_to(page)
+            s.notice = ""
+            s.snoozing = 0
+            s.schedule_form = false
+            if page == .New { s.write_to(0); if s.project != 0 { s.into = s.project }; cmds.focus(composer_id(.New)) }
+            if page == .Inbox { s.write_to(s.picked); cmds.focus(ui.Id.none()) }
+            if page == .Search { cmds.focus(find_id()) }
+        },
+        .Open(thread) => { s.open_thread(thread); cmds.focus(ui.Id.none()) },
+        .Show(scope) => s.scope = scope,
+        .Filter(project) => { let before: Vec<i64> = [c.id for c in s.waiting()]; s.project = if s.project == project { 0 } else { project }; s.settle_pick(before) },
+        .Move(by) => {
+            let next: i64 = s.neighbour(by)
+            if next == 0 { return }
+            if s.page == .Inbox { s.pick(next) } else if s.page == .Thread && next != s.open { s.open_thread(next) }
+        },
+        .Pick(thread) => s.pick(thread),
+        .Type(stroke) => { let wish: Wish = s.draft.press(stroke); if !(wish is .Nothing) { s.wish = move wish } },
+        .Fill(box, text) => match box {
+            .Address => s.address = text,
+            .Key => s.key = text,
+            .Title => s.title = text,
+            .ProjectName => s.project_name = text,
+            .Find => {
+                s.find = text
+                let words: str = s.find.trim().clone()
+                if words.len() > 1 { s.jobs.push(.Find { text: words }) } else { s.found = []; s.found_for = "" }
+            },
+        },
+        .Send => s.send(),
+        .Focus => cmds.focus(composer_id(s.page)),
+        .Escape => {
+            if s.snoozing != 0 { s.snoozing = 0 }
+            else if s.project_form { s.project_form = false }
+            else if s.draft.focused { cmds.focus(ui.Id.none()) }
+            else if s.page != .Inbox && s.page != .SignIn { cmds.send(.Go(.Inbox)) }
+        },
+        .Step(position) => {
+            let thread: i64 = s.subject()
+            let (turn, steps): (i64, Vec<muster.wire.Step>) = s.steps(thread)
+            if thread != 0 && steps.any({ st => st.position == position }) {
+                s.do(.Step { thread, ask: muster.wire.TakeStep { turn, position } })
+                s.to_end = true
+            }
+        },
+        .Mark(thread, mark) => {
+            if thread == 0 { return }
+            s.do(.Mark { thread, mark: mark.clone() })
+            if mark == "unread" && s.page == .Thread { cmds.send(.Go(.Inbox)) }
+        },
+        .Decide(approval, approve) => s.do(.Decide { approval, approve }),
+        .SnoozeMenu(thread) => s.snoozing = if s.snoozing == thread { 0 } else { thread },
+        .Snooze(thread, minutes) => {
+            s.snoozing = 0
+            s.do(.Snooze { thread, minutes })
+            if minutes > 0 && s.page == .Thread { cmds.send(.Go(.Inbox)) }
+        },
+        .ToAgent(yes) => s.to_agent = yes,
+        .Unfold(entry) => if s.unfolded.contains(entry) { s.unfolded.retain { e => e != entry } } else { s.unfolded.push(entry) },
+        .ChooseProject(project) => s.into = project,
+        .Private(yes) => s.private = yes,
+        .Every(minutes) => s.every = minutes,
+        .ScheduleForm(yes) => { s.schedule_form = yes; s.draft.focused = false; s.write_to(if yes { -1 } else { 0 }); if yes { cmds.focus(composer_id(.Schedules)) } },
+        .MarkSchedule(schedule, mark) => s.do(.MarkSchedule { schedule, mark }),
+        .ProjectForm(yes) => { s.project_form = yes; s.project_name = ""; if yes { cmds.focus(ui.key("window").child("body").child("side").child("rest").child("in").child("projects").child("name")) } },
+        .AddProject => if s.project_name.trim().len() > 0 {
+            s.do(.AddProject { ask: muster.wire.NewProject { slug: slug_of(s.project_name), name: s.project_name.trim().clone() } })
+            s.project_form = false
+        },
+        .CopyText(text) => s.wish = .Copy { text },
+        .SignIn => if s.key.trim().len() > 0 && !s.signing_in { s.signing_in = true; s.notice = ""; s.jobs.push(.SignIn { address: s.address.clone(), key: s.key.clone() }) },
+        .SignOut => s.jobs.push(.SignOut),
+        .Window(info) => {
+            if info.focused && !s.active { s.jobs.push(.Appearance) }
+            s.active = info.focused
+        },
+        .Dismiss => s.notice = "",
+        .Tick => s.now_ms += 1000,
+    }
+}

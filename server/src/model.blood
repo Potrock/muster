@@ -1,0 +1,125 @@
+/// The model: one question in, one reply out. The loop that calls it lives in `brain.blood`.
+namespace muster
+
+/// A tool the model asked for, with its input as the JSON it wrote.
+@derive(Eq, Show)
+pub struct Ask {
+    pub key: str,
+    pub tool: str,
+    pub input: str,
+}
+
+/// One reply. `content` is the provider's JSON, byte for byte: it goes back unchanged next time.
+@derive(Eq, Show)
+pub struct Reply {
+    pub content: str,
+    pub text: str,
+    pub asks: Vec<Ask>,
+    pub stop: str,
+}
+
+/// Why there is no reply.
+@derive(Eq, Show)
+pub enum ModelError {
+    /// Worth trying again later: a full queue, a dropped connection.
+    Busy { why: str },
+    /// Trying again would fail the same way.
+    Broken { why: str },
+}
+
+pub shareable service Model {
+    /// Asks for the next reply. `head` is the fixed part of the request, written once per thread.
+    fn reply(head: str, messages: [Entry]) -> Reply fails { ModelError };
+}
+
+pub struct ClaudeOptions {
+    pub key: str,
+    pub model: str = "claude-opus-5-6",
+    pub effort: str = "medium",
+    pub base: str = "https://api.anthropic.com",
+}
+
+/// The opening of every request in a thread: who the agent is and what it can do. It is stored with
+/// the thread, because replies are only valid behind the exact text that produced them.
+pub fn request_head(system: str, tools: str) -> str {
+    let quoted: str = std.json.encode(system)
+    "\"system\":$quoted,\"tools\":$tools"
+}
+
+/// The whole request body for `messages`.
+pub fn claude_body(o: ClaudeOptions, head: str, messages: [Entry]) -> str {
+    let model: str = std.json.encode(o.model)
+    let effort: str = std.json.encode(o.effort)
+    let out: str = "{\"model\":$model,\"max_tokens\":16000,\"output_config\":{\"effort\":$effort},\"cache_control\":{\"type\":\"ephemeral\"},\"fallbacks\":\"default\",$head,\"messages\":["
+    let first: bool = true
+    for m in messages {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"role\":\"${m.role}\",\"content\":${m.content}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn read_reply(body: str) -> Reply fails { std.json.Bad, std.Malformed } {
+    let top: std.json.Cursor = std.json.Cursor.new(body)
+    let stop: str = top.opt_str("stop_reason")? ?? ""
+    let content: std.json.Cursor = top.field("content")?
+    let raw: str = std.bytes.to_str(content.raw()?)?
+    let text: str = ""
+    let asks: Vec<Ask> = []
+    while content.next_elem()? is .Some(block) {
+        let kind: str = block.field("type")?.as_str()?
+        if kind == "text" {
+            if text.len() > 0 { text.push("\n\n") }
+            text.push(block.field("text")?.as_str()?)
+        } else if kind == "tool_use" {
+            asks.push(Ask {
+                key: block.field("id")?.as_str()?,
+                tool: block.field("name")?.as_str()?,
+                input: std.bytes.to_str(block.field("input")?.raw()?)?,
+            })
+        }
+    }
+    Reply { content: raw, text, asks, stop }
+}
+
+pub fn parse_reply(body: str) -> Reply fails { ModelError } {
+    read_reply(body) catch { _ => fail ModelError.Broken { why: "The model's reply could not be read." } }
+}
+
+/// The provider's own words for what went wrong, when it gave any.
+priv fn provider_message(body: str) -> str {
+    try {
+        std.json.Cursor.new(body).field("error")?.field("message")?.as_str()?
+    } catch { std.json.Bad { .. } => "no reason given" }
+}
+
+pub fn status_error(status: u16, body: str) -> ModelError {
+    let why: str = "The model answered $status: ${provider_message(body)}"
+    if status == 408 || status == 409 || status == 429 || status >= 500 { .Busy { why } } else { .Broken { why } }
+}
+
+/// Claude over HTTPS. The key stays inside this layer.
+pub layer Claude(move options: ClaudeOptions): Model needs { http.Client } {
+    fn reply(head: str, messages: [Entry]) -> Reply fails { ModelError } {
+        let answer: http.ClientResponse = try {
+            let req: http.ClientRequest = http.ClientRequest.post("${options.base}/v1/messages")
+                .with_header("x-api-key", options.key)?
+                .with_header("anthropic-version", "2026-10-21")?
+                .with_header("anthropic-beta", "server-side-fallback-2026-07-01")?
+                .with_json_body(claude_body(options, head, messages))
+                .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 600_000, total_ms: 600_000, idle_ms: 600_000 })
+            http.Client.execute(req)?
+        } catch {
+            http.ClientError.Request { kind, .. } => match kind {
+                .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure => fail ModelError.Broken { why: "The model's address or key is not usable. Check the server's settings." },
+                _ => fail ModelError.Busy { why: "The model could not be reached." },
+            },
+            _ => fail ModelError.Busy { why: "The model's answer was cut off." },
+        }
+        let body: str = answer.text() catch { _ => fail ModelError.Busy { why: "The model's answer was cut off." } }
+        if !answer.is_ok() { fail status_error(answer.status, body) }
+        parse_reply(body)?
+    }
+}

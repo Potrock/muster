@@ -1,0 +1,233 @@
+/// What an agent can do, and the code that does it.
+namespace muster
+
+pub const TOOLS: str = r#"[
+{"name":"exec_command","description":"Run a shell command in this thread's own working folder and get its exit code and output. Files stay there between commands and between turns. There are no credentials in this environment.","input_schema":{"type":"object","properties":{"command":{"type":"string","description":"The command, run with /bin/sh -c."},"timeout_seconds":{"type":"integer","description":"How long it may take, 1 to 600. 60 when left out."}},"required":["command"],"additionalProperties":false}},
+{"name":"search_log","description":"Search everything people and agents have said and done across the organisation's threads. Returns the newest matching events with their thread ids. Matches a word or phrase exactly, ignoring case, so try short, distinctive terms.","input_schema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","description":"1 to 50. 15 when left out."}},"required":["query"],"additionalProperties":false}},
+{"name":"list_threads","description":"List recent threads with their ids, projects and status. Threads being worked on right now come first.","input_schema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"read_thread","description":"Read the latest events in another thread.","input_schema":{"type":"object","properties":{"thread_id":{"type":"integer"}},"required":["thread_id"],"additionalProperties":false}},
+{"name":"nudge_thread","description":"Send a message to the agent working in another thread, to share a finding, avoid duplicate work or hand something over. It wakes that agent, and everyone in that thread sees it.","input_schema":{"type":"object","properties":{"thread_id":{"type":"integer"},"message":{"type":"string"}},"required":["thread_id","message"],"additionalProperties":false}},
+{"name":"open_thread","description":"Start a separate thread with its own agent, for work that can go on in parallel. Write the prompt so it makes sense without this conversation.","input_schema":{"type":"object","properties":{"title":{"type":"string"},"prompt":{"type":"string"}},"required":["title","prompt"],"additionalProperties":false}},
+{"name":"use_connector","description":"Send something outside the organisation's own workspace through a named connector. A person sees the exact title and body and approves or declines before anything is sent. Ask only when the work calls for it.","input_schema":{"type":"object","properties":{"connector":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"}},"required":["connector","title","body"],"additionalProperties":false}},
+{"name":"wrap_up","description":"End your turn. Give the outcome and two to four next steps for the person to choose from by number. Call it on its own, once, when the work is done or you need a decision.","input_schema":{"type":"object","properties":{"summary":{"type":"string","description":"What happened and what it means, in a few sentences, outcome first. Markdown is fine."},"next_steps":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string","description":"The choice, in at most ten words."},"prompt":{"type":"string","description":"The full instruction you will receive if they pick it."},"recommended":{"type":"boolean","description":"True for the one you would pick."}},"required":["label","prompt","recommended"],"additionalProperties":false}}},"required":["summary","next_steps"],"additionalProperties":false}}
+]"#
+
+/// How many times agents may wake or open one another before a person has to step in.
+pub const MAX_HOPS: i64 = 3
+
+/// What a finished tool call leaves behind: the answer for the model, and an event for people.
+pub struct Outcome {
+    pub ok: bool,
+    pub answer: str,
+    pub kind: str = "lookup",
+    pub body: str,
+    pub detail: str = "",
+    pub amount: i64 = 0,
+}
+
+/// What one agent turn may touch.
+pub struct Desk {
+    pub thread: Thread,
+    pub hops: i64,
+}
+
+priv fn stamp_part(mut out: str, n: u64) {
+    if n < 10 { out.push("0") }
+    out.push_u64(n)
+}
+
+/// `ms` since 1970 as `2026-12-23 14:02`, in UTC.
+pub fn utc_stamp(ms: i64) -> str {
+    let safe: i64 = std.num.clamp<i64>(ms, 0, 253_402_300_799_000)
+    let days: i64 = safe / 86_400_000
+    let minutes: u64 = ((safe % 86_400_000) / 60_000).to_u64()
+    let d: std.time.Date = std.time.civil_from_days(days)
+    let out: str = "${d.year}-"
+    stamp_part(mut out, d.month.to_u64())
+    out.push("-")
+    stamp_part(mut out, d.day.to_u64())
+    out.push(" ")
+    stamp_part(mut out, minutes / 60)
+    out.push(":")
+    stamp_part(mut out, minutes % 60)
+    out
+}
+
+priv fn speaker(who: str) -> str { if who.len() == 0 { "agent" } else { who.clone() } }
+
+priv fn hits_text(hits: [Hit]) -> str {
+    let out: str = ""
+    for h in hits {
+        out.push("[thread ${h.thread_id}: ${h.title}] ${utc_stamp(h.at_ms)} UTC, ${speaker(h.who)}, ${h.kind}: ${one_line(h.body, 400)}\n")
+    }
+    if out.len() == 0 { "Nothing matches." } else { out }
+}
+
+priv fn threads_text(list: [Thread], here: i64) -> str {
+    let out: str = ""
+    for t in list {
+        if t.id == here { continue }
+        out.push("[thread ${t.id}] ${t.title} (${t.project}, started by ${t.owner}, ${t.status}, updated ${utc_stamp(t.updated_ms)} UTC)\n")
+    }
+    if out.len() == 0 { "There are no other threads." } else { out }
+}
+
+priv fn events_text(t: Thread, events: [Event]) -> str {
+    let out: str = "Thread ${t.id}: ${t.title} (${t.project}, ${t.status})\n"
+    for e in events {
+        out.push("${utc_stamp(e.at_ms)} UTC, ${speaker(e.who)}, ${e.kind}: ${clip(e.body, 1_500)}\n")
+        if e.kind == "command" && e.detail.len() > 0 { out.push("output: ${clip(e.detail, 600)}\n") }
+    }
+    clip(out, MAX_OUTPUT)
+}
+
+priv fn turned_down(answer: str, body: str) -> Outcome { Outcome { ok: false, answer: answer.clone(), body: body.clone() } }
+
+/// The thread `desk` may write into. A private thread may only write into its owner's other private
+/// threads, so nothing it has read can travel somewhere more people can see.
+priv fn writable_thread(desk: Desk, id: i64) -> Thread needs { sql.Db } fails { sql.Error, Refused } {
+    let t: Thread = thread_for(desk.thread.reader(), id)?
+    if t.id == desk.thread.id { fail .Invalid { why: "That is this thread." } }
+    if t.audience != desk.thread.audience {
+        fail .Invalid { why: "This thread is private, so it cannot write into one that everyone can read." }
+    }
+    t
+}
+
+priv fn run_tool(desk: Desk, call: Call) -> Outcome
+    needs { sql.Db, std.sys.Clock, Hands, Outside }
+    fails { sql.Error, Refused, std.json.Bad }
+{
+    let input: std.json.Cursor = std.json.Cursor.new(call.input)
+    let here: i64 = desk.thread.id
+    if call.tool == "exec_command" {
+        let command: str = input.field("command")?.as_str()?
+        let seconds: i64 = input.opt_i64("timeout_seconds")? ?? DEFAULT_SECONDS
+        let ran: Ran = Hands.run(here, command, seconds)
+        return Outcome {
+            ok: ran.exit == 0,
+            answer: "exit code ${ran.exit}\n${ran.output}",
+            kind: "command",
+            body: command,
+            detail: clip(ran.output, 8_000),
+            amount: ran.exit,
+        }
+    }
+    if call.tool == "search_log" {
+        let query: str = input.field("query")?.as_str()?
+        let limit: i64 = std.num.clamp<i64>(input.opt_i64("limit")? ?? 15, 1, 50)
+        let hits: Vec<Hit> = search_log(desk.thread.reader(), query, limit)?
+        return Outcome { ok: true, answer: hits_text(hits), body: "Searched the log for “${one_line(query, 80)}”", detail: "${hits.len()} found" }
+    }
+    if call.tool == "list_threads" {
+        let list: Vec<Thread> = live_threads(desk.thread.reader(), 40)?
+        return Outcome { ok: true, answer: threads_text(list, here), body: "Looked over the other threads" }
+    }
+    if call.tool == "read_thread" {
+        let t: Thread = thread_for(desk.thread.reader(), input.field("thread_id")?.as_i64()?)?
+        let events: Vec<Event> = thread_events(t.id, 60)?
+        return Outcome { ok: true, answer: events_text(t, events), body: "Read “${t.title}”", amount: t.id }
+    }
+    if call.tool == "nudge_thread" {
+        let target: Thread = writable_thread(desk, input.field("thread_id")?.as_i64()?)?
+        let message: str = clip(input.field("message")?.as_str()?.trim(), MAX_BODY)
+        if desk.hops >= MAX_HOPS { fail .Invalid { why: "Agents have passed this along $MAX_HOPS times already. Leave the next move to a person." } }
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = record(tx, Note { thread: target.id, kind: "nudge", body: message.clone(), detail: desk.thread.title.clone(), amount: here })?
+            wake(tx, target.id, desk.hops + 1)?
+        })?
+        return Outcome { ok: true, answer: "Delivered.", kind: "handoff", body: "Nudged “${target.title}”", detail: message, amount: target.id }
+    }
+    if call.tool == "open_thread" {
+        let title: str = input.field("title")?.as_str()?
+        let prompt: str = input.field("prompt")?.as_str()?
+        if desk.hops >= MAX_HOPS { fail .Invalid { why: "Agents have passed this along $MAX_HOPS times already. Leave the next move to a person." } }
+        let id: i64 = open_thread(Opening {
+            project: desk.thread.project_id,
+            owner: desk.thread.owner_id,
+            title: title.clone(),
+            prompt,
+            private: desk.thread.audience == "owner",
+            from_thread: here,
+            hops: desk.hops + 1,
+        })?
+        return Outcome { ok: true, answer: "Opened thread $id.", kind: "handoff", body: "Opened “${one_line(title, 100)}”", amount: id }
+    }
+    if call.tool == "use_connector" {
+        let name: str = input.field("connector")?.as_str()?
+        let title: str = input.field("title")?.as_str()?
+        if !call.approved { fail .Invalid { why: "This needs a person's approval." } }
+        let sent: Dispatch = Outside.send(name, title, input.field("body")?.as_str()?, "muster-${call.id}")
+        return Outcome { ok: sent.ok, answer: sent.answer.clone(), kind: "sent", body: title, detail: sent.answer, amount: if sent.ok { 1 } else { 0 } }
+    }
+    fail .Invalid { why: "There is no tool called ${call.tool}." }
+}
+
+/// Runs one tool call. Mistakes in what the model asked for come back as answers it can act on; only
+/// a database failure stops the turn.
+pub fn perform(desk: Desk, call: Call) -> Outcome needs { sql.Db, std.sys.Clock, Hands, Outside } fails { sql.Error } {
+    run_tool(desk, call) catch {
+        Refused.SignedOut | Refused.Missing => turned_down("There is no such thread, or this thread may not read it.", "Looked for a thread that is not there"),
+        Refused.TooLate => turned_down("That is no longer possible.", "Tried something that was no longer possible"),
+        Refused.Invalid { why } => turned_down(why, why),
+        std.json.Bad { .. } => turned_down("The input did not match the tool's schema.", "Sent ${call.tool} an input it could not read"),
+        _ => ?,
+    }
+}
+
+/// What a connector call would send, for the approval card.
+pub struct Plan {
+    pub title: str,
+    pub detail: str,
+}
+
+/// Checks a connector call before anybody is asked to approve it.
+pub fn plan_dispatch(call: Call) -> Result<Plan, str> needs { Outside } {
+    try {
+        let input: std.json.Cursor = std.json.Cursor.new(call.input)
+        let name: str = input.field("connector")?.as_str()?
+        let title: str = input.field("title")?.as_str()?
+        let body: str = input.field("body")?.as_str()?
+        let known: bool = false
+        let names: str = ""
+        for (offered, _) in Outside.offered() {
+            if offered == name { known = true }
+            names.push(" $offered")
+        }
+        if known {
+            Result<Plan, str>.Ok(Plan { title: "$name: $title", detail: body })
+        } else {
+            Result<Plan, str>.Err("There is no connector called $name. Available:${if names.len() == 0 { " none" } else { names }}")
+        }
+    } catch { std.json.Bad { .. } => Result<Plan, str>.Err("The input did not match the tool's schema.") }
+}
+
+/// The agent's closing words and the choices that come with them.
+pub struct WrapUp {
+    pub summary: str,
+    pub steps: Vec<NextStep>,
+}
+
+pub const MAX_STEPS_OFFERED: i64 = 6
+
+pub fn parse_wrap_up(input: str) -> WrapUp fails { std.json.Bad } {
+    let top: std.json.Cursor = std.json.Cursor.new(input)
+    let summary: str = top.field("summary")?.as_str()?
+    let steps: Vec<NextStep> = []
+    let starred: bool = false
+    let list: std.json.Cursor = top.field("next_steps")?
+    while list.next_elem()? is .Some(item) {
+        let position: i64 = steps.len().to_i64() + 1
+        if position > MAX_STEPS_OFFERED { break }
+        // Exactly one choice carries the recommendation, whatever the model marked.
+        let recommended: bool = (item.opt_bool("recommended")? ?? false) && !starred
+        if recommended { starred = true }
+        steps.push(NextStep {
+            position,
+            label: one_line(item.field("label")?.as_str()?, 120),
+            prompt: clip(item.field("prompt")?.as_str()?, MAX_BODY),
+            recommended,
+        })
+    }
+    WrapUp { summary, steps }
+}

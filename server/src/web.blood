@@ -1,0 +1,299 @@
+/// The API's answers: who is asking, whether they may, and what they get back.
+namespace muster
+
+const MAX_REQUEST: u64 = 262_144
+
+/// A problem document with a sentence for whoever is reading the app.
+priv fn no(status: u16, why: str) -> http.Answered {
+    http.Answered { answer: http.Response.problem_json(status, http.ProblemDetails { status: .Some(status), detail: why.clone() }) }
+}
+
+priv fn signed_out() -> http.Answered { no(401, "Sign in first.") }
+priv fn missing() -> http.Answered { no(404, "It is gone, or it is private to someone else.") }
+priv fn too_late() -> http.Answered { no(409, "This thread moved on before that arrived. Have a look at where it stands now.") }
+
+/// For a failure that is ours. `place` and `error` go to the server's log, not to the caller.
+priv fn trouble(place: str, error: str) -> http.Answered needs { std.sys.Stdio } {
+    log_event("error", "request failed", [("at", place.clone()), ("error", error.clone())])
+    no(500, "Muster could not reach its database. Try again in a moment.")
+}
+
+/// One JSON object per line on standard error.
+pub fn log_event(level: str, message: str, fields: [(str, str)]) needs { std.sys.Stdio } {
+    let line: str = "{\"level\":${std.json.encode(level)},\"message\":${std.json.encode(message)}"
+    for (k, v) in fields { line.push(",${std.json.encode(k)}:${std.json.encode(v)}") }
+    line.push("}")
+    std.sys.Stdio.eprintln(line)
+}
+
+/// The session id inside `Bearer …`.
+priv fn token(pass: str) -> str { if pass.starts_with("Bearer ") { pass[7..].trim().clone() } else { "" } }
+
+priv fn asker(pass: str) -> Member needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    session_member(token(pass))? ?? fail Refused.SignedOut
+}
+
+// ---- what the app draws ----
+
+/// Whether an agent has something for this member that they have not dealt with.
+pub fn Card.needs_you(c: Card) -> bool {
+    c.follows && !c.snoozed && (c.status == "waiting" || (c.unread && c.status != "queued" && c.status != "running"))
+}
+
+priv fn step_wire(s: NextStep) -> muster.wire.Step {
+    muster.wire.Step { position: s.position, label: s.label.clone(), prompt: s.prompt.clone(), recommended: s.recommended }
+}
+
+priv fn steps_wire(t: Thread) -> Vec<muster.wire.Step> needs { sql.Db } fails { sql.Error } {
+    [step_wire(s) for s in next_steps(t)?]
+}
+
+priv fn approvals_wire(thread: i64) -> Vec<muster.wire.Approval> needs { sql.Db } fails { sql.Error } {
+    [muster.wire.Approval { id: a.id, title: a.title.clone(), detail: a.detail.clone() } for a in open_approvals(thread)?]
+}
+
+priv fn card_wire(c: Card) -> muster.wire.Card {
+    muster.wire.Card {
+        id: c.id,
+        title: c.title.clone(),
+        project: c.project_id,
+        owner: c.owner.clone(),
+        private: c.audience == "owner",
+        status: c.status.clone(),
+        updated_ms: c.updated_ms,
+        unread: c.unread,
+        follows: c.follows,
+        pinned: c.pinned,
+        snoozed: c.snoozed,
+    }
+}
+
+/// The first line of the command in `input`, which is JSON the model wrote.
+priv fn command_of(input: str) -> str {
+    let command: str = try { std.json.Cursor.new(input).field("command")?.as_str()? } catch { std.json.Bad { .. } => "" }
+    one_line(command, 200)
+}
+
+/// What a call under way looks like to someone watching.
+priv fn doing(c: Call) -> str {
+    match c.tool {
+        t if t == "exec_command" => command_of(c.input),
+        t if t == "search_log" => "Searching earlier threads",
+        t if t == "list_threads" || t == "read_thread" => "Reading other threads",
+        t if t == "nudge_thread" => "Writing to another thread",
+        t if t == "open_thread" => "Opening a thread",
+        t if t == "use_connector" => "Sending",
+        _ => "Working",
+    }
+}
+
+priv fn thread_wire(me: Member, id: i64) -> muster.wire.Thread needs { sql.Db } fails { sql.Error, Refused } {
+    let t: Thread = thread_for(.Member { id: me.id }, id)?
+    let entries: Vec<muster.wire.Entry> = []
+    for e in thread_events(id, 400)? {
+        entries.push(muster.wire.Entry {
+            id: e.id,
+            kind: e.kind.clone(),
+            who: e.who.clone(),
+            body: e.body.clone(),
+            detail: e.detail.clone(),
+            amount: e.amount,
+            at_ms: e.at_ms,
+        })
+    }
+    let turn: Option<Turn> = active_turn(id)?
+    let call: Option<Call> = running_call(id)?
+    muster.wire.Thread {
+        id,
+        turn: t.last_turn,
+        entries,
+        steps: steps_wire(t)?,
+        approvals: approvals_wire(id)?,
+        since_ms: match turn { .Some(u) => u.claimed_ms, .None => 0 },
+        doing: match call { .Some(c) => doing(c), .None => "" },
+    }
+}
+
+priv fn desk_wire(me: Member, open: i64) -> muster.wire.Desk needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    // The beat is read first: a change that lands in between is drawn now and again at the next poll.
+    let now_beat: i64 = beat()?
+    let cards: Vec<Card> = roster(me.id, 0)?
+    let inbox: Vec<muster.wire.Item> = []
+    for c in cards {
+        if inbox.len() == INBOX { break }
+        if !c.needs_you() { continue }
+        let t: Thread = thread_for(.Member { id: me.id }, c.id)?
+        inbox.push(muster.wire.Item { thread: c.id, word: last_word(c.id)?, turn: t.last_turn, steps: steps_wire(t)?, approvals: approvals_wire(c.id)? })
+    }
+    let schedules: Vec<muster.wire.Schedule> = []
+    for a in automations()? {
+        schedules.push(muster.wire.Schedule {
+            id: a.id,
+            title: a.title.clone(),
+            prompt: a.prompt.clone(),
+            project: a.project_id,
+            owner: a.owner.clone(),
+            every_min: a.every_min,
+            next_ms: a.next_ms,
+            enabled: a.enabled,
+        })
+    }
+    let thread: Vec<muster.wire.Thread> = if open <= 0 { [] } else {
+        try { [thread_wire(me, open)?] } catch { Refused.Missing => [], _ => ? }
+    }
+    muster.wire.Desk {
+        beat: now_beat,
+        now_ms: now_ms(),
+        me: muster.wire.Person { id: me.id, handle: me.handle.clone(), name: me.name.clone() },
+        projects: [muster.wire.Project { id: p.id, slug: p.slug.clone(), name: p.name.clone() } for p in projects()?],
+        cards: [card_wire(c) for c in cards],
+        inbox,
+        schedules,
+        thread,
+    }
+}
+
+/// How many threads the inbox answers in place at a time.
+const INBOX: u64 = 24
+
+// ---- the calls ----
+
+/// Anything a member does that changes something.
+priv enum Deed {
+    Open { ask: muster.wire.NewThread },
+    Say { thread: i64, ask: muster.wire.Say },
+    Step { thread: i64, ask: muster.wire.TakeStep },
+    Snooze { thread: i64, minutes: i64 },
+    Mark { thread: i64, mark: str },
+    Decide { approval: i64, ask: muster.wire.Verdict },
+    AddProject { ask: muster.wire.NewProject },
+    AddSchedule { ask: muster.wire.NewSchedule },
+    MarkSchedule { schedule: i64, mark: str },
+}
+
+/// Does one deed. Returns the id of what it made, or 0.
+priv fn carry_out(me: i64, deed: Deed) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    match deed {
+        .Open { ask } => return open_thread(Opening { project: ask.project, owner: me, title: "", prompt: ask.prompt.clone(), private: ask.private })?,
+        .AddProject { ask } => return add_project(ask.slug.trim(), ask.name)?,
+        .AddSchedule { ask } => return add_automation(me, ask.project, ask.title, ask.prompt, ask.every_min, if ask.first_ms > 0 { ask.first_ms } else { now_ms() })?,
+        .Say { thread, ask } => say(me, thread, ask.body, ask.to_agent)?,
+        .Step { thread, ask } => take_step(me, thread, ask.turn, ask.position)?,
+        .Snooze { thread, minutes } => snooze(me, thread, minutes)?,
+        .Decide { approval, ask } => decide(me, approval, ask.approve, ask.reason)?,
+        .Mark { thread, mark } => {
+            if mark == "read" { mark_read(me, thread)? }
+            else if mark == "unread" { mark_unread(me, thread)? }
+            else if mark == "pin" { set_pinned(me, thread, true)? }
+            else if mark == "unpin" { set_pinned(me, thread, false)? }
+            else if mark == "stop" { request_stop(me, thread)? }
+            else if mark == "retry" { retry(me, thread)? }
+            else { fail Refused.Missing }
+        },
+        .MarkSchedule { schedule, mark } => {
+            if mark == "run" { run_automation_soon(schedule)? }
+            else if mark == "pause" { set_automation_enabled(schedule, false)? }
+            else if mark == "resume" { set_automation_enabled(schedule, true)? }
+            else { fail Refused.Missing }
+        },
+    }
+    0
+}
+
+/// [[carry_out]] for whoever `pass` belongs to, with refusals turned into answers.
+priv fn act(pass: str, deed: Deed) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { http.Answered } {
+    try { carry_out(asker(pass)?.id, deed)? } catch {
+        Refused.SignedOut => fail signed_out(),
+        Refused.Missing => fail missing(),
+        Refused.TooLate => fail too_late(),
+        Refused.Invalid { why } => fail no(400, why),
+        e => fail trouble("a deed", "$e"),
+    }
+}
+
+/// Who holds `pass`, for the calls that only read.
+priv fn reader(pass: str) -> Member needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { http.Answered } {
+    let who: Option<Member> = try { session_member(token(pass))? } catch { e => fail trouble("a session", "$e") }
+    who ?? fail signed_out()
+}
+
+pub layer Front: muster.wire.Api needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn sign_in(ask: muster.wire.SignIn) -> muster.wire.Session fails { http.Answered } {
+        let session: Option<str> = try { muster.sign_in(ask.key)? } catch {
+            std.os.Errno { .. } => fail trouble("sign in", "no random bytes"),
+            e => fail trouble("sign in", "$e"),
+        }
+        let .Some(made) = session else { fail no(403, "Nobody here has that access key.") }
+        muster.wire.Session { name: reader("Bearer $made")?.name, token: made }
+    }
+
+    fn sign_out(pass: str) -> () fails { http.Answered } {
+        try { muster.sign_out(token(pass))? } catch { e => fail trouble("sign out", "$e") }
+    }
+
+    fn beat(pass: str) -> muster.wire.Beat fails { http.Answered } {
+        let _ = reader(pass)?
+        muster.wire.Beat { beat: try { muster.beat()? } catch { e => fail trouble("beat", "$e") } }
+    }
+
+    fn desk(pass: str, thread: i64) -> muster.wire.Desk fails { http.Answered } {
+        let me: Member = reader(pass)?
+        try { desk_wire(me, thread)? } catch {
+            Refused.SignedOut => fail signed_out(),
+            Refused.Missing => fail missing(),
+            Refused.TooLate => fail too_late(),
+            Refused.Invalid { why } => fail no(400, why),
+            e => fail trouble("desk", "$e"),
+        }
+    }
+
+    fn search(pass: str, q: str) -> muster.wire.Results fails { http.Answered } {
+        let me: Member = reader(pass)?
+        let hits: Vec<Hit> = try { search_log(.Member { id: me.id }, clip(q.trim(), 200), 60)? } catch { e => fail trouble("search", "$e") }
+        let found: Vec<muster.wire.Found> = []
+        for h in hits {
+            found.push(muster.wire.Found { thread: h.thread_id, title: h.title.clone(), who: h.who.clone(), kind: h.kind.clone(), text: clip(h.body, 600), at_ms: h.at_ms })
+        }
+        muster.wire.Results { found }
+    }
+
+    fn open(pass: str, ask: muster.wire.NewThread) -> muster.wire.Made fails { http.Answered } {
+        muster.wire.Made { id: act(pass, .Open { ask: ask.clone() })? }
+    }
+
+    fn say(id: i64, pass: str, ask: muster.wire.Say) -> () fails { http.Answered } {
+        let _ = act(pass, .Say { thread: id, ask: ask.clone() })?
+    }
+
+    fn step(id: i64, pass: str, ask: muster.wire.TakeStep) -> () fails { http.Answered } {
+        let _ = act(pass, .Step { thread: id, ask: ask.clone() })?
+    }
+
+    fn snooze(id: i64, pass: str, ask: muster.wire.Snooze) -> () fails { http.Answered } {
+        let _ = act(pass, .Snooze { thread: id, minutes: ask.minutes })?
+    }
+
+    fn mark(id: i64, mark: str, pass: str) -> () fails { http.Answered } {
+        let _ = act(pass, .Mark { thread: id, mark: mark.clone() })?
+    }
+
+    fn decide(id: i64, pass: str, ask: muster.wire.Verdict) -> () fails { http.Answered } {
+        let _ = act(pass, .Decide { approval: id, ask: ask.clone() })?
+    }
+
+    fn add_project(pass: str, ask: muster.wire.NewProject) -> muster.wire.Made fails { http.Answered } {
+        muster.wire.Made { id: act(pass, .AddProject { ask: ask.clone() })? }
+    }
+
+    fn add_schedule(pass: str, ask: muster.wire.NewSchedule) -> muster.wire.Made fails { http.Answered } {
+        muster.wire.Made { id: act(pass, .AddSchedule { ask: ask.clone() })? }
+    }
+
+    fn mark_schedule(id: i64, mark: str, pass: str) -> () fails { http.Answered } {
+        let _ = act(pass, .MarkSchedule { schedule: id, mark: mark.clone() })?
+    }
+}
+
+pub fn serve_options() -> http.ServeOptions {
+    http.ServeOptions { config: http.Config { max_body: MAX_REQUEST } }
+}

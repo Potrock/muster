@@ -1,0 +1,81 @@
+/// Line icons, drawn on a 24-point grid with round ends.
+namespace muster.app
+
+@derive(Copy, Eq)
+pub enum Glyph { Inbox, Search, Clock, Compose, Check, Pin, Snooze, Send, Stop, Retry, Lock, Terminal, Arrow, Chevron, Down, Plus, Close, Branch, Bolt, Warn, Out, Copy, Note }
+
+pub fn icon(mut v: ui.View<Msg>, key: str, glyph: Glyph, size: f32, ink: ui.Color) {
+    let k: f32 = size / 24.0
+    let pen: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.9 * k, ink, caps: ui.CAP_ROUND }
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        match glyph {
+            .Inbox => {
+                path(mut c, k, pen, [(3.0, 13.0), (6.0, 5.0), (18.0, 5.0), (21.0, 13.0), (21.0, 19.0), (3.0, 19.0), (3.0, 13.0), (8.5, 13.0), (10.0, 16.0), (14.0, 16.0), (15.5, 13.0), (21.0, 13.0)], [])
+            },
+            .Search => { ring(mut c, k, pen, 11.0, 11.0, 6.5); path(mut c, k, pen, [(16.0, 16.0), (20.5, 20.5)], []) },
+            .Clock => { ring(mut c, k, pen, 12.0, 12.0, 8.5); path(mut c, k, pen, [(12.0, 7.5), (12.0, 12.0), (15.0, 14.0)], []) },
+            .Compose => {
+                path(mut c, k, pen, [(11.0, 5.0), (5.0, 5.0), (5.0, 19.0), (19.0, 19.0), (19.0, 13.0)], [])
+                path(mut c, k, pen, [(10.0, 14.0), (10.6, 11.0), (18.0, 3.6), (20.4, 6.0), (13.0, 13.4), (10.0, 14.0)], [])
+            },
+            .Check => path(mut c, k, pen, [(5.0, 12.5), (10.0, 17.5), (19.5, 7.0)], []),
+            .Pin => {
+                path(mut c, k, pen, [(9.0, 4.0), (15.0, 4.0), (14.5, 10.0), (18.0, 14.0), (6.0, 14.0), (9.5, 10.0), (9.0, 4.0)], [])
+                path(mut c, k, pen, [(12.0, 14.0), (12.0, 20.5)], [])
+            },
+            .Snooze => {
+                path(mut c, k, pen, [(4.0, 11.0), (11.0, 11.0), (4.0, 19.5), (11.0, 19.5)], [])
+                path(mut c, k, pen, [(14.5, 4.5), (20.0, 4.5), (14.5, 11.0), (20.0, 11.0)], [])
+            },
+            .Send => path(mut c, k, pen, [(12.0, 19.0), (12.0, 5.0)], [(5.5, 11.5), (12.0, 5.0), (18.5, 11.5)]),
+            .Stop => path(mut c, k, pen, [(7.0, 7.0), (17.0, 7.0), (17.0, 17.0), (7.0, 17.0), (7.0, 7.0)], []),
+            .Retry => { c.arc(at(k, 12.0, 12.0), 7.5 * k, -0.6, 4.4, pen); path(mut c, k, pen, [(18.8, 3.4), (18.4, 8.0), (13.8, 7.6)], []) },
+            .Lock => {
+                path(mut c, k, pen, [(6.0, 11.0), (18.0, 11.0), (18.0, 20.0), (6.0, 20.0), (6.0, 11.0)], [])
+                c.arc(at(k, 12.0, 9.0), 4.0 * k, 3.14159, 6.28318, pen)
+                path(mut c, k, pen, [(8.0, 9.0), (8.0, 11.0)], [(16.0, 9.0), (16.0, 11.0)])
+            },
+            .Terminal => path(mut c, k, pen, [(5.0, 7.0), (10.0, 12.0), (5.0, 17.0)], [(13.0, 17.5), (19.5, 17.5)]),
+            .Arrow => path(mut c, k, pen, [(5.0, 12.0), (19.0, 12.0)], [(13.0, 6.0), (19.0, 12.0), (13.0, 18.0)]),
+            .Chevron => path(mut c, k, pen, [(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)], []),
+            .Down => path(mut c, k, pen, [(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)], []),
+            .Plus => path(mut c, k, pen, [(12.0, 5.0), (12.0, 19.0)], [(5.0, 12.0), (19.0, 12.0)]),
+            .Close => path(mut c, k, pen, [(6.5, 6.5), (17.5, 17.5)], [(17.5, 6.5), (6.5, 17.5)]),
+            .Branch => {
+                ring(mut c, k, pen, 7.0, 5.5, 2.3)
+                ring(mut c, k, pen, 7.0, 18.5, 2.3)
+                ring(mut c, k, pen, 17.0, 8.5, 2.3)
+                path(mut c, k, pen, [(7.0, 8.0), (7.0, 16.0)], [])
+                c.quad_bezier(at(k, 17.0, 11.0), at(k, 17.0, 15.0), at(k, 9.2, 17.2), pen)
+            },
+            .Bolt => path(mut c, k, pen, [(13.0, 3.0), (5.5, 13.5), (11.5, 13.5), (10.5, 21.0), (18.5, 10.0), (12.5, 10.0), (13.0, 3.0)], []),
+            .Warn => { path(mut c, k, pen, [(12.0, 4.0), (21.0, 19.5), (3.0, 19.5), (12.0, 4.0)], []); path(mut c, k, pen, [(12.0, 10.0), (12.0, 14.0)], [(12.0, 16.9), (12.0, 17.0)]) },
+            .Out => path(mut c, k, pen, [(8.0, 16.0), (18.0, 6.0)], [(10.0, 6.0), (18.0, 6.0), (18.0, 14.0)]),
+            .Copy => path(mut c, k, pen, [(9.0, 9.0), (19.0, 9.0), (19.0, 20.0), (9.0, 20.0), (9.0, 9.0)], [(5.0, 15.0), (5.0, 4.0), (15.0, 4.0)]),
+            .Note => path(mut c, k, pen, [(5.0, 5.0), (19.0, 5.0), (19.0, 16.0), (12.0, 16.0), (8.0, 20.0), (8.0, 16.0), (5.0, 16.0), (5.0, 5.0)], []),
+        }
+    }
+    v.decorative()
+}
+
+priv fn at(k: f32, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x: x * k, y: y * k } }
+
+/// Joined lines through `points`, and through `more` when an icon has a second part.
+priv fn path(mut c: ui.canvas.Ctx, k: f32, pen: ui.canvas.StrokeStyle, points: [(f32, f32)], more: [(f32, f32)]) {
+    for i in 1..points.len() { c.line(at(k, points[i - 1].0, points[i - 1].1), at(k, points[i].0, points[i].1), pen) }
+    for i in 1..more.len() { c.line(at(k, more[i - 1].0, more[i - 1].1), at(k, more[i].0, more[i].1), pen) }
+}
+
+priv fn ring(mut c: ui.canvas.Ctx, k: f32, pen: ui.canvas.StrokeStyle, x: f32, y: f32, radius: f32) {
+    c.arc(at(k, x, y), radius * k, 0.0, 6.28318, pen)
+}
+
+/// The mark for work under way. It turns on its own, without the screen being drawn again.
+pub fn spinner(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let middle: ui.canvas.Pt = ui.canvas.Pt { x: size / 2.0, y: size / 2.0 }
+        c.arc(middle, size * 0.4, 0.0, 6.28318, ui.canvas.StrokeStyle { width: size * 0.13, ink: ink.with_alpha(0.2) })
+        c.arc(middle, size * 0.4, 0.0, 1.9, ui.canvas.StrokeStyle { width: size * 0.13, ink, caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 6.0 } })
+    }
+    v.decorative()
+}

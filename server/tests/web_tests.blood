@@ -1,0 +1,91 @@
+/// The API end to end, through the same generated client the Mac app uses.
+namespace muster.tests
+
+fn api() -> muster.wire.Api.Client { muster.wire.Api.Client { base: "http://local" } }
+
+/// Signs in with a new key for `handle` and returns what goes in the Authorization header.
+fn pass_for(handle: str) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random, http.Call } fails { sql.Error, muster.Refused, std.os.Errno, http.ClientError }
+{
+    let key: str = muster.rekey_member(handle)?
+    "Bearer ${api().sign_in(muster.wire.SignIn { key })?.token}"
+}
+
+/// The status a refused call answered with, and what it told the person.
+fn refusal(e: http.ClientError) -> (u16, str) {
+    match e {
+        .Response { status, body, .. } => {
+            let text: str = std.bytes.to_str(body.view_of()) ?? ""
+            let why: str = (std.json.decode<http.ProblemDetails>(text) ?? http.ProblemDetails {}).detail
+            (status, why)
+        },
+        _ => (0, "no answer"),
+    }
+}
+
+test "a thread opened over the API shows up on its owner's desk with everything in it" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front, muster.wire.Api.App, http.Call.Loopback } {
+        let c: Crew = crew()?
+        let ana: str = pass_for("ana")?
+        let made: muster.wire.Made = api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Tidy the footer" })?
+        let desk: muster.wire.Desk = api().desk(ana, made.id)?
+        assert desk.me.handle == "ana"
+        assert desk.projects.len() == 1
+        assert desk.cards.len() == 1
+        assert desk.cards[0].title == "Tidy the footer" && !desk.cards[0].private
+        assert desk.thread.len() == 1
+        assert desk.thread[0].entries[0].body == "Tidy the footer"
+        assert api().beat(ana)?.beat == desk.beat
+        api().mark(made.id, "pin", ana)?
+        assert api().beat(ana)?.beat > desk.beat
+        assert api().desk(ana, 0)?.cards[0].pinned
+    }
+}
+
+test "a private thread is missing for everyone else, in every call" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front, muster.wire.Api.App, http.Call.Loopback } {
+        let c: Crew = crew()?
+        let ana: str = pass_for("ana")?
+        let ben: str = pass_for("ben")?
+        let made: muster.wire.Made = api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Salary review zebra", private: true })?
+        let desk: muster.wire.Desk = api().desk(ben, made.id)?
+        assert desk.cards.len() == 0 && desk.thread.len() == 0
+        assert api().search(ben, "zebra")?.found.len() == 0
+        assert api().search(ana, "zebra")?.found.len() == 1
+        let said: u16 = try { api().say(made.id, ben, muster.wire.Say { body: "hello" })?; 200 } catch { e => refusal(e).0 }
+        assert said == 404
+        let marked: u16 = try { api().mark(made.id, "stop", ben)?; 200 } catch { e => refusal(e).0 }
+        assert marked == 404
+    }
+}
+
+test "calls without a good session are turned away, and signing out ends one" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front, muster.wire.Api.App, http.Call.Loopback } {
+        let _ = crew()?
+        let ana: str = pass_for("ana")?
+        let wrong: u16 = try { let _ = api().sign_in(muster.wire.SignIn { key: "nope" })?; 200 } catch { e => refusal(e).0 }
+        assert wrong == 403
+        let stranger: u16 = try { let _ = api().desk("Bearer nope", 0)?; 200 } catch { e => refusal(e).0 }
+        assert stranger == 401
+        let bare: u16 = try { let _ = api().beat("nope")?; 200 } catch { e => refusal(e).0 }
+        assert bare == 401
+        api().sign_out(ana)?
+        let after: u16 = try { let _ = api().beat(ana)?; 200 } catch { e => refusal(e).0 }
+        assert after == 401
+    }
+}
+
+test "a refusal says why in words the app can show" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front, muster.wire.Api.App, http.Call.Loopback } {
+        let c: Crew = crew()?
+        let ana: str = pass_for("ana")?
+        let (code, why): (u16, str) = try { let _ = api().add_project(ana, muster.wire.NewProject { slug: "Not Good", name: "x" })?; (200, "") } catch { e => refusal(e) }
+        assert code == 400
+        assert why.contains("lowercase letters")
+        let made: muster.wire.Made = api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Go" })?
+        let odd: u16 = try { api().mark(made.id, "explode", ana)?; 200 } catch { e => refusal(e).0 }
+        assert odd == 404
+        let early: u16 = try { api().step(made.id, ana, muster.wire.TakeStep { turn: 1, position: 1 })?; 200 } catch { e => refusal(e).0 }
+        assert early == 409
+    }
+}

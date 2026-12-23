@@ -1,0 +1,292 @@
+/// The message composer: a wrapping text box with selection, undo, the clipboard and input methods.
+///
+/// Drawing works out where each line breaks, so the handler can turn a key or a click into a byte
+/// position there and then. [[Draft.press]] only ever deals in positions.
+namespace muster.app
+
+pub struct Draft {
+    pub doc: ui.doc.Document,
+    pub sel: ui.doc.Selection = ui.doc.Selection {},
+    /// What an input method is still composing, drawn at the caret but not yet in the text.
+    pub marked: str = "",
+    pub marked_caret: u64 = 0,
+    pub focused: bool = false,
+    /// The mouse button is down and the selection follows the pointer.
+    pub dragging: bool = false,
+    /// The first line shown once there are more than fit.
+    pub top: u64 = 0,
+}
+
+@derive(Eq, Show)
+pub enum Stroke {
+    Put { text: str },
+    /// Moves the caret, or stretches the selection to it.
+    Go { at: u64, extend: bool },
+    /// Removes the selection, or everything between the caret and `at`.
+    Erase { at: u64 },
+    Span { from: u64, to: u64 },
+    Mark { text: str, caret: u64 },
+    Undo,
+    Redo,
+    Copy,
+    Cut,
+    Paste,
+    Focus { on: bool },
+    /// A click or the start of a drag.
+    Aim { at: u64, extend: bool },
+    LetGo,
+    Scroll { top: u64 },
+}
+
+/// What pressing a key asks of the window, which owns the clipboard.
+@derive(Eq, Show)
+pub enum Wish { Nothing, Copy { text: str }, Paste }
+
+pub fn Draft.new(text: str) -> Draft {
+    let end: u64 = text.len()
+    Draft { doc: ui.doc.Document.new(text.clone(), ui.doc.HistoryLimit {}), sel: ui.doc.Selection { anchor: end, caret: end } }
+}
+
+pub fn Draft.text(d: Draft) -> str { d.doc.to_str() }
+pub fn Draft.is_blank(d: Draft) -> bool { d.doc.to_str().trim().len() == 0 && d.marked.len() == 0 }
+
+/// The selection, lowest position first.
+pub fn Draft.range(d: Draft) -> (u64, u64) { if d.sel.anchor < d.sel.caret { (d.sel.anchor, d.sel.caret) } else { (d.sel.caret, d.sel.anchor) } }
+
+priv fn Draft.replace(mut d: Draft, selection: ui.doc.Selection, text: str) {
+    if d.doc.apply(d.doc.rev(), .Replace { selection, text: text.clone() }) is .Some(change) {
+        let caret: u64 = change.at + change.inserted_len
+        d.sel = ui.doc.Selection { anchor: caret, caret }
+    }
+}
+
+pub fn Draft.press(mut d: Draft, stroke: Stroke) -> Wish {
+    let (from, to): (u64, u64) = d.range()
+    let selection: ui.doc.Selection = d.sel
+    match stroke {
+        .Put { text } => { d.marked = ""; d.replace(selection, text) },
+        .Go { at, extend } => d.sel = ui.doc.Selection { anchor: if extend { d.sel.anchor } else { at }, caret: at },
+        .Aim { at, extend } => { d.dragging = true; d.sel = ui.doc.Selection { anchor: if extend { d.sel.anchor } else { at }, caret: at } },
+        .LetGo => d.dragging = false,
+        .Erase { at } => d.replace(if from < to { selection } else { ui.doc.Selection { anchor: d.sel.caret, caret: at } }, ""),
+        .Span { from: a, to: b } => d.sel = ui.doc.Selection { anchor: a, caret: b },
+        .Mark { text, caret } => { d.marked = text.clone(); d.marked_caret = caret },
+        .Undo | .Redo => {
+            let edit: ui.doc.Edit = if stroke is .Undo { .Undo } else { .Redo }
+            if d.doc.apply(d.doc.rev(), edit) is .Some(change) {
+                let caret: u64 = change.at + change.inserted_len
+                d.sel = ui.doc.Selection { anchor: caret, caret }
+            }
+        },
+        .Copy => if from < to { return .Copy { text: d.text()[from..to].clone() } },
+        .Cut => if from < to {
+            let text: str = d.text()[from..to].clone()
+            d.replace(selection, "")
+            return .Copy { text }
+        },
+        .Paste => return .Paste,
+        .Focus { on } => { d.focused = on; if !on { d.marked = "" } },
+        .Scroll { top } => d.top = top,
+    }
+    .Nothing
+}
+
+/// A drawn line: the bytes it covers, without the break that ends it.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+/// Where `text` breaks when it is `width` wide.
+pub fn break_lines(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let start: u64 = 0
+    for part in text.split("\n") {
+        let from: u64 = start
+        let at: u64 = start
+        let x: f32 = 0.0
+        for word in tokens(part) {
+            let w: f32 = v.measure_text(word, font)
+            let solid: f32 = v.measure_text(word.trim_end(), font)
+            if x > 0.0 && x + solid > width { out.push(Span { from, to: at }); from = at; x = 0.0 }
+            if solid > width {
+                let rest: str = word.clone()
+                while v.measure_text(rest, font) > width {
+                    let cut: u64 = fitting(mut v, rest, font, width)
+                    if cut >= rest.len() { break }
+                    out.push(Span { from, to: from + cut })
+                    from += cut
+                    at += cut
+                    rest = rest[cut..].clone()
+                }
+                at += rest.len()
+                x = v.measure_text(rest, font)
+                continue
+            }
+            at += word.len()
+            x += w
+        }
+        out.push(Span { from, to: start + part.len() })
+        start += part.len() + 1
+    }
+    out
+}
+
+/// The line holding `at`. At a soft break the caret belongs to the start of the next line.
+pub fn line_of(lines: [Span], at: u64) -> u64 {
+    let found: u64 = 0
+    for i in 0..lines.len() { if lines[i].from <= at { found = i } }
+    found
+}
+
+/// The byte nearest `x` points into `text`, given where each character ends.
+priv fn nearest(stops: [(u64, f32)], x: f32) -> u64 {
+    let best: u64 = 0
+    let gap: f32 = 1_000_000.0
+    for (at, edge) in stops {
+        let away: f32 = std.f32.abs(edge - x)
+        if away < gap { gap = away; best = at }
+    }
+    best
+}
+
+/// Each place a caret can stand in `text`, with its distance from the start.
+priv fn stops(mut v: ui.View<Msg>, text: str, font: ui.Font) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = [(0, 0.0)]
+    let bytes: [u8] = text
+    let i: u64 = 0
+    let x: f32 = 0.0
+    while i < bytes.len() {
+        let next: u64 = ui.next_utf8_cluster(bytes, i, bytes.len())
+        x += v.measure_bytes(bytes[i..next], font)
+        out.push((next, x))
+        i = next
+    }
+    // Pairs of letters sit closer than letters alone, so spread the difference.
+    let whole: f32 = v.measure_text(text, font)
+    if x > 0.0 && whole > 0.0 { for n in 0..out.len() { out[n].1 = out[n].1 * whole / x } }
+    out
+}
+
+pub const DRAFT_LEAD: f32 = 21.0
+
+/// Draws the draft `width` wide and at most `most` lines tall. Return sends `submit`; Shift-Return breaks the line.
+pub fn draft_box(mut v: ui.View<Msg>, l: Look, key: str, d: Draft, hint: str, size: f32, width: f32, least: u64, most: u64, submit: Msg) {
+    let font: ui.Font = ui.Font.sized(size, REGULAR)
+    let committed: str = d.text()
+    let (from, to): (u64, u64) = d.range()
+    // While something is being composed it is drawn in place, and marked like a selection.
+    let text: str = if d.marked.len() > 0 { "${committed[0..d.sel.caret]}${d.marked}${committed[d.sel.caret..]}" } else { committed }
+    let caret: u64 = if d.marked.len() > 0 { d.sel.caret + d.marked_caret } else { d.sel.caret }
+    let (lit_from, lit_to): (u64, u64) = if d.marked.len() > 0 { (d.sel.caret, d.sel.caret + d.marked.len()) } else { (from, to) }
+
+    let lines: Vec<Span> = break_lines(mut v, text, font, width)
+    let shown: u64 = if lines.len() < least { least } else if lines.len() > most { most } else { lines.len() }
+    let on: u64 = line_of(lines, caret)
+    let top: u64 = if lines.len() <= shown { 0 } else {
+        let last: u64 = lines.len() - shown
+        let kept: u64 = if d.top > last { last } else { d.top }
+        if d.focused && on < kept { on } else if d.focused && on >= kept + shown { on + 1 - shown } else { kept }
+    }
+    let bottom: u64 = if top + shown > lines.len() { lines.len() } else { top + shown }
+
+    let edges: Vec<Vec<(u64, f32)>> = []
+    for i in top..bottom { edges.push(stops(mut v, text[lines[i].from..lines[i].to], font)) }
+    let here: Vec<(u64, f32)> = stops(mut v, text[lines[on].from..lines[on].to], font)
+    let caret_x: f32 = edge_of(here, caret - lines[on].from)
+    // Where Up and Down land, worked out now because the handler cannot measure.
+    let above: u64 = if on == 0 { 0 } else { lines[on - 1].from + nearest(stops(mut v, text[lines[on - 1].from..lines[on - 1].to], font), caret_x) }
+    let below: u64 = if on + 1 >= lines.len() { text.len() } else { lines[on + 1].from + nearest(stops(mut v, text[lines[on + 1].from..lines[on + 1].to], font), caret_x) }
+
+    let glyphs: ui.StyleId = v.style(ui.Style { font, color: .Some(l.text) })
+    let wash: ui.StyleId = v.style(ui.Style { bg: .Some(l.blue.with_alpha(if l.dark { 0.34 } else { 0.18 })), radius: 3.0 })
+    v.col(key, ui.Box { w: pt(width), h: pt(DRAFT_LEAD * shown.to_f32()) }) { mut v =>
+        for i in top..bottom {
+            let s: Span = lines[i]
+            let own: Vec<(u64, f32)> = edges[i - top]
+            v.stack_ix(i, ui.Box { h: pt(DRAFT_LEAD) }) { mut v =>
+                if lit_from < lit_to && lit_from <= s.to && lit_to > s.from {
+                    let a: f32 = edge_of(own, if lit_from > s.from { lit_from - s.from } else { 0 })
+                    let b: f32 = edge_of(own, if lit_to < s.to { lit_to - s.from } else { s.to - s.from })
+                    v.row("lit", ui.Box { h: .Fill, pad: ui.Insets { left: a } }) { mut v => v.rect("r", ui.Box { w: pt(if b - a < 4.0 { 4.0 } else { b - a }), h: .Fill, style: wash }) }
+                }
+                v.row("text", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                    if text.len() == 0 { words(mut v, "hint", hint, size, REGULAR, l.faint) } else { v.text("t", text[s.from..s.to], glyphs) }
+                }
+                if d.focused && i == on {
+                    v.row("caret", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: caret_x } }) { mut v =>
+                        v.rect("c", ui.Box { w: pt(2.0), h: pt(size + 4.0), style: v.style(ui.Style { bg: .Some(l.blue), radius: 1.0 }) })
+                    }
+                }
+            }
+        }
+    }
+    v.describe(0, text)
+    v.on_input { move e =>
+        match e.kind {
+            .Focus => .Send(.Type(.Focus { on: true })),
+            .Blur => .Send(.Type(.Focus { on: false })),
+            .Text { text: typed } => .Send(.Type(.Put { text: typed.clone() })),
+            .Composing { text: part, caret: at } => .Send(.Type(.Mark { text: part.clone(), caret: at })),
+            .Down { clicks, .. } => {
+                let row: u64 = row_at(e.y, top, bottom)
+                let at: u64 = lines[row].from + nearest(edges[row - top], e.x)
+                if clicks == 2 {
+                    let (a, b): (u64, u64) = ui.edit_run(text, 0, text.len(), at)
+                    return .Send(.Type(.Span { from: a, to: b }))
+                }
+                if clicks > 2 { return .Send(.Type(.Span { from: 0, to: text.len() })) }
+                .Send(.Type(.Aim { at, extend: e.mods.shift }))
+            },
+            .Move => {
+                if !d.dragging { return .Pass }
+                let row: u64 = row_at(e.y, top, bottom)
+                .Send(.Type(.Go { at: lines[row].from + nearest(edges[row - top], e.x), extend: true }))
+            },
+            .Up { .. } | .Cancel => if d.dragging { .Send(.Type(.LetGo)) } else { .Pass },
+            .Wheel { dy, .. } => {
+                if lines.len() <= shown { return .Pass }
+                let next: u64 = if dy > 0.0 { top + 1 } else if top > 0 { top - 1 } else { 0 }
+                .Send(.Type(.Scroll { top: next }))
+            },
+            .Key { key: k, .. } => {
+                if d.marked.len() > 0 { return .Pass }
+                match k {
+                    .Enter => return if e.mods.shift || e.mods.opt { .Send(.Type(.Put { text: "\n" })) } else { .Send(submit.clone()) },
+                    .Escape => return .Pass,
+                    // The space bar comes as a key only, never as text.
+                    .Space => return if e.mods.cmd || e.mods.ctrl { .Pass } else { .Send(.Type(.Put { text: " " })) },
+                    .Up => return .Send(.Type(.Go { at: if e.mods.cmd { 0 } else { above }, extend: e.mods.shift })),
+                    .Down => return .Send(.Type(.Go { at: if e.mods.cmd { text.len() } else { below }, extend: e.mods.shift })),
+                    _ => {},
+                }
+                match ui.edit_key(k, e.mods) {
+                    .Move { unit, right, extend } => {
+                        if unit is .Line { return .Send(.Type(.Go { at: if right { lines[on].to } else { lines[on].from }, extend })) }
+                        // An arrow with something selected goes to that end of it.
+                        if !extend && from < to && unit is .Grapheme { return .Send(.Type(.Go { at: if right { to } else { from }, extend: false })) }
+                        .Send(.Type(.Go { at: ui.edit_step(text, 0, text.len(), caret, right, unit), extend }))
+                    },
+                    .Delete { unit, right } => .Send(.Type(.Erase { at: if unit is .Line { if right { lines[on].to } else { lines[on].from } } else { ui.edit_step(text, 0, text.len(), caret, right, unit) } })),
+                    .SelectAll => .Send(.Type(.Span { from: 0, to: text.len() })),
+                    .Copy => .Send(.Type(.Copy)),
+                    .Cut => .Send(.Type(.Cut)),
+                    .Paste => .Send(.Type(.Paste)),
+                    .Undo => .Send(.Type(.Undo)),
+                    .Redo => .Send(.Type(.Redo)),
+                    .Pass => .Pass,
+                }
+            },
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn edge_of(stops: [(u64, f32)], at: u64) -> f32 {
+    let x: f32 = 0.0
+    for (byte, edge) in stops { if byte <= at { x = edge } }
+    x
+}
+
+priv fn row_at(y: f32, top: u64, bottom: u64) -> u64 {
+    let row: u64 = if y <= 0.0 { top } else { top + (y / DRAFT_LEAD).to_u64() }
+    if row >= bottom { bottom - 1 } else { row }
+}

@@ -1,0 +1,191 @@
+/// The JSON that travels between the Muster server and the Mac app. Times are milliseconds since
+/// 1970. A field added here needs a default, so an older app can still read a newer server.
+namespace muster.wire
+
+@derive(Eq, Show, std.Json)
+pub struct Person {
+    pub id: i64,
+    pub handle: str,
+    pub name: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Project {
+    pub id: i64,
+    pub slug: str,
+    pub name: str,
+}
+
+/// One thread, as a list shows it.
+@derive(Eq, Show, std.Json)
+pub struct Card {
+    pub id: i64,
+    pub title: str,
+    pub project: i64,
+    pub owner: str,
+    /// Only the owner can see it.
+    pub private: bool,
+    /// `idle`, `queued`, `running`, `waiting` or `failed`.
+    pub status: str,
+    pub updated_ms: i64,
+    pub unread: bool,
+    pub follows: bool,
+    pub pinned: bool,
+    pub snoozed: bool,
+}
+
+/// A numbered suggestion at the end of an agent's turn.
+@derive(Eq, Show, std.Json)
+pub struct Step {
+    pub position: i64,
+    pub label: str,
+    pub prompt: str,
+    pub recommended: bool,
+}
+
+/// Something an agent wants to do outside Muster, waiting for a yes or a no.
+@derive(Eq, Show, std.Json)
+pub struct Approval {
+    pub id: i64,
+    pub title: str,
+    pub detail: str,
+}
+
+/// A thread that needs this member, with enough to answer it from the inbox.
+@derive(Eq, Show, std.Json)
+pub struct Item {
+    pub thread: i64,
+    /// The agent's latest report, question or failure.
+    pub word: str,
+    pub turn: i64,
+    pub steps: Vec<Step>,
+    pub approvals: Vec<Approval>,
+}
+
+/// One line of a thread's log. What `amount` and `detail` hold depends on `kind`.
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    pub id: i64,
+    pub kind: str,
+    pub who: str,
+    pub body: str,
+    pub detail: str,
+    pub amount: i64,
+    pub at_ms: i64,
+}
+
+/// One thread in full.
+@derive(Eq, Show, std.Json)
+pub struct Thread {
+    pub id: i64,
+    pub turn: i64,
+    pub entries: Vec<Entry>,
+    pub steps: Vec<Step>,
+    pub approvals: Vec<Approval>,
+    /// When the turn under way started, or 0.
+    pub since_ms: i64,
+    /// What the agent is doing right now, or empty.
+    pub doing: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Schedule {
+    pub id: i64,
+    pub title: str,
+    pub prompt: str,
+    pub project: i64,
+    pub owner: str,
+    pub every_min: i64,
+    pub next_ms: i64,
+    pub enabled: bool,
+}
+
+/// Everything the app draws, in one answer.
+@derive(Eq, Show, std.Json)
+pub struct Desk {
+    pub beat: i64,
+    pub now_ms: i64,
+    pub me: Person,
+    pub projects: Vec<Project>,
+    pub cards: Vec<Card>,
+    pub inbox: Vec<Item>,
+    pub schedules: Vec<Schedule>,
+    /// The open thread. Empty when none was asked for, or it is gone or private.
+    pub thread: Vec<Thread>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Found {
+    pub thread: i64,
+    pub title: str,
+    pub who: str,
+    pub kind: str,
+    pub text: str,
+    pub at_ms: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Results { pub found: Vec<Found> }
+
+// ---- what the app sends ----
+
+@derive(Eq, Show, std.Json)
+pub struct SignIn { pub key: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Session {
+    pub token: str,
+    pub name: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NewThread {
+    pub project: i64,
+    pub prompt: str,
+    pub private: bool = false,
+}
+
+/// The answer to anything that makes something new.
+@derive(Eq, Show, std.Json)
+pub struct Made { pub id: i64 }
+
+@derive(Eq, Show, std.Json)
+pub struct Say {
+    pub body: str,
+    /// Wakes the agent. Without it, the message is a note for the people in the thread.
+    pub to_agent: bool = true,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TakeStep {
+    pub turn: i64,
+    pub position: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Snooze { pub minutes: i64 }
+
+@derive(Eq, Show, std.Json)
+pub struct Verdict {
+    pub approve: bool,
+    pub reason: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NewSchedule {
+    pub project: i64,
+    pub title: str,
+    pub prompt: str,
+    pub every_min: i64,
+    pub first_ms: i64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NewProject {
+    pub slug: str,
+    pub name: str,
+}
+
+/// Goes up whenever anything changes, so the app knows when to ask for its [[Desk]] again.
+@derive(Eq, Show, std.Json)
+pub struct Beat { pub beat: i64 }

@@ -1,0 +1,144 @@
+/// The app: one window on the main thread, and one thread for the network.
+namespace muster.app
+
+/// Wakes the window from the network thread. Every other window call belongs to the main thread.
+shareable extern service Bell {
+    fn ring(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+/// Above every kind of event the window has a meaning for, so all it does is end the wait.
+const NEWS: u64 = 0x5001
+
+@derive(Copy, Eq)
+pub enum Win { Main }
+
+pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    let waiting: u64 = s.waiting().len()
+    sh.window_with(.Main, if waiting > 0 { "Muster ($waiting)" } else { "Muster" }, ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(1240.0, 820.0),
+            min: .Some(ui.app.Size.new(880.0, 560.0)),
+            toolbar: .Unified { sidebar_w: if s.page == .SignIn { 0.0 } else { SIDE_W } },
+        },
+        theme: if s.dark { .Dark } else { .Light },
+        capacity: 2048,
+    })
+    sh.on_change { w => .Window(w) }
+    // Only a running clock needs drawing again every second.
+    if s.page == .Thread && s.card(s.open) is .Some(c) && busy(c) { sh.every("tick", std.time.millis(1000), .Tick) }
+}
+
+/// Puts the end of the open thread in view. It is held to the end of what is there when next laid out.
+priv fn scroll_to_end(mut r: ui.app.Runner<Win, Msg>, thread: i64) {
+    let .Some(ix) = r.find_slot(.Main) else { return }
+    let at: u64 = r.now_ns()
+    if r.take_slot(ix) is .Some(slot) {
+        let _ = slot.session.scene.eph.scroll_by(log_id(thread), 1_000_000.0, 1_000_000.0, at)
+        r.restore_slot(ix, move slot)
+    }
+}
+
+/// Whether the open thread is scrolled to its end, or near enough that new lines should follow.
+priv fn at_end(mut r: ui.app.Runner<Win, Msg>, thread: i64) -> bool {
+    let .Some(ix) = r.find_slot(.Main) else { return true }
+    let near: bool = true
+    if r.take_slot(ix) is .Some(slot) {
+        let size: ui.Size = slot.session.scene.vp()
+        if slot.session.scene.scroll_range(SIDE_W + 60.0, size.h / 2.0) is .Some(range) {
+            near = range.most - slot.session.scene.scroll_of(log_id(thread)) < 80.0
+        }
+        r.restore_slot(ix, move slot)
+    }
+    near
+}
+
+pub fn log_id(thread: i64) -> ui.Id { ui.key("window").child("body").child("main").child("thread").child("log$thread") }
+
+priv const SERVICE: str = "app.muster"
+
+/// The server's address and the session kept from last time.
+priv fn remembered() -> Option<(str, str)> needs { ui.desktop.CredentialHost } {
+    let secret: Vec<u8> = ui.desktop.CredentialHost.get(SERVICE, "session") catch { _ => return .None }
+    let text: str = std.bytes.to_str(secret.view_of()) ?? ""
+    let pair = text.split_once("\n") catch { _ => return .None }
+    .Some((pair.before.clone(), pair.after.clone()))
+}
+
+/// Failing to save only means signing in again next time.
+priv fn remember(session: str) needs { ui.desktop.CredentialHost } {
+    if session.len() > 0 { ui.desktop.CredentialHost.set(SERVICE, "session", session) ?? () }
+    else { ui.desktop.CredentialHost.delete(SERVICE, "session") ?? () }
+}
+
+/// Does what the last messages asked of the window and the Mac.
+priv fn settle(mut r: ui.app.Runner<Win, Msg>, mut s: State, jobs: std.sync.Sink<Job>, badge: u64) -> u64
+    needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost }
+{
+    if std.mem.take(mut s.keep) is .Some(session) { remember(session) }
+    std.Vec.drain_with<Job>(std.mem.take(mut s.jobs)) { move job => { let _ = jobs.send(move job) } }
+    match std.mem.replace(mut s.wish, .Nothing) {
+        .Nothing => {},
+        .Copy { text } => { let _ = r.with_window(.Main) { mut w => { let _ = w.clipboard_write(text) } } },
+        .Paste => {
+            let pasted: str = ""
+            let _ = r.with_window(.Main) { mut w => { pasted = w.clipboard_read() ?? "" } }
+            if pasted.len() > 0 { let _ = r.send(mut s, .Main, .Type(.Put { text: pasted.replace("\r\n", "\n") }), update) }
+        },
+    }
+    if s.to_end { s.to_end = false; scroll_to_end(mut r, s.open); r.invalidate(.Main); r.wake_now() }
+    // The thread's id travels in the notification, so clicking it can open that thread.
+    for a in s.alerts { ui.desktop.notify(ui.desktop.Notification { title: a.title.clone(), body: a.body.clone(), identifier: .Some("thread-${a.thread}") }) ?? () }
+    s.alerts.clear()
+    let clicked: Option<str> = ui.desktop.poll_notification_click() ?? .None
+    if clicked is .Some(name) {
+        let id: i64 = std.num.parse_i64(name.replace("thread-", "")) ?? 0
+        if id > 0 { let _ = r.send(mut s, .Main, .Open(id), update) }
+    }
+    let waiting: u64 = s.waiting().len()
+    if waiting != badge { ui.desktop.set_dock_badge(if waiting > 0 { .Some("$waiting") } else { .None }) ?? () }
+    waiting
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.KeychainSys, Bell, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { ui.desktop.Host.Live, ui.desktop.CredentialHost.Live } {
+            std.sys.Process.ignore_sigpipe()
+                let r: ui.app.Runner<Win, Msg> = ui.app.Runner.open<Win, Msg>()
+                defer r.close()
+                let s: State = State {}
+                let badge: u64 = 0
+                // The first turn opens the window, which the network thread needs in order to wake it.
+                if !r.next(mut s, shell, { _, s, mut v => draw(s, mut v) }, update) { return 1 }
+                let jobs: std.sync.Channel<Job> = std.sync.Channel.new<Job>(256)
+                let news: std.sync.Channel<News> = std.sync.Channel.new<News>(256)
+                let saved: Option<(str, str)> = remembered()
+                let address: str = std.sys.Env.var("MUSTER_SERVER") ?? ""
+                let key: str = std.sys.Env.var("MUSTER_KEY") ?? ""
+                let host: u64 = r.window_handle(.Main)
+                let send_job: std.sync.Sink<Job> = jobs.sink()
+                scope {
+                    let line = fork {
+                        // It brings its own connections, which threads cannot share.
+                        provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                            provide { http.Call.FromClient } { talk(jobs, news, host, address, key, saved) }
+                        }
+                    }
+                    while r.next(mut s, shell, { _, s, mut v => draw(s, mut v) }, update) {
+                        loop {
+                            let .Ok(item) = news.try_recv() else { break }
+                            let follow: bool = item is .Fresh { .. } && s.page == .Thread && at_end(mut r, s.open)
+                            let _ = r.send(mut s, .Main, .Heard(move item), update)
+                            if follow { s.to_end = true }
+                        }
+                        badge = settle(mut r, mut s, send_job, badge)
+                    }
+                    send_job.release()
+                    jobs.close()
+                    std.tasks.Task.join_ok(move line)
+                }
+                jobs.release()
+                news.release()
+                0
+        }
+    }
+}

@@ -1,0 +1,472 @@
+/// The pages that fill the panel.
+namespace muster.app
+
+fn column_width(w: f32) -> f32 { if w - 64.0 > COLUMN { COLUMN } else { w - 64.0 } }
+
+// ---- the inbox ----
+
+fn inbox(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32, h: f32) {
+    let col: f32 = column_width(w)
+    let waiting: Vec<muster.wire.Card> = s.waiting()
+    v.col("inbox", ui.Box { w: pt(w), h: .Fill, style: panel }) { mut v =>
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            v.col("column", ui.Box { w: pt(w), gap: 10.0, pad: ui.Insets { left: (w - col) / 2.0, top: 44.0, bottom: 44.0 } }) { mut v =>
+                v.col("head", ui.Box { gap: 5.0, pad: ui.Insets { bottom: 14.0 } }) { mut v =>
+                    words(mut v, "t", if s.desk.beat < 0 { "Inbox" } else { waiting_line(waiting.len()) }, 26.0, SEMIBOLD, l.text)
+                    words(mut v, "sub", underway_line(s), 14.0, REGULAR, l.soft)
+                }
+                for c in waiting {
+                    if c.id == s.picked { picked_card(mut v, l, s, c, col) } else { waiting_row(mut v, l, s, c, col) }
+                }
+                if waiting.len() == 0 && s.desk.beat >= 0 {
+                    v.row("start", ui.Box { gap: 8.0 }) { mut v => push_button(mut v, l, "new", "Start a thread", "N", .Primary, .Go(.New)) }
+                }
+            }
+        }
+        if waiting.len() > 0 { key_bar(mut v, l, w) }
+    }
+}
+
+/// What else is going on, for the line under the headline.
+pub fn underway_line(s: State) -> str {
+    let mine: u64 = 0
+    let others: u64 = 0
+    for c in s.desk.cards { if busy(c) { if c.follows { mine += 1 } else { others += 1 } } }
+    if mine + others == 0 { return "No agents are working right now" }
+    if others == 0 { return "${count(mine.to_i64(), "agent")} working for you" }
+    "${count(mine.to_i64(), "agent")} working for you, $others for the rest of the team"
+}
+
+fn waiting_row(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, w: f32) {
+    let style: ui.Style = ui.Style { radius: 13.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), pad: ui.Insets.xy(16.0, 0.0), hover_bg: .Some(l.sunken) }
+    v.row("w${c.id}", ui.Box { w: pt(w), h: pt(50.0), align: .Center, gap: 12.0, style: v.style(style) }) { mut v =>
+        v.on_click(.Pick(c.id))
+        status_mark(mut v, l, c)
+        let word: str = if s.item(c.id) is .Some(i) { i.word.clone() } else { "" }
+        let title: str = elide(mut v, c.title, ui.Font.sized(14.0, MEDIUM), w * 0.5)
+        let used: f32 = v.measure_text(title, ui.Font.sized(14.0, MEDIUM))
+        words(mut v, "t", title, 14.0, MEDIUM, l.text)
+        line(mut v, "w", first_line(word), 13.5, REGULAR, l.faint, w - used - 118.0)
+        v.space()
+        words(mut v, "at", ago(s.now_ms, c.updated_ms), 12.0, REGULAR, l.faint)
+    }
+}
+
+/// The first sentence or so of a message, without its Markdown.
+pub fn first_line(text: str) -> str {
+    let out: str = ""
+    for b in blocks(text) {
+        for (part, _) in spans(b.text) { out.push(part) }
+        if out.len() > 0 { break }
+    }
+    out
+}
+
+fn picked_card(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, w: f32) {
+    let inner: f32 = w - 44.0
+    let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.raised), radius: 18.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), pad: ui.Insets { left: 22.0, right: 22.0, top: 18.0, bottom: 18.0 }, shadow_blur: 34.0, shadow_dy: 10.0, shadow_alpha: if l.dark { 0.4 } else { 0.09 } })
+    v.col("picked", ui.Box { w: pt(w), gap: 14.0, style: card }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            chip(mut v, l, "chip", c.project, 9.0)
+            words(mut v, "where", project_name(s, c.project), 12.5, MEDIUM, l.soft)
+            words(mut v, "at", "${c.owner}, ${ago(s.now_ms, c.updated_ms)}", 12.5, REGULAR, l.faint)
+            v.space()
+            icon_button(mut v, l, "pin", if c.pinned { "Unpin" } else { "Pin" }, .Pin, c.pinned, .Mark(c.id, if c.pinned { "unpin" } else { "pin" }))
+            icon_button(mut v, l, "snooze", "Snooze", .Snooze, s.snoozing == c.id, .SnoozeMenu(c.id))
+            icon_button(mut v, l, "done", "Mark as done", .Check, false, .Mark(c.id, "read"))
+        }
+        v.row("title", ui.Box { w: .Hug }) { mut v =>
+            v.on_click(.Open(c.id))
+            line(mut v, "t", c.title, 19.0, SEMIBOLD, l.text, inner)
+        }
+        if s.item(c.id) is .Some(i) {
+            if i.approvals.len() > 0 { for a in i.approvals { approval_card(mut v, l, a, inner) } }
+            else {
+                if preview(mut v, l, "word", i.word, 14.5, l.text, inner, 9) {
+                    v.row("more", ui.Box { w: .Hug, h: pt(20.0), align: .Center, gap: 5.0 }) { mut v =>
+                        v.on_click(.Open(c.id))
+                        words(mut v, "t", "Read the rest", 13.0, MEDIUM, l.blue)
+                        icon(mut v, "g", .Arrow, 12.0, l.blue)
+                    }
+                }
+                if i.steps.len() > 0 { step_list(mut v, l, i.steps, inner) }
+            }
+        }
+        composer(mut v, l, s, "reply", if s.to_agent { "Or tell the agent what to do instead" } else { "Leave a note for the team" }, inner, 1, "Send") { mut v => audience(mut v, l, s) }
+    }
+}
+
+fn project_name(s: State, id: i64) -> str {
+    for p in s.desk.projects { if p.id == id { return p.name.clone() } }
+    ""
+}
+
+/// The keys that work here, along the bottom of the panel.
+fn key_bar(mut v: ui.View<Msg>, l: Look, w: f32) {
+    v.row("keys", ui.Box { w: pt(w), h: pt(38.0), align: .Center, justify: .Center, gap: 18.0, style: v.style(ui.Style { bg: .Some(l.panel) }) }) { mut v =>
+        for (key, what) in [("J K", "move"), ("1–6", "take a step"), ("R", "reply"), ("↩", "open"), ("H", "snooze"), ("E", "done")] {
+            v.row("k$what", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.row("cap", ui.Box { w: .Hug, h: pt(18.0), min_w: 18.0, align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, bg: .Some(l.tint(0.06)), pad: ui.Insets.xy(5.0, 0.0) }) }) { mut v => words(mut v, "t", key, 11.0, MEDIUM, l.soft) }
+                words(mut v, "t", what, 12.0, REGULAR, l.faint)
+            }
+        }
+    }
+}
+
+// ---- a thread ----
+
+fn thread_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32, h: f32) {
+    let col: f32 = column_width(w)
+    v.col("thread", ui.Box { w: pt(w), h: .Fill, style: panel }) { mut v =>
+        let .Some(c) = s.card(s.open) else {
+            v.row("wait", ui.Box { w: pt(w), h: .Fill, align: .Center, justify: .Center }) { mut v => spinner(mut v, "spin", 20.0, l.faint) }
+            return
+        }
+        thread_head(mut v, l, s, c, w)
+        // Each thread keeps its own place.
+        v.scroll("log${c.id}", ui.Box { h: .Fill }) { mut v =>
+            v.row("in", ui.Box { w: pt(w), justify: .Center, pad: ui.Insets { top: 26.0, bottom: 26.0 } }) { mut v =>
+                v.col("column", ui.Box { w: pt(col), gap: 22.0 }) { mut v =>
+                    match s.thread {
+                        .Some(t) => log(mut v, l, s, c, t, col),
+                        .None => v.row("wait", ui.Box { h: pt(80.0), align: .Center, justify: .Center }) { mut v => spinner(mut v, "spin", 20.0, l.faint) },
+                    }
+                }
+            }
+        }
+        v.row("dock", ui.Box { w: pt(w), justify: .Center, pad: ui.Insets { top: 6.0, bottom: 16.0 } }) { mut v =>
+            composer(mut v, l, s, "card", if !s.to_agent { "Leave a note for the team" } else if busy(c) { "Add something while it works" } else { "Tell the agent what to do next" }, col, 1, "Send") { mut v =>
+                audience(mut v, l, s)
+                if busy(c) { push_button(mut v, l, "stop", "Stop", "", .Quiet, .Mark(c.id, "stop")) }
+            }
+        }
+    }
+}
+
+fn thread_head(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, w: f32) {
+    v.row("head", ui.Box { w: pt(w), h: pt(60.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 24.0, right: 14.0 } }) { mut v =>
+        v.col("what", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+            line(mut v, "t", c.title, 15.0, SEMIBOLD, l.text, w - 190.0)
+            v.row("sub", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                chip(mut v, l, "chip", c.project, 8.0)
+                words(mut v, "p", project_name(s, c.project), 12.0, MEDIUM, l.soft)
+                words(mut v, "o", "started by ${c.owner}", 12.0, REGULAR, l.faint)
+                if c.private { icon(mut v, "lock", .Lock, 12.0, l.faint) }
+                words(mut v, "who", if c.private { "only you can see it" } else { "everyone can see it" }, 12.0, REGULAR, l.faint)
+            }
+        }
+        v.space()
+        icon_button(mut v, l, "pin", if c.pinned { "Unpin" } else { "Pin" }, .Pin, c.pinned, .Mark(c.id, if c.pinned { "unpin" } else { "pin" }))
+        icon_button(mut v, l, "snooze", "Snooze", .Snooze, s.snoozing == c.id, .SnoozeMenu(c.id))
+        icon_button(mut v, l, "unread", "Mark as unread", .Inbox, false, .Mark(c.id, "unread"))
+    }
+    v.rect("rule", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
+}
+
+/// The events of a thread. The work of a finished turn folds into one line above its answer.
+fn log(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, t: muster.wire.Thread, w: f32) {
+    let work: Vec<muster.wire.Entry> = []
+    for e in t.entries {
+        let closes: bool = e.kind == "finish" || e.kind == "trouble" || e.kind == "stopped"
+        if closes {
+            if work.len() > 0 { fold(mut v, l, s, e, work, w); work = [] }
+            ending(mut v, l, t.id, e, w)
+        } else if by_agent(e.kind) && !reaches_out(e.kind) { work.push(e.clone()) }
+        else {
+            if work.len() > 0 && !by_agent(e.kind) { live_work(mut v, l, "w${e.id}", work, w); work = [] }
+            entry(mut v, l, s, e, w)
+        }
+    }
+    if work.len() > 0 { live_work(mut v, l, "work", work, w) }
+    if busy(c) {
+        v.row("now", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            spinner(mut v, "spin", 15.0, l.blue)
+            let since: str = if t.since_ms > 0 && s.now_ms > t.since_ms { duration(s.now_ms - t.since_ms) } else { "" }
+            words(mut v, "t", if c.status == "queued" { "Waiting for an agent" } else { "Working" }, 13.5, MEDIUM, l.text)
+            if since.len() > 0 { words(mut v, "s", since, 13.0, REGULAR, l.faint) }
+            if t.doing.len() > 0 { line(mut v, "d", t.doing, 12.5, MONO, l.faint, w - 200.0) }
+        }
+    }
+    for a in t.approvals { approval_card(mut v, l, a, w) }
+    if t.steps.len() > 0 { step_list(mut v, l, t.steps, w) }
+}
+
+fn fold(mut v: ui.View<Msg>, l: Look, s: State, end: muster.wire.Entry, work: [muster.wire.Entry], w: f32) {
+    let shown: bool = s.unfolded.contains(end.id)
+    v.col("f${end.id}", ui.Box { w: pt(w), gap: 12.0 }) { mut v =>
+        v.row("line", ui.Box { w: .Hug, h: pt(26.0), align: .Center, gap: 7.0, style: v.style(ui.Style { radius: 7.0, pad: ui.Insets { left: 0.0, right: 8.0 }, hover_bg: .Some(l.tint(0.04)) }) }) { mut v =>
+            v.on_click(.Unfold(end.id))
+            icon(mut v, "g", if shown { .Down } else { .Chevron }, 13.0, l.faint)
+            words(mut v, "t", "Worked for ${duration(end.amount)}", 13.0, MEDIUM, l.soft)
+            words(mut v, "n", count(work.len().to_i64(), "step"), 13.0, REGULAR, l.faint)
+        }
+        v.describe(if shown { ui.EXPANDED } else { 0 }, "")
+        if shown { live_work(mut v, l, "steps", work, w) }
+    }
+}
+
+/// An agent's steps down a thin line, newest last.
+fn live_work(mut v: ui.View<Msg>, l: Look, key: str, work: [muster.wire.Entry], w: f32) {
+    v.row(key, ui.Box { w: pt(w) }) { mut v =>
+        v.row("rail", ui.Box { w: pt(13.0), h: .Fill, justify: .Center }) { mut v => v.rect("r", ui.Box { w: pt(1.5), h: .Fill, style: v.style(ui.Style { bg: .Some(l.line), radius: 1.0 }) }) }
+        v.col("list", ui.Box { w: pt(w - 13.0), gap: 9.0, pad: ui.Insets { left: 14.0 } }) { mut v =>
+            for e in work { work_step(mut v, l, e, w - 27.0) }
+        }
+    }
+}
+
+fn work_step(mut v: ui.View<Msg>, l: Look, e: muster.wire.Entry, w: f32) {
+    if e.kind == "command" {
+        let bad: bool = e.amount != 0
+        let box: ui.StyleId = v.style(ui.Style { bg: .Some(l.sunken), radius: 10.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), pad: ui.Insets.xy(12.0, 9.0) })
+        v.col("e${e.id}", ui.Box { w: pt(w), gap: 6.0, style: box }) { mut v =>
+            v.row("cmd", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+                icon(mut v, "g", .Terminal, 13.0, l.faint)
+                line(mut v, "t", e.body, 12.5, MONO, l.text, w - 150.0)
+                v.space()
+                if bad { words(mut v, "x", if e.amount < 0 { "Did not finish" } else { "Exit code ${e.amount}" }, 12.0, MEDIUM, l.red) }
+            }
+            if e.detail.trim().len() > 0 { mono(mut v, "out", tail(e.detail, 14), 12.0, l.soft, w - 24.0) }
+        }
+        return
+    }
+    if e.kind == "reply" { markdown(mut v, l, "e${e.id}", e.body, 14.0, l.soft, w); return }
+    let glyph: Glyph = if e.kind == "handoff" { .Branch } else if e.kind == "request" { .Out } else if e.kind == "trouble-note" { .Warn } else { .Search }
+    v.row("e${e.id}", ui.Box { w: pt(w), align: .Center, gap: 9.0 }) { mut v =>
+        icon(mut v, "g", glyph, 13.0, l.faint)
+        line(mut v, "t", if e.kind == "request" { "Asked to send ${outgoing(e.body)}" } else { e.body }, 13.0, REGULAR, l.soft, w - 130.0)
+        v.space()
+        if e.kind == "lookup" { words(mut v, "d", e.detail, 12.0, REGULAR, l.faint) }
+    }
+}
+
+/// The last `most` lines of `text`.
+pub fn tail(text: str, most: u64) -> str {
+    let lines: Vec<str> = [p.clone() for p in text.trim_end().split("\n")]
+    if lines.len() <= most { return text.trim_end().clone() }
+    let kept: Vec<str> = lines[lines.len() - most..].to_vec()
+    "… ${lines.len() - most} lines before this\n${std.text.join(kept, "\n")}"
+}
+
+/// How a turn ended.
+fn ending(mut v: ui.View<Msg>, l: Look, thread: i64, e: muster.wire.Entry, w: f32) {
+    if e.kind == "finish" {
+        v.col("e${e.id}", ui.Box { w: pt(w), gap: 6.0 }) { mut v =>
+            markdown(mut v, l, "t", e.body, 15.0, l.text, w)
+            v.row("do", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0 } }) { mut v =>
+                v.row("copy", ui.Box { w: pt(26.0), h: pt(26.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(l.tint(0.06)) }) }) { mut v =>
+                    v.on_click(.CopyText(e.body.clone()))
+                    icon(mut v, "g", .Copy, 14.0, l.faint)
+                }
+                v.describe(0, "Copy")
+            }
+        }
+        return
+    }
+    if e.kind == "stopped" { aside(mut v, l, "e${e.id}", .Stop, "${e.who} stopped the agent", l.soft, w); return }
+    let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.red.with_alpha(0.07)), border_w: 1.0, border: .Some(l.red.with_alpha(0.25)), radius: 13.0, corners: .Squircle, pad: ui.Insets.all(15.0) })
+    v.col("e${e.id}", ui.Box { w: pt(w), gap: 11.0, style: card }) { mut v =>
+        v.row("t", ui.Box { gap: 9.0 }) { mut v =>
+            icon(mut v, "g", .Warn, 15.0, l.red)
+            plain(mut v, l, "t", e.body, 14.0, 21.0, l.text, w - 60.0)
+        }
+        push_button(mut v, l, "again", "Try again", "", .Plain, .Mark(thread, "retry"))
+    }
+}
+
+fn aside(mut v: ui.View<Msg>, l: Look, key: str, glyph: Glyph, text: str, color: ui.Color, w: f32) {
+    v.row(key, ui.Box { w: pt(w), align: .Center, gap: 9.0 }) { mut v =>
+        icon(mut v, "g", glyph, 14.0, color)
+        line(mut v, "t", text, 13.0, REGULAR, color, w - 40.0)
+    }
+}
+
+/// Something a person said, or something that left Muster.
+fn entry(mut v: ui.View<Msg>, l: Look, s: State, e: muster.wire.Entry, w: f32) {
+    let key: str = "e${e.id}"
+    if e.kind == "sent" { aside(mut v, l, key, if e.amount == 1 { .Check } else { .Warn }, if e.amount == 1 { "Sent ${outgoing(e.body)}" } else { "Not sent: ${outgoing(e.body)}. ${e.detail}" }, if e.amount == 1 { l.green } else { l.red }, w); return }
+    if e.kind == "approved" { aside(mut v, l, key, .Check, "${e.who} approved ${outgoing(e.body)}", l.soft, w); return }
+    if e.kind == "declined" { aside(mut v, l, key, .Close, "${e.who} declined ${outgoing(e.body)}", l.soft, w); return }
+    let mine: bool = e.who == s.desk.me.name && e.kind == "message"
+    let note: bool = e.kind == "note"
+    let most: f32 = w * 0.86 - 32.0
+    v.row(key, ui.Box { w: pt(w), gap: 10.0, justify: if mine { .End } else { .Start } }) { mut v =>
+        if !mine { face(mut v, l, "face", e.who, 26.0) }
+        v.col("said", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+            if !mine {
+                v.row("who", ui.Box { w: .Hug, align: .Center, gap: 7.0, h: pt(18.0) }) { mut v =>
+                    words(mut v, "n", e.who, 13.0, MEDIUM, l.text)
+                    let how: str = if note { "note for the team" } else if e.kind == "nudge" { "from another thread" } else if e.kind == "scheduled" { "on a schedule" } else { "" }
+                    if how.len() > 0 { words(mut v, "how", how, 12.0, REGULAR, l.faint) }
+                    words(mut v, "at", ago(s.now_ms, e.at_ms), 12.0, REGULAR, l.faint)
+                }
+            }
+            let bubble: ui.Style = ui.Style { radius: 15.0, corners: .Squircle, pad: ui.Insets.xy(15.0, 10.0), bg: .Some(if note { l.amber_wash } else { l.tint(if l.dark { 0.07 } else { 0.05 }) }) }
+            v.col("b", ui.Box { w: .Hug, style: v.style(bubble) }) { mut v => plain(mut v, l, "t", e.body, 14.5, 22.0, l.text, most) }
+        }
+    }
+}
+
+// ---- a new thread ----
+
+fn new_thread(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32) {
+    let col: f32 = column_width(w)
+    v.col("new", ui.Box { w: pt(w), h: .Fill, justify: .Center, style: panel }) { mut v =>
+        v.col("form", ui.Box { w: pt(w), gap: 18.0, pad: ui.Insets { left: (w - col) / 2.0, bottom: 60.0 } }) { mut v =>
+            words(mut v, "t", "What needs doing?", 28.0, SEMIBOLD, l.text)
+            composer(mut v, l, s, "card", "Describe the outcome you want. The agent works in its own folder and comes back with next steps.", col, 4, "Start") { mut v =>
+                pill(mut v, l, "public", "Everyone can see it", .Inbox, !s.private, .Private(false))
+                pill(mut v, l, "private", "Only you", .Lock, s.private, .Private(true))
+            }
+            project_picker(mut v, l, s)
+        }
+    }
+}
+
+fn project_picker(mut v: ui.View<Msg>, l: Look, s: State) {
+    v.row("into", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        for p in s.desk.projects {
+            let on: bool = s.into == p.id
+            let style: ui.Style = ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(if on { l.text } else { l.line }), pad: ui.Insets.xy(12.0, 0.0), hover_bg: .Some(l.tint(0.04)) }
+            v.row("p${p.id}", ui.Box { w: .Hug, h: pt(30.0), align: .Center, gap: 8.0, style: v.style(style) }) { mut v =>
+                v.on_click(.ChooseProject(p.id))
+                chip(mut v, l, "chip", p.id, 9.0)
+                words(mut v, "t", p.name, 13.0, MEDIUM, if on { l.text } else { l.soft })
+            }
+            v.describe(if on { ui.SELECTED } else { 0 }, "")
+        }
+        if s.desk.projects.len() == 0 { words(mut v, "none", "Add a project in the sidebar first.", 13.0, REGULAR, l.faint) }
+    }
+}
+
+// ---- search ----
+
+fn search(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32) {
+    let col: f32 = column_width(w)
+    let side: f32 = (w - col) / 2.0
+    v.col("search", ui.Box { w: pt(w), h: .Fill, style: panel }) { mut v =>
+        v.col("top", ui.Box { w: pt(w), pad: ui.Insets { left: side, right: side, top: 40.0, bottom: 14.0 } }) { mut v =>
+            v.field(FIND, "Search everything", s.find, ui.FieldSpec { h: pt(48.0), style: v.style(ui.Style { radius: 13.0, ..field_style(l, 17.0, 48.0, s.find.len() == 0) }) }) { move t => .Fill(.Find, move t) }
+        }
+        v.scroll("hits", ui.Box { h: .Fill }) { mut v =>
+            v.col("in", ui.Box { w: pt(w), gap: 2.0, pad: ui.Insets { left: side, right: side, bottom: 30.0 } }) { mut v =>
+                if s.find.trim().len() < 2 { words(mut v, "hint", "Everything people and agents have said and done, in every thread you can see.", 13.5, REGULAR, l.faint) }
+                else if s.found.len() == 0 && s.found_for == s.find.trim() { words(mut v, "none", "Nothing matches “${s.find.trim()}”.", 13.5, REGULAR, l.faint) }
+                for i in 0..s.found.len() {
+                    let f: muster.wire.Found = s.found[i]
+                    v.col("h$i", ui.Box { w: pt(col), gap: 4.0, style: v.style(ui.Style { radius: 11.0, corners: .Squircle, pad: ui.Insets.xy(14.0, 11.0), hover_bg: .Some(l.tint(0.035)) }) }) { mut v =>
+                        v.on_click(.Open(f.thread))
+                        v.row("t", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            line(mut v, "t", f.title, 14.0, MEDIUM, l.text, col * 0.6)
+                            v.space()
+                            words(mut v, "who", "${if by_agent(f.kind) { "Agent" } else { f.who }}, ${ago(s.now_ms, f.at_ms)}", 12.0, REGULAR, l.faint)
+                        }
+                        line(mut v, "x", around(f.text, s.find.trim()), 13.0, REGULAR, l.soft, col - 30.0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `text` from a little before where `needle` is found, so the match is in view.
+pub fn around(text: str, needle: str) -> str {
+    let flat: str = ""
+    for b in blocks(text) {
+        if flat.len() > 0 { flat.push(" ") }
+        for (part, _) in spans(b.text) { flat.push(part.replace("\n", " ")) }
+    }
+    let at: u64 = std.text.ascii_lower_str(flat).find(std.text.ascii_lower_str(needle)) catch { _ => return flat }
+    if at < 40 { return flat }
+    let from: u64 = ui.edit_snap(flat, 0, flat.len(), at - 30)
+    "…${flat[from..]}"
+}
+
+// ---- schedules ----
+
+const RHYTHMS: [(str, i64); 3] = [("Hourly", 60), ("Daily", 1440), ("Weekly", 10_080)]
+
+fn schedules(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32) {
+    let col: f32 = column_width(w)
+    let side: f32 = (w - col) / 2.0
+    v.col("schedules", ui.Box { w: pt(w), h: .Fill, style: panel }) { mut v =>
+        v.row("head", ui.Box { w: pt(w), align: .Center, pad: ui.Insets { left: side, right: side, top: 44.0, bottom: 18.0 } }) { mut v =>
+            v.col("t", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+                words(mut v, "t", "Schedules", 26.0, SEMIBOLD, l.text)
+                words(mut v, "sub", "Each run opens a thread of its own.", 14.0, REGULAR, l.soft)
+            }
+            v.space()
+            push_button(mut v, l, "new", if s.schedule_form { "Cancel" } else { "New schedule" }, "", if s.schedule_form { .Plain } else { .Primary }, .ScheduleForm(!s.schedule_form))
+        }
+        if s.schedule_form {
+            v.col("form", ui.Box { w: pt(w), gap: 12.0, pad: ui.Insets { left: side, right: side, bottom: 22.0 } }) { mut v =>
+                composer(mut v, l, s, "card", "What should the agent do each time?", col, 3, "Create schedule") { mut v =>
+                    for (label, minutes) in RHYTHMS { pill(mut v, l, "e$minutes", label, .Clock, s.every == minutes, .Every(minutes)) }
+                }
+                v.field("title", "Name", s.title, ui.FieldSpec { h: pt(36.0), style: v.style(field_style(l, 14.0, 36.0, s.title.len() == 0)) }) { move t => .Fill(.Title, move t) }
+                project_picker(mut v, l, s)
+            }
+        }
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            v.col("in", ui.Box { w: pt(w), gap: 10.0, pad: ui.Insets { left: side, right: side, bottom: 30.0 } }) { mut v =>
+                for a in s.desk.schedules { schedule_card(mut v, l, s, a, col) }
+                if s.desk.schedules.len() == 0 && !s.schedule_form { words(mut v, "none", "Nothing runs on a schedule yet.", 13.5, REGULAR, l.faint) }
+            }
+        }
+    }
+}
+
+fn schedule_card(mut v: ui.View<Msg>, l: Look, s: State, a: muster.wire.Schedule, w: f32) {
+    v.row("a${a.id}", ui.Box { w: pt(w), align: .Center, gap: 14.0, style: v.style(ui.Style { radius: 13.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), pad: ui.Insets.xy(18.0, 14.0) }) }) { mut v =>
+        v.col("what", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            line(mut v, "t", a.title, 14.5, MEDIUM, if a.enabled { l.text } else { l.soft }, w - 210.0)
+            v.row("sub", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                chip(mut v, l, "chip", a.project, 8.0)
+                words(mut v, "e", "${every(a.every_min)}, ${if a.enabled { until(s.now_ms, a.next_ms) } else { "paused" }}", 12.5, REGULAR, l.soft)
+                words(mut v, "o", "by ${a.owner}", 12.5, REGULAR, l.faint)
+            }
+            line(mut v, "p", a.prompt, 12.5, REGULAR, l.faint, w - 210.0)
+        }
+        v.space()
+        push_button(mut v, l, "run", "Run now", "", .Plain, .MarkSchedule(a.id, "run"))
+        toggle(mut v, l, "on", a.enabled, "On", .MarkSchedule(a.id, if a.enabled { "pause" } else { "resume" }))
+    }
+}
+
+fn toggle(mut v: ui.View<Msg>, l: Look, key: str, on: bool, name: str, move msg: Msg) {
+    v.row(key, ui.Box { w: pt(38.0), h: pt(23.0), align: .Center, justify: if on { .End } else { .Start }, style: v.style(ui.Style { corners: .Capsule, pad: ui.Insets.all(2.5), bg: .Some(if on { l.blue } else { l.tint(0.16) }), animate: true }) }) { mut v =>
+        v.on_click(move msg)
+        v.rect("knob", ui.Box { w: pt(18.0), h: pt(18.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0)), animate: true, shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.2 }) })
+    }
+    v.describe(if on { ui.CHECKED } else { 0 }, name)
+}
+
+// ---- signing in ----
+
+fn sign_in(mut v: ui.View<Msg>, l: Look, s: State, size: ui.Size) {
+    v.col("sign-in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        if s.starting { spinner(mut v, "spin", 22.0, l.faint); return }
+        let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.panel), radius: 22.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), pad: ui.Insets.all(30.0), shadow_blur: 50.0, shadow_dy: 18.0, shadow_alpha: if l.dark { 0.5 } else { 0.1 } })
+        v.col("card", ui.Box { w: pt(380.0), gap: 18.0, style: card }) { mut v =>
+            v.col("t", ui.Box { gap: 6.0 }) { mut v =>
+                words(mut v, "t", "Sign in to Muster", 22.0, SEMIBOLD, l.text)
+                plain(mut v, l, "sub", "Use the access key you were given when you were added.", 13.5, 20.0, l.soft, 320.0)
+            }
+            v.col("where", ui.Box { gap: 6.0 }) { mut v =>
+                words(mut v, "l", "Server", 12.5, MEDIUM, l.soft)
+                v.field("address", "Server", s.address, ui.FieldSpec { h: pt(38.0), style: v.style(field_style(l, 14.0, 38.0, s.address.len() == 0)) }) { move t => .Fill(.Address, move t) }
+                v.on_key(.Enter, ui.Mods {}, .SignIn)
+            }
+            v.col("what", ui.Box { gap: 6.0 }) { mut v =>
+                words(mut v, "l", "Access key", 12.5, MEDIUM, l.soft)
+                v.field("key", "Access key", s.key, ui.FieldSpec { h: pt(38.0), style: v.style(field_style(l, 14.0, 38.0, s.key.len() == 0)) }) { move t => .Fill(.Key, move t) }
+                v.on_key(.Enter, ui.Mods {}, .SignIn)
+            }
+            if s.notice.len() > 0 { plain(mut v, l, "why", s.notice, 13.0, 19.0, l.red, 320.0) }
+            v.row("go", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                push_button(mut v, l, "in", if s.signing_in { "Signing in" } else { "Sign in" }, "", .Primary, .SignIn)
+                if s.signing_in { spinner(mut v, "spin", 15.0, l.faint) }
+            }
+        }
+    }
+}
