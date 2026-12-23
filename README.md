@@ -15,7 +15,9 @@ Blood 0.0.19 ([how to install it](https://github.com/anomalyco/blood#readme)), a
 agents [below](#agents), signed in.
 
 ```sh
+git clone https://github.com/Potrock/muster.git
 cd muster
+blood pkg fetch                             # downloads the packages it uses
 blood build server -o build/muster
 build/muster member add ana "Ana Ortiz"     # prints her access key, once
 build/muster project add web "Web"
