@@ -62,6 +62,31 @@ pub struct Start {
     /// Antigravity only: how it signs in, and the folder it keeps its login and conversations in.
     pub login: str = GOOGLE,
     pub profile: str = "",
+    /// Where it works, when that is not on this machine. `folder` is then a folder over there.
+    pub away: Away = .Here,
+}
+
+/// How an agent reaches the place it works in.
+pub enum Away {
+    Here,
+    /// Claude Code: the command that serves the tools it works there with.
+    Tools { command: Vec<str> },
+    /// Codex: the address of its helper over there, and the key.
+    Helper { url: str, key: str },
+}
+
+/// The tools of Claude Code's own that do nothing on the machine it runs on.
+const CLAUDE_KEEPS: str = "Task,Agent,TodoWrite,TaskCreate,TaskGet,TaskList,TaskUpdate,TaskStop,WebFetch,WebSearch"
+/// And those that do. Leaving them out is enough; this also keeps helpers and settings from adding them.
+const CLAUDE_LEAVES: str = "Bash,Read,Write,Edit,NotebookEdit,Glob,Grep,Monitor,Skill,Workflow,EnterWorktree,ExitWorktree"
+
+/// What Claude Code itself calls the tool that Muster offers as `tool` for work in a sandbox.
+priv fn Talk.own_name(t: Talk, tool: str) -> str {
+    if !(t.start.away is .Tools { .. }) { return tool.clone() }
+    for (ours, own) in [("bash", "Bash"), ("read", "Read"), ("write", "Write"), ("edit", "Edit"), ("grep", "Grep"), ("glob", "Glob")] {
+        if tool == "mcp__sandbox__$ours" { return own.clone() }
+    }
+    tool.clone()
 }
 
 /// Something the agent will not do without a yes, or wants to know.
@@ -188,15 +213,25 @@ pub fn Start.args(s: Start) -> Vec<str> {
         .Codex => ["app-server"],
         .Acp => antigravity_args(s.profile),
         .Claude => {
-            let mode: str = match s.access { .Ask => "default", .Edits => "acceptEdits", .Full => "bypassPermissions" }
+            let mode: str = match s.access { .Ask => "default", .Edits => "acceptEdits", .Full => if s.away is .Tools { .. } { "default" } else { "bypassPermissions" } }
             let args: Vec<str> = [
                 "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--replay-user-messages",
                 "--permission-prompt-tool", "stdio", "--permission-mode", mode, "--append-system-prompt", s.rules.clone(),
                 // Questions go to people as next steps, and a turn is the wrong place to wait for a clock.
-                "--disallowedTools", "AskUserQuestion,EnterPlanMode,ExitPlanMode,ScheduleWakeup,CronCreate",
-                "--allowedTools", "mcp__muster",
-                "--mcp-config", "{\"mcpServers\":{\"muster\":{\"type\":\"http\",\"url\":${q(s.tools_url)},\"headers\":$CLAUDE_HEADERS}}}",
+                "--disallowedTools", "AskUserQuestion,EnterPlanMode,ExitPlanMode,ScheduleWakeup,CronCreate${if s.away is .Tools { .. } { ",$CLAUDE_LEAVES" } else { "" }}",
             ]
+            let servers: str = "\"muster\":{\"type\":\"http\",\"url\":${q(s.tools_url)},\"headers\":$CLAUDE_HEADERS}"
+            let allowed: str = "mcp__muster"
+            if s.away is .Tools { command } {
+                servers.push(",\"sandbox\":{\"type\":\"stdio\",\"command\":${q(command[0])},\"args\":${std.json.encode(command[1..command.len()].to_vec())},\"alwaysLoad\":true}")
+                // Looking around in its own sandbox is no more than it may do in its own folder here.
+                allowed.push(",mcp__sandbox__read,mcp__sandbox__grep,mcp__sandbox__glob")
+                if s.access is .Edits { allowed.push(",mcp__sandbox__write,mcp__sandbox__edit") }
+                // Naming what it may do is enough here, and works where skipping every question is refused, as for root.
+                if s.access is .Full { allowed.push(",mcp__sandbox,WebFetch,WebSearch") }
+                for a in ["--tools", CLAUDE_KEEPS, "--strict-mcp-config"] { args.push(a.clone()) }
+            }
+            for a in ["--allowedTools", allowed, "--mcp-config", "{\"mcpServers\":{$servers}}"] { args.push(a.clone()) }
             if s.session.len() > 0 { args.push("--resume"); args.push(s.session.clone()) }
             args
         },
@@ -209,7 +244,7 @@ pub fn Talk.new(move start: Start) -> Talk {
     match tongue {
         .Claude => { let words: str = t.start.prompt.clone(); t.claude_say(words) },
         .Codex => {
-            t.request(1, "initialize", "{\"clientInfo\":{\"name\":\"muster\",\"title\":\"Muster\",\"version\":\"0.1.0\"}}")
+            t.request(1, "initialize", "{\"clientInfo\":{\"name\":\"muster\",\"title\":\"Muster\",\"version\":\"0.1.0\"}${if t.start.away is .Helper { .. } { ",\"capabilities\":{\"experimentalApi\":true}" } else { "" }}}")
             t.out.push("{\"method\":\"initialized\"}")
             t.request(10, "account/read", "{\"refreshToken\":false}")
         },
@@ -333,7 +368,7 @@ priv fn Talk.errand(t: Talk, key: str) -> Option<Errand> {
 priv fn Talk.was_refused(t: Talk, about: str) -> bool { about.len() > 0 && t.refused.any({ a => a == about }) }
 
 /// The text `c` holds as JSON.
-priv fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.bytes.to_str(c.raw()?) ?? "null" }
+fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.bytes.to_str(c.raw()?) ?? "null" }
 
 /// `path` as seen from the thread's folder.
 priv fn Talk.near(t: Talk, path: str) -> str {
@@ -416,7 +451,7 @@ priv fn Talk.hear_claude(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>
             return
         }
         let input: std.json.Cursor = ask.field("input")?
-        let (title, detail): (str, str) = t.claude_errand(ask.str_or("tool_name", "a tool")?, input)?
+        let (title, detail): (str, str) = t.claude_errand(t.own_name(ask.str_or("tool_name", "a tool")?), input)?
         t.open.push(Pending { key: id.clone(), yes: "{\"behavior\":\"allow\",\"updatedInput\":${raw_text(input)?}}", no: "", about: detail.clone() })
         words.push(.Asks { question: Question { key: id, title, detail } })
     } else if kind == "assistant" || kind == "user" {
@@ -433,7 +468,7 @@ priv fn Talk.hear_claude(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>
             let what: str = b.str_or("type", "")?
             if what == "text" && kind == "assistant" { words.push(.Said { text: b.str_or("text", "")? }) }
             else if what == "tool_use" {
-                let tool: str = b.str_or("name", "")?
+                let tool: str = t.own_name(b.str_or("name", "")?)
                 let (title, detail): (str, str) = t.claude_errand(tool, b.field("input")?)?
                 words.push(.Doing { what: if is_ours(tool) { "" } else if tool == "Bash" { one_line(detail, 200) } else { title.clone() } })
                 t.errands.push(Errand { key: b.str_or("id", "")?, tool, title, detail })
@@ -465,6 +500,11 @@ priv fn Talk.hear_claude(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>
 
 // ---- Codex ----
 
+/// Where Codex works, if that is not here.
+priv fn Talk.codex_place(t: Talk) -> str {
+    if t.start.away is .Helper { .. } { ",\"environments\":[{\"environmentId\":\"sandbox\",\"cwd\":${q(t.start.folder)}}]" } else { "" }
+}
+
 priv fn Talk.codex_open(mut t: Talk) {
     let (policy, sandbox): (str, str) = match t.start.access {
         // Everything but plain reading is asked about. What gets a yes has to be able to write.
@@ -472,10 +512,13 @@ priv fn Talk.codex_open(mut t: Talk) {
         .Edits => ("on-request", "workspace-write"),
         .Full => ("never", "danger-full-access"),
     }
+    // The sandbox is a machine of its own, so there is nothing to fence in there, only things to ask about.
+    if t.start.away is .Helper { .. } { sandbox = "danger-full-access"; if t.start.access is .Edits { policy = "untrusted" } }
+    let place: str = t.codex_place()
     let tools: str = "{\"mcp_servers\":{\"muster\":{\"url\":${q(t.start.tools_url)},\"bearer_token_env_var\":${q(TOOLS_KEY)},\"default_tools_approval_mode\":\"approve\"}}}"
     let common: str = "\"cwd\":${q(t.start.folder)},\"approvalPolicy\":\"$policy\",\"sandbox\":\"$sandbox\",\"developerInstructions\":${q(t.start.rules)},\"config\":$tools"
     let session: str = t.start.session.clone()
-    if session.len() == 0 { t.request(2, "thread/start", "{$common}") }
+    if session.len() == 0 { t.request(2, "thread/start", "{$common$place}") }
     else { t.request(2, "thread/resume", "{\"threadId\":${q(session)},\"excludeTurns\":true,$common}") }
 }
 
@@ -532,10 +575,13 @@ priv fn Talk.hear_codex(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>)
         if number == 10 {
             // Without this, a program that is not signed in keeps trying for minutes.
             let account: bool = if result.opt_field("account")? is .Some(a) { !(a.kind()? is .Null) } else { false }
-            if !account && result.bool_or("requiresOpenaiAuth", false)? { words.push(.Ended { trouble: "It is not signed in." }) } else { t.codex_open() }
+            if !account && result.bool_or("requiresOpenaiAuth", false)? { words.push(.Ended { trouble: "It is not signed in." }) }
+            else if t.start.away is .Helper { url, key } { t.request(11, "environment/add", "{\"environmentId\":\"sandbox\",\"execServerUrl\":${q(url)},\"authBearerToken\":${q(key)}}") }
+            else { t.codex_open() }
+        } else if number == 11 { t.codex_open()
         } else if number == 2 {
             t.session = result.field("thread")?.field("id")?.as_str()?
-            t.request(3, "turn/start", "{\"threadId\":${q(t.session)},\"input\":[{\"type\":\"text\",\"text\":${q(t.start.prompt)}}]}")
+            t.request(3, "turn/start", "{\"threadId\":${q(t.session)},\"input\":[{\"type\":\"text\",\"text\":${q(t.start.prompt)}}]${t.codex_place()}}")
         } else if number == 3 { t.turn = result.field("turn")?.field("id")?.as_str()? }
         else if number == 20 && t.unread > 0 { t.unread -= 1; words.push(.Took) }
         return
@@ -589,6 +635,8 @@ priv fn Talk.codex_asked(mut t: Talk, id: str, method: str, p: std.json.Cursor, 
         words.push(.Asks { question: Question { key: id.clone(), title: if outside { "Run a command outside its sandbox" } else { "Run a command" }, detail } })
     } else if method == "item/fileChange/requestApproval" {
         let e: Errand = t.errand(p.str_or("itemId", "")?) ?? Errand { key: "", tool: "", title: "Edit files", detail: p.opt_str("reason")? ?? "" }
+        // Here Codex settles this by itself. In a sandbox it leaves it to Muster.
+        if t.start.away is .Helper { .. } && t.start.access is .Edits { t.respond(id, yes); return }
         t.open.push(Pending { key: id.clone(), yes, no, about: e.detail.clone() })
         words.push(.Asks { question: Question { key: id.clone(), title: e.title.clone(), detail: e.detail.clone() } })
     } else if method == "item/permissions/requestApproval" {

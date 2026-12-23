@@ -67,11 +67,47 @@ the server. To use a Gemini API key instead of a Google account, set `GEMINI_API
   its own git worktree, on a branch called `muster/thread-N`. Without it, threads start in an empty folder.
 
 These agents run as ordinary processes of the server's user, with whatever that user can reach. Give
-the server a user of its own if that matters to you. A personal Claude, ChatGPT or Google plan is for
+the server a user of its own if that matters to you, or let them work in [sandboxes](#sandboxes). A personal Claude, ChatGPT or Google plan is for
 one person, so for a team, sign in with an account or API key meant for shared use.
 
 Older versions of Muster had an agent built in. Its threads, schedules and watches go to the first agent in
 the table above that the server has, which is told what the thread's log says.
+
+## Sandboxes
+
+Agents can work away from the server, each thread on a small machine of its own at
+[Vercel Sandbox](https://vercel.com/docs/vercel-sandbox). The agent itself and your subscription login stay
+on the server. Its commands and files are in the sandbox.
+
+```sh
+export MUSTER_SANDBOX=vercel
+export MUSTER_VERCEL_TOKEN=...      # an access token from your Vercel account settings
+export MUSTER_VERCEL_TEAM=team_...
+export MUSTER_VERCEL_PROJECT=prj_...
+```
+
+- **Code goes in, commits come out.** A thread starts from the last commit of the project's repository.
+  After each turn, its new commits arrive on the branch `muster/thread-N` there. If somebody else has added
+  to that branch or has it checked out, it is left alone, and the commits are under `refs/sandbox/thread-N`.
+  Changes that are not committed stay in the sandbox.
+- **It sleeps between turns.** The files are still there when the thread goes on. Vercel deletes a sandbox
+  that has not been used for 30 days.
+- **No logins inside.** Muster puts no token or login in a sandbox, and the copy of the repository has no
+  remote. Files that are committed go along, whatever is in them. A sandbox can reach the internet.
+- **Permission.** Questions work as they do without sandboxes. With `MUSTER_AGENT_ACCESS=full`, agents do
+  not ask. Their commands run in the sandbox. Claude Code still fetches web pages from the server.
+
+Some things are different there:
+
+- Claude Code and Codex can work in a sandbox. Antigravity cannot, and is not offered.
+- Claude Code uses Muster's own tools for commands and files. It follows the repository's `CLAUDE.md` or
+  `AGENTS.md`, but not the skills, hooks and settings in the repository.
+- Codex reaches its sandbox through a feature that OpenAI calls experimental. The first turn of a thread
+  takes longer, because Codex is installed in the sandbox. MCP servers in your own Codex settings still run
+  on the server.
+- Git submodules and Git LFS files do not go along.
+- Vercel bills sandboxes by use, and stops one after 45 minutes on the Hobby plan or 24 hours on Pro. A
+  command that is running then is cut off.
 
 ## Board
 
@@ -121,6 +157,9 @@ The server reads these from its environment.
 | `MUSTER_AGENTS` | all found | Which of `claude`, `codex` and `antigravity` to offer, separated by commas |
 | `MUSTER_AGENT_ACCESS` | `ask` | What they may do without asking: `ask` for little more than reading, `edits` for changes in the thread's folder, `full` for everything |
 | `MUSTER_AGENT_ENV` | | Names of more variables to pass on to them, such as `OPENAI_API_KEY`, separated by commas |
+| `MUSTER_SANDBOX` | `off` | `vercel` for agents that work in [sandboxes](#sandboxes) |
+| `MUSTER_VERCEL_TOKEN`, `MUSTER_VERCEL_TEAM`, `MUSTER_VERCEL_PROJECT` | | The Vercel account and project the sandboxes belong to |
+| `MUSTER_SANDBOX_CPUS` | `2` | Processors of a new sandbox: 1, 2, 4, 8, 16 or 32, with 2 GB of memory each |
 | `MUSTER_CONNECTORS` | | Path to the connector file |
 | `MUSTER_PRIVATE_NETWORK` | `0` | `1` lets connectors use `http://` and private addresses |
 
@@ -154,14 +193,14 @@ A connector is a webhook an agent may ask to use. Each use waits until a person 
   up where it was. A command or message cut off halfway is reported, never repeated. Agents that were
   running are ended along with whatever they started, and go on with the same conversation.
 - **Agents see little of the server.** They get a short list of its environment variables, and never a
-  connector's token.
+  connector's token or the one for sandboxes.
 - **Agents share work.** They can search and read other public threads, and leave a message in one.
 
 ## Layout
 
 | Folder | What is in it |
 | --- | --- |
-| `server/` | Storage, running the agents, their tools, the board, connectors and the API |
+| `server/` | Storage, running the agents, their sandboxes and tools, the board, connectors and the API |
 | `wire/` | The API and its messages, shared by the server and the app |
 | `app/` | The Mac app |
 | `app/pictures/` | Draws every screen from made-up threads: `pictures FOLDER` |
@@ -181,7 +220,7 @@ A connector is a webhook an agent may ask to use. Each use waits until a person 
 
 ```sh
 blood check server wire app app/pictures
-blood test server/tests/store_tests.blood   # and turns, web, edges, cli, crew and board
+blood test server/tests/store_tests.blood   # and turns, web, edges, cli, crew, board and hands
 blood test app/tests/app_tests.blood        # on a Mac
 ```
 

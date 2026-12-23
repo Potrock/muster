@@ -18,7 +18,7 @@ pub fn shared_tools(with_connectors: bool) -> str { listed_tools(all_tools(), { 
 
 /// The tools in `source` that `take` picks, the way this protocol lists them. The note at the end of
 /// each has Claude Code show them to its model from the start, instead of when it goes looking.
-priv fn listed_tools(source: str, take: |str| -> bool from {}) -> str {
+fn listed_tools(source: str, take: |str| -> bool from {}) -> str {
     let out: Vec<str> = []
     try {
         let list: std.json.Cursor = std.json.Cursor.new(source)

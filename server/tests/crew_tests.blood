@@ -13,6 +13,7 @@ say() { echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'
 end() { echo '{"type":"result","subtype":"success","is_error":'"$2"',"result":"'"$1"'"}'; }
 case "$first" in
 *SIGNEDOUT*) say "Not logged in"; end "Not logged in, please run /login" true;;
+*SHIP*) cd "$HOME/box/work" && date +%N > made && git add made && git commit -q -m shipped && say "Shipped."; end ok false;;
 *CRASH*) echo "out of memory" >&2; exit 3;;
 *MAKE*)
   echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"make"}}]}}'
@@ -53,7 +54,7 @@ fn asked_of_claude(c: Crew, prompt: str) -> i64 needs { sql.Db, std.sys.Clock } 
 }
 
 /// Works on the next turn. False when there was none.
-fn attend_next(o: muster.Office) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, muster.Outside } fails { sql.Error, std.os.Errno } {
+fn attend_next(o: muster.Office) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, muster.Outside, muster.Hands } fails { sql.Error, std.os.Errno } {
     let .Some(turn) = muster.claim_turn()? else { return false }
     muster.attend(turn, o)?
     true
@@ -67,7 +68,7 @@ fn last_event(thread: i64) -> muster.Event needs { sql.Db } fails { sql.Error } 
 fn status_of(member: i64, thread: i64) -> str needs { sql.Db } fails { sql.Error, muster.Refused } { muster.thread_for(.Member { id: member }, thread)?.status }
 
 test "a turn ends with what the agent said, and the next one goes on with the same conversation" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         std.test.with_temp_dir("muster-crew") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -85,7 +86,7 @@ test "a turn ends with what the agent said, and the next one goes on with the sa
 }
 
 test "a question outlasts the agent's patience, and a late yes still runs the command, once" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         std.test.with_temp_dir("muster-crew") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -108,7 +109,7 @@ test "a question outlasts the agent's patience, and a late yes still runs the co
 }
 
 test "a command that was declined never runs" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         std.test.with_temp_dir("muster-crew") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -123,7 +124,7 @@ test "a command that was declined never runs" {
 }
 
 test "when the agent has lost the conversation, it starts another and is told what happened" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         std.test.with_temp_dir("muster-crew") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -141,7 +142,7 @@ test "when the agent has lost the conversation, it starts another and is told wh
 }
 
 test "trouble says what to do about it: signing in, or what the program said last" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         std.test.with_temp_dir("muster-crew") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -161,7 +162,7 @@ test "trouble says what to do about it: signing in, or what the program said las
 }
 
 test "an agent left over from a server that died is ended, with everything it started" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         let c: Crew = crew()?
         let t: i64 = asked_of_claude(c, "HANG")?
         let .Some(turn) = muster.claim_turn()? else { assert false; return }
@@ -184,7 +185,7 @@ test "an agent left over from a server that died is ended, with everything it st
 }
 
 test "what belonged to the agent Muster once had built in goes on with another, which is told the story" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         std.test.with_temp_dir("muster-crew") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -215,7 +216,7 @@ fn call_tool(key: str, tool: str, input: str) -> str needs { http.App } {
 }
 
 test "Muster's tools answer only the turn that is running, and never send anything themselves" {
-    provide { std.sys.Host, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, News, muster.Hands.Off } {
         provide { muster.WithTools } {
             let c: Crew = crew()?
             let t: i64 = asked_of_claude(c, "Post it")?
@@ -241,7 +242,7 @@ fn from_outside(key: str, name: str, method: str, params: str) -> str needs { ht
 }
 
 test "an agent outside Muster uses the board with a member's access key, and nothing else" {
-    provide { std.sys.Host, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, News, muster.Hands.Off } {
         provide { muster.WithTools } {
             let c: Crew = crew()?
             let hidden: i64 = asked_of_claude(c, "A thread of ours")?
@@ -296,7 +297,7 @@ fn shell(script: str, root: str) needs { std.sys.Process } fails { std.sys.IoErr
 }
 
 test "Antigravity: signed out is said at once, and a question's answer reaches it even after it was let go" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         std.test.with_temp_dir("muster-crew") { root =>
             let c: Crew = crew()?
             let bytes: [u8] = PLAYED_AGY

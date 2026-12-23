@@ -68,7 +68,7 @@ pub fn dispatch_body(title: str, body: str, once_key: str) -> str {
 }
 
 /// Whether a request failed before any of it could have reached the other side.
-priv fn never_left(kind: http.RequestError) -> bool {
+fn never_left(kind: http.RequestError) -> bool {
     match kind {
         .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .Connect { .. } | .Dns { .. } => true,
         .Timeout { phase } => phase is .Connect,

@@ -94,19 +94,56 @@ priv fn data_folder() -> str needs { std.sys.Env } {
     if data.starts_with("/") { data } else { "${setting("PWD", ".")}/$data" }
 }
 
+/// A word of Vercel's that goes into addresses as it is.
+priv fn vercel_word(name: str) -> str needs { std.sys.Env } fails { Refused } {
+    let v: str = setting(name, "")
+    if v.len() == 0 { fail .Invalid { why: "MUSTER_SANDBOX=vercel needs MUSTER_VERCEL_TOKEN, MUSTER_VERCEL_TEAM and MUSTER_VERCEL_PROJECT." } }
+    for i in 0..v.len() {
+        let b: u8 = v.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b == '-') { fail .Invalid { why: "$name has a character that does not belong in it." } }
+    }
+    v
+}
+
+/// The account whose sandboxes agents work in, if they do.
+priv fn sandbox_account(private_network: bool) -> Option<VercelAccount> needs { std.sys.Env } fails { Refused } {
+    let kind: str = setting("MUSTER_SANDBOX", "off")
+    if kind == "off" { return .None }
+    if kind != "vercel" { fail .Invalid { why: "MUSTER_SANDBOX is off or vercel." } }
+    let url: str = setting("MUSTER_SANDBOX_URL", "https://api.vercel.com")
+    if !url.starts_with("https://") && !(private_network && url.starts_with("http://")) { fail .Invalid { why: "MUSTER_SANDBOX_URL must start with https://." } }
+    if url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    let cpus: i64 = std.text.parse_i64(setting("MUSTER_SANDBOX_CPUS", "2")) catch { _ => 0 }
+    if ![1i64, 2, 4, 8, 16, 32].any({ n => n == cpus }) { fail .Invalid { why: "MUSTER_SANDBOX_CPUS is 1, 2, 4, 8, 16 or 32." } }
+    .Some(VercelAccount { url, token: vercel_word("MUSTER_VERCEL_TOKEN")?, team: vercel_word("MUSTER_VERCEL_TEAM")?, project: vercel_word("MUSTER_VERCEL_PROJECT")?, cpus })
+}
+
+/// The agents that can work in a sandbox. Nobody works on this machine instead.
+priv fn sandboxed(agents: [Agent]) -> Vec<Agent> needs { std.sys.Env, std.sys.Stdio } fails { Refused } {
+    let out: Vec<Agent> = []
+    for a in agents {
+        if !(a.tongue is .Acp) { out.push(a.clone()); continue }
+        if setting("MUSTER_AGENTS", "").len() > 0 { fail .Invalid { why: "${a.name} cannot work in a sandbox. Leave it out of MUSTER_AGENTS, or set MUSTER_SANDBOX=off." } }
+        log_event("info", "agent left out, because it cannot work in a sandbox", [("agent", a.id.clone())])
+    }
+    out
+}
+
 /// Reads the settings, and refuses any it cannot make sense of instead of guessing.
-pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Refused } {
+pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Refused } {
     let data: str = data_folder()
     let port: u64 = std.num.parse_u64(setting("MUSTER_PORT", "4242")) catch { _ => 0 }
     if port == 0 || port > 65_535 { fail .Invalid { why: "MUSTER_PORT must be a port number." } }
     let bind: str = setting("MUSTER_BIND", "local")
     if bind != "local" && bind != "all" { fail .Invalid { why: "MUSTER_BIND is local or all." } }
     let env: Vec<str> = crew_environment()?
+    let private_network: bool = setting("MUSTER_PRIVATE_NETWORK", "0") == "1"
+    let sandboxes: Option<VercelAccount> = sandbox_account(private_network)?
     let agents: Vec<Agent> = installed_agents(env)?
-    if agents.len() == 0 { fail .Invalid { why: "There is no agent to work with. Install Claude Code, Codex or Antigravity on this machine, and sign in to it." } }
+    if sandboxes is .Some(_) { agents = sandboxed(agents)? }
+    if agents.len() == 0 { fail .Invalid { why: "There is no agent to work with. Install Claude Code, Codex or Antigravity on this machine, and sign in to it.${if sandboxes is .Some(_) { " Antigravity cannot work in a sandbox." } else { "" }}" } }
     let access: str = setting("MUSTER_AGENT_ACCESS", "ask")
     if !["ask", "edits", "full"].any({ a => a == access }) { fail .Invalid { why: "MUSTER_AGENT_ACCESS is ask, edits or full." } }
-    let private_network: bool = setting("MUSTER_PRIVATE_NETWORK", "0") == "1"
     let list: str = setting("MUSTER_CONNECTORS", "")
     let connectors: Vec<Connector> = if list.len() == 0 { [] } else {
         let text: str = std.sys.Fs.read_text(list) catch { _ => fail Refused.Invalid { why: "Could not read the connector file $list." } }
@@ -121,6 +158,10 @@ pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Proc
             tools_url: "http://127.0.0.1:$port$TOOLS_PATH",
             profile: "$data/antigravity",
             login: antigravity_login(env),
+            sandboxes,
+            notes: "$data/hands",
+            private_network,
+            muster: std.sys.Process.self_path() catch { _ => fail Refused.Invalid { why: "Muster could not tell where its own program is." } },
         },
         data,
         port: port.to_u16(),
@@ -164,7 +205,7 @@ priv fn settle_disk() needs { sql.sqlite.Sqlite } fails { sql.Error } {
 }
 
 /// Works on one turn. A database failure puts the turn back, because nothing else would.
-priv fn work_safely(turn: Turn, office: Office) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, Outside } {
+priv fn work_safely(turn: Turn, office: Office) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, Outside, Hands } {
     try { attend(turn, office)? } catch {
         std.os.Errno { .. } => put_back(turn, "no random bytes"),
         e => put_back(turn, "$e"),
@@ -187,7 +228,7 @@ priv fn pause_after(doing: str, error: str) needs { std.sys.Clock, std.sys.Stdio
 }
 
 /// Looks for work until the process ends. Worker 0 also opens the threads that schedules call for.
-priv fn work_forever(number: i64, office: Office) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, Outside } {
+priv fn work_forever(number: i64, office: Office) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, Outside, Hands } {
     loop {
         if std.tasks.scope_cancelled() { break }
         if number == 0 {
@@ -215,7 +256,8 @@ priv fn worker(s: Settings, number: i64) needs { std.sys.Clock, std.sys.Random, 
         try {
             provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Webhooks(s.connectors.clone()) } {
                 settle_disk()?
-                work_forever(number, s.office)
+                if s.office.sandboxes is .Some(account) { provide { Vercel(account.clone()) } { work_forever(number, s.office) } }
+                else { provide { Hands.Off } { work_forever(number, s.office) } }
             }
         } catch {
             sql.Error.Busy => std.sys.Clock.sleep(std.time.millis(25 + 10 * number)),
@@ -245,6 +287,15 @@ priv fn serve(s: Settings, signals: std.sys.SignalWatcher) -> bool needs { std.s
         }
     }
     false
+}
+
+/// Serves a sandbox's tools to the Claude Code that started this program, as the note at `path` says.
+priv fn lend_hands(path: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { Refused } {
+    let note: ToolNote = try { std.json.decode<ToolNote>(std.sys.Fs.read_text(path)?)? } catch { _ => fail Refused.Invalid { why: "That is not a note from Muster." } }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: note.private_network, allow_private_ips: note.private_network }) } {
+        provide { Vercel(note.account.clone()), HangsUp } { serve_toolbox(note) }
+    }
+    0
 }
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
@@ -286,8 +337,9 @@ pub fn main() -> u8 {
         let serving: bool = args.len() == 1 && args[0] == "serve"
         let data: str = setting("MUSTER_DATA", "data")
         try {
-            std.sys.Fs.make_dir_all(data)?
+            if !(args.len() == 2 && args[0] == "hands") { std.sys.Fs.make_dir_all(data)? }
             if args.len() == 3 && args[0] == "agent" && args[1] == "sign-in" { return sign_in_agent(args[2])? }
+            if args.len() == 2 && args[0] == "hands" { return lend_hands(args[1])? }
             if !serving {
                 provide { sql.sqlite.Open("$data/muster.db", .{}) } {
                     migrate()?
@@ -299,6 +351,9 @@ pub fn main() -> u8 {
                 migrate()?
                 let strays: i64 = end_strays()?
                 if strays > 0 { log_event("info", "ended agents left from last time", [("count", "$strays")]) }
+                // Notes from a run that was cut off. They hold a key.
+                let notes: str = s.office.notes.clone()
+                if std.sys.Fs.exists(notes)? { std.sys.Fs.remove_tree(notes)? }
                 let moved: i64 = hand_over(s.office.agents[0].id)?
                 if moved > 0 { log_event("info", "gave the built-in agent's threads to another", [("count", "$moved"), ("agent", s.office.agents[0].id.clone())]) }
                 let resumed: i64 = recover()?

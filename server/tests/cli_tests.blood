@@ -239,3 +239,37 @@ test "a line that makes no sense never ends a conversation" {
         }
     }
 }
+
+fn away(tongue: muster.Tongue, access: muster.Access) -> muster.Start {
+    muster.Start {
+        tongue, folder: "/vercel/sandbox/work", rules: "Be brief.", prompt: "Fix it", access, tools_url: "http://127.0.0.1:1/mcp",
+        away: if tongue is .Codex { .Helper { url: "wss://door.test", key: "k1" } } else { .Tools { command: ["/opt/muster", "hands", "/data/note.json"] } },
+    }
+}
+
+test "Claude Code in a sandbox: it has no tools for this machine, and its own names stay in the log" {
+    let args: str = std.text.join(away(.Claude, .Edits).args(), " ")
+    assert args.contains("--tools Task,") && args.contains("--strict-mcp-config") && args.contains("\"command\":\"/opt/muster\",\"args\":[\"hands\",\"/data/note.json\"]")
+    assert args.contains("mcp__sandbox__write") && !std.text.join(away(.Claude, .Ask).args(), " ").contains("mcp__sandbox__write") && !args.contains("mcp__sandbox__bash")
+    let full: str = std.text.join(away(.Claude, .Full).args(), " ")
+    assert full.contains(",mcp__sandbox,WebFetch,WebSearch") && !full.contains("bypassPermissions")
+    let t: muster.Talk = muster.Talk.new(away(.Claude, .Ask))
+    let words: Vec<muster.Word> = hear(mut t, [CLAUDE_INIT, std.text.replace(CLAUDE_BASH, "\"Bash\"", "\"mcp__sandbox__bash\""), std.text.replace(CLAUDE_MAY, "\"Bash\"", "\"mcp__sandbox__bash\"")])
+    assert words == [.Began { session: "s1" }, .Doing { what: "make" }, .Asks { question: muster.Question { key: "\"r1\"", title: "Run a command", detail: "make" } }]
+}
+
+test "Codex in a sandbox: it meets its helper before anything else, and every turn works there" {
+    let t: muster.Talk = muster.Talk.new(away(.Codex, .Edits))
+    assert sent(mut t).contains("\"experimentalApi\":true")
+    let _ = hear(mut t, [r#"{"id":10,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}"#])
+    let met: str = sent(mut t)
+    assert met.contains("environment/add") && met.contains("wss://door.test") && !met.contains("thread/start")
+    let _ = hear(mut t, [r#"{"id":11,"result":{}}"#])
+    let opened: str = sent(mut t)
+    assert opened.contains("thread/start") && opened.contains("\"environments\":[{\"environmentId\":\"sandbox\",\"cwd\":\"/vercel/sandbox/work\"}]") && opened.contains("\"untrusted\"") && opened.contains("danger-full-access")
+    let _ = hear(mut t, [r#"{"id":2,"result":{"thread":{"id":"th1"}}}"#])
+    assert sent(mut t).contains("\"environments\"")
+    // Edits were allowed beforehand, so Muster says yes by itself.
+    assert hear(mut t, [r#"{"id":5,"method":"item/fileChange/requestApproval","params":{"threadId":"th1","itemId":"i1"}}"#]).len() == 0
+    assert sent(mut t).contains("accept")
+}

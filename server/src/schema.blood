@@ -275,6 +275,15 @@ CREATE TABLE timed_posts (
 CREATE INDEX timed_posts_due ON timed_posts(next_ms);
 """
 
+/// Which sandbox belongs to a thread, and the last commit that both it and the project's repository have.
+const SCHEMA_5: str = """
+CREATE TABLE sandboxes (
+    thread_id INTEGER PRIMARY KEY REFERENCES threads(id),
+    name TEXT NOT NULL,
+    base TEXT NOT NULL DEFAULT ''
+);
+"""
+
 @derive(sql.Row, Eq, Show)
 pub struct Id { pub id: i64 }
 
@@ -426,6 +435,6 @@ CREATE TRIGGER IF NOT EXISTS board_events_no_delete BEFORE DELETE ON board_event
 
 /// Brings the open database up to the current schema.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate([sql.Migration { version: 1, name: "first", up: SCHEMA_1 }, sql.Migration { version: 2, name: "agents", up: SCHEMA_2 }, sql.Migration { version: 3, name: "choices", up: SCHEMA_3 }, sql.Migration { version: 4, name: "board", up: SCHEMA_4 }])?
+    let _ = sql.migrate([sql.Migration { version: 1, name: "first", up: SCHEMA_1 }, sql.Migration { version: 2, name: "agents", up: SCHEMA_2 }, sql.Migration { version: 3, name: "choices", up: SCHEMA_3 }, sql.Migration { version: 4, name: "board", up: SCHEMA_4 }, sql.Migration { version: 5, name: "sandboxes", up: SCHEMA_5 }])?
     sql.exec_script(GUARDS)?
 }

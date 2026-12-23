@@ -19,7 +19,7 @@ fn kinds(thread: i64) -> str needs { sql.Db } fails { sql.Error } {
 const HELLO: str = "{\"connector\":\"news\",\"title\":\"Hello\",\"body\":\"World\"}"
 
 /// Takes up the next turn, whose agent calls one of Muster's tools and then finishes what it was doing.
-fn attend_calling(o: muster.Office, tool: str, input: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, muster.Outside } fails { sql.Error, std.os.Errno } {
+fn attend_calling(o: muster.Office, tool: str, input: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, muster.Outside, muster.Hands } fails { sql.Error, std.os.Errno } {
     let .Some(turn) = muster.claim_turn()? else { return "no turn" }
     let (answer, _): (str, bool) = muster.use_shared_tool(turn, tool, input)?
     muster.attend(turn, o)?
@@ -27,7 +27,7 @@ fn attend_calling(o: muster.Office, tool: str, input: str) -> str needs { sql.Db
 }
 
 test "a turn that wraps up leaves its report and numbered next steps" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         std.test.with_temp_dir("muster-turns") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -42,7 +42,7 @@ test "a turn that wraps up leaves its report and numbered next steps" {
 }
 
 test "a connector waits for a person, and an approval sends it once" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         std.test.with_temp_dir("muster-turns") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -65,7 +65,7 @@ test "a connector waits for a person, and an approval sends it once" {
 }
 
 test "a connector that was going out when Muster stopped is reported, never sent again" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         std.test.with_temp_dir("muster-turns") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -83,7 +83,7 @@ test "a connector that was going out when Muster stopped is reported, never sent
 }
 
 test "a declined connector is never sent, and the agent hears why" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         std.test.with_temp_dir("muster-turns") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -98,7 +98,7 @@ test "a declined connector is never sent, and the agent hears why" {
 }
 
 test "an unknown connector is refused without bothering anyone" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         std.test.with_temp_dir("muster-turns") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -110,7 +110,7 @@ test "an unknown connector is refused without bothering anyone" {
 }
 
 test "stopping withdraws open requests, and the thread can go on afterwards" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         std.test.with_temp_dir("muster-turns") { root =>
             let c: Crew = crew()?
             set_stage(root)?

@@ -177,7 +177,7 @@ test "of those who want a task one gets it, and only their own member's unless t
 }
 
 test "an agent's turn ends: what it was given goes to a person, what it took goes back" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         std.test.with_temp_dir("muster-board") { root =>
             let h: Hall = hall()?
             set_stage(root)?
@@ -194,7 +194,7 @@ test "an agent's turn ends: what it was given goes to a person, what it took goe
 }
 
 test "an agent that was called in and only spoke in its thread is heard on the board" {
-    provide { std.sys.Host, sql.sqlite.Memory, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
         std.test.with_temp_dir("muster-board") { root =>
             let h: Hall = hall()?
             set_stage(root)?
