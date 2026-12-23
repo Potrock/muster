@@ -8,6 +8,8 @@ You start a thread by saying what needs doing. An agent works on it in its own f
 with a report and a few numbered next steps. Press a number, or type something else. Threads are
 visible to the whole team unless you make them private.
 
+[DIRECTION.md](DIRECTION.md) says what we are trying to build, and why.
+
 ## Try it on one Mac
 
 You need macOS 15 or later, the Xcode Command Line Tools 16.3 or later (`xcode-select --install`),
