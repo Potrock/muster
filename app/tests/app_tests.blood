@@ -226,3 +226,87 @@ test "choosing an answer sends which one, and the log reads as an answer, not as
     let chosen: muster.wire.Entry = muster.wire.Entry { id: 1, kind: "approved", who: "Mira", body: "Which label?", detail: "Verified", amount: 2, at_ms: 0 }
     assert muster.app.at_home(chosen) && muster.app.is_step(chosen)
 }
+
+fn topic(id: i64, body: str) -> muster.wire.Topic {
+    muster.wire.Topic { id, channel: "web/errors", who: "Ben Lee", agent: "codex", body: body.clone(), at_ms: 0, updated_ms: 0, replies: 0, labels: [], task: [] }
+}
+
+fn call(id: i64, why: str, word: str) -> muster.wire.BoardItem {
+    muster.wire.BoardItem { why: why.clone(), topic: topic(id, "Slow page"), word: word.clone(), who: "Ben Lee", agent: "codex" }
+}
+
+/// What the app asked of the board since it was last looked at.
+fn moves(mut s: muster.app.State) -> Vec<muster.app.Move> {
+    let out: Vec<muster.app.Move> = []
+    for j in s.jobs { if j is .Do { deed: .Board { what } } { out.push(what.clone()) } }
+    s.jobs.clear()
+    out
+}
+
+test "what waits on the board counts with the threads, is read by looking at it, and is announced once" {
+    let s: muster.app.State = inbox([1])
+    let d: muster.wire.Desk = desk([card(1, "resting", true)])
+    d.board = [call(7, "news", "Found it"), call(8, "blocked", "")]
+    s.active = false
+    tell(mut s, .Heard(.Fresh { desk: d.clone() }))
+    assert s.calls() == 3
+    assert s.alerts.len() == 2 && s.alerts[0].topic == 7 && s.alerts[0].title == "#web/errors" && s.alerts[0].body == "Found it"
+    tell(mut s, .Heard(.Fresh { desk: d.clone() }))
+    assert s.alerts.len() == 2
+    s.active = true
+    tell(mut s, .OpenTopic(7))
+    assert moves(mut s).any({ m => m is .Mark { topic: 7, mark: "read" } })
+    // A question stays until it is answered.
+    tell(mut s, .OpenTopic(8))
+    assert moves(mut s).len() == 0
+}
+
+test "a message or a task goes to the channel on screen, and never to all of them" {
+    let s: muster.app.State = inbox([])
+    tell(mut s, .Go(.Board))
+    write(mut s, "Hello")
+    tell(mut s, .Send)
+    assert moves(mut s).len() == 0 && s.notice.len() > 0 && s.draft.text() == "Hello"
+    s.channel_name = "#Web / Slow pages"
+    tell(mut s, .Channel(muster.app.channel_of(s.channel_name)))
+    tell(mut s, .Go(.Board))
+    tell(mut s, .AsTask(true))
+    tell(mut s, .Whose("codex"))
+    tell(mut s, .Send)
+    let sent: Vec<muster.app.Move> = moves(mut s)
+    let .Post { ask } = sent[0] else { assert false; return }
+    assert ask.channel == "web/slow-pages" && ask.body == "Hello" && ask.task && ask.whose == "codex" && ask.project == 1
+    assert s.draft.is_blank()
+}
+
+test "changing a post leaves the answer that was being written alone" {
+    let s: muster.app.State = inbox([])
+    tell(mut s, .OpenTopic(7))
+    write(mut s, "Half an answer")
+    tell(mut s, .EditPost(9, "Old words"))
+    assert s.draft.text() == "Old words"
+    tell(mut s, .Escape)
+    assert s.editing == 0 && s.draft.text() == "Half an answer"
+    tell(mut s, .EditPost(9, "Old words"))
+    s.jobs.clear()
+    tell(mut s, .Send)
+    assert moves(mut s)[0] is .Edit { post: 9, body: "Old words" }
+    assert s.draft.text() == "Half an answer"
+    // Another topic has an answer of its own.
+    tell(mut s, .EditPost(9, "Old words"))
+    tell(mut s, .OpenTopic(8))
+    assert s.editing == 0 && s.draft.is_blank()
+    tell(mut s, .OpenTopic(7))
+    assert s.draft.text() == "Half an answer"
+}
+
+test "a page of the board that arrives late is not shown in place of another" {
+    let s: muster.app.State = inbox([])
+    tell(mut s, .OpenTopic(7))
+    tell(mut s, .Heard(.Seen { view: muster.app.View { topic: 6 }, board: muster.wire.Board { topics: [], open: [], watches: [] } }))
+    assert s.board is .None
+    tell(mut s, .Heard(.Seen { view: muster.app.View { topic: 7 }, board: muster.wire.Board { topics: [], open: [], watches: [] } }))
+    assert s.board is .Some(_)
+    tell(mut s, .Go(.Inbox))
+    assert s.board is .None
+}

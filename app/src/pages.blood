@@ -12,13 +12,14 @@ fn inbox(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32, h: f
         v.scroll("list", ui.Box { h: .Fill }) { mut v =>
             v.col("column", ui.Box { w: pt(w), gap: 10.0, pad: ui.Insets { left: (w - col) / 2.0, top: 44.0, bottom: 44.0 } }) { mut v =>
                 v.col("head", ui.Box { gap: 5.0, pad: ui.Insets { bottom: 14.0 } }) { mut v =>
-                    words(mut v, "t", if s.desk.beat < 0 { "Inbox" } else { waiting_line(waiting.len()) }, 26.0, SEMIBOLD, l.text)
+                    words(mut v, "t", if s.desk.beat < 0 { "Inbox" } else { waiting_line(waiting.len(), s.desk.board.len()) }, 26.0, SEMIBOLD, l.text)
                     words(mut v, "sub", underway_line(s), 14.0, REGULAR, l.soft)
                 }
                 for c in waiting {
                     if c.id == s.picked { picked_card(mut v, l, s, c, col) } else { waiting_row(mut v, l, s, c, col) }
                 }
-                if waiting.len() == 0 && s.desk.beat >= 0 {
+                board_calls(mut v, l, s, col)
+                if s.calls() == 0 && s.desk.beat >= 0 {
                     v.row("start", ui.Box { gap: 8.0 }) { mut v => push_button(mut v, l, "new", "Start a thread", "N", .Primary, .Go(.New)) }
                 }
             }
@@ -261,6 +262,15 @@ fn work_step(mut v: ui.View<Msg>, l: Look, e: muster.wire.Entry, w: f32) {
         return
     }
     if e.kind == "reply" { markdown(mut v, l, "e${e.id}", e.body, 14.0, l.soft, w); return }
+    if e.kind == "posted" {
+        v.row("e${e.id}", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+            if e.amount > 0 { v.on_click(.OpenTopic(e.amount)) }
+            icon(mut v, "g", .Board, 13.0, l.faint)
+            line(mut v, "t", e.body, 13.0, REGULAR, l.soft, w - 60.0)
+            if e.amount > 0 { icon(mut v, "a", .Arrow, 11.0, l.faint) }
+        }
+        return
+    }
     let glyph: Glyph = if e.kind == "handoff" { .Branch } else if e.kind == "request" { .Out } else if e.kind == "trouble-note" { .Warn } else { .Search }
     v.row("e${e.id}", ui.Box { w: pt(w), align: .Center, gap: 9.0 }) { mut v =>
         icon(mut v, "g", glyph, 13.0, l.faint)
@@ -317,6 +327,7 @@ fn entry(mut v: ui.View<Msg>, l: Look, s: State, e: muster.wire.Entry, w: f32) {
     if e.kind == "sent" { aside(mut v, l, key, if e.amount == 1 { .Check } else { .Warn }, if e.amount == 1 { "Sent ${outgoing(e.body)}" } else { "Not sent: ${outgoing(e.body)}. ${e.detail}" }, if e.amount == 1 { l.green } else { l.red }, w); return }
     if e.kind == "approved" { aside(mut v, l, key, .Check, "${e.who} approved ${outgoing(e.body)}", l.soft, w); return }
     if e.kind == "declined" { aside(mut v, l, key, .Close, "${e.who} declined ${outgoing(e.body)}", l.soft, w); return }
+    if e.kind == "board" { from_board(mut v, l, s, e, w); return }
     let mine: bool = e.who == s.desk.me.name && e.kind == "message"
     let note: bool = e.kind == "note"
     let most: f32 = w * 0.86 - 32.0

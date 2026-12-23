@@ -2,14 +2,14 @@
 namespace muster.app
 
 @derive(Copy, Eq, Show)
-pub enum Page { SignIn, Inbox, Thread, New, Search, Schedules }
+pub enum Page { SignIn, Inbox, Thread, New, Search, Schedules, Board, Topic, Tasks }
 
 @derive(Copy, Eq, Show)
 pub enum Scope { Yours, Everyone, Snoozed }
 
 /// The forms' single-line boxes.
 @derive(Copy, Eq, Show)
-pub enum Box { Address, Key, Find, Title, ProjectName }
+pub enum Box { Address, Key, Find, Title, ProjectName, ChannelName, LabelText, WatchPrompt }
 
 pub enum Msg {
     Go(Page),
@@ -44,6 +44,26 @@ pub enum Msg {
     ProjectForm(bool),
     AddProject,
     CopyText(str),
+    /// Shows a channel of the board, or everything under one when it ends in `/`, or all of them when empty.
+    Channel(str),
+    OpenTopic(i64),
+    /// Does something on the board as it is.
+    Act(Move),
+    /// Whether what is being written becomes a task, and who it is for.
+    AsTask(bool),
+    Whose(str),
+    /// Writes an agent's name into the message, which calls it in.
+    CallIn(str),
+    /// Shows what can be done with a post.
+    PostMenu(i64),
+    EditPost(i64, str),
+    ChannelForm(bool),
+    AddChannel,
+    LabelForm(bool),
+    AddLabel,
+    Assigning(bool),
+    WatchForm(bool),
+    AddWatch,
     SignIn,
     SignOut,
     Heard(News),
@@ -88,6 +108,25 @@ pub struct State {
     pub every: i64 = 1440,
     pub project_form: bool = false,
     pub project_name: str = "",
+    /// The channel on screen, as in [[Msg.Channel]], and the topic that is open.
+    pub channel: str = "",
+    pub topic: i64 = 0,
+    /// What is known of the page of the board on screen.
+    pub board: Option<muster.wire.Board> = .None,
+    /// Where Escape leads from a topic.
+    pub back: Page = .Board,
+    pub as_task: bool = false,
+    pub whose: str = "",
+    pub post_menu: i64 = 0,
+    /// The post being rewritten, or 0.
+    pub editing: i64 = 0,
+    pub channel_form: bool = false,
+    pub channel_name: str = "",
+    pub label_form: bool = false,
+    pub label_text: str = "",
+    pub assigning: bool = false,
+    pub watch_form: bool = false,
+    pub watch_prompt: str = "",
     /// Something that went wrong, shown until it is read.
     pub notice: str = "",
     pub offline: bool = false,
@@ -107,9 +146,9 @@ pub struct State {
     pub alerts: Vec<Alert> = [],
 }
 
-/// A notification for when the window is in the background.
+/// A notification for when the window is in the background. `topic` is set when it is about the board.
 @derive(Eq, Show)
-pub struct Alert { pub thread: i64, pub title: str, pub body: str }
+pub struct Alert { pub thread: i64, pub title: str, pub body: str, pub topic: i64 = 0 }
 
 pub fn nothing() -> muster.wire.Desk {
     muster.wire.Desk { beat: -1, now_ms: 0, me: muster.wire.Person { id: 0, handle: "", name: "" }, projects: [], cards: [], inbox: [], schedules: [], thread: [] }
@@ -162,7 +201,80 @@ pub fn State.steps(s: State, thread: i64) -> (i64, Vec<muster.wire.Step>) {
     (0, [])
 }
 
+/// Whether the board fills the panel.
+pub fn State.on_board(s: State) -> bool { s.page == .Board || s.page == .Topic || s.page == .Tasks }
+
+/// The channel on screen, once it exists. One that was only named is made by its first post.
+pub fn State.channel_here(s: State) -> Option<muster.wire.Channel> { s.desk.channels.find({ c => c.path == s.channel }) }
+
+/// The topic on screen.
+pub fn State.topic_here(s: State) -> Option<muster.wire.OpenTopic> {
+    if s.page != .Topic { return .None }
+    let .Some(b) = s.board else { return .None }
+    b.open.find({ o => o.topic.id == s.topic })
+}
+
+/// Everything that waits for this member, on the board and in threads.
+pub fn State.calls(s: State) -> u64 { s.waiting().len() + s.desk.board.len() }
+
 // ---- changing ----
+
+/// Where the words for an answer in `topic` are kept, among those for threads.
+priv fn reply_slot(topic: i64) -> i64 { -10 - topic }
+/// Where the words for a new topic are kept.
+const TOPIC_SLOT: i64 = -2
+/// Where the words of a post that is being changed are kept.
+const EDIT_SLOT: i64 = -3
+
+/// Asks for the page of the board that is on screen, or for none of it.
+priv fn State.see(mut s: State) {
+    let view: Option<View> = match s.page {
+        .Board => .Some(View { channel: s.channel.clone() }),
+        .Tasks => .Some(View { channel: s.channel.clone(), tasks: true }),
+        .Topic => .Some(View { topic: s.topic }),
+        _ => .None,
+    }
+    s.board = .None
+    s.jobs.push(.See { view })
+}
+
+priv fn State.close_forms(mut s: State) {
+    s.stop_editing()
+    s.post_menu = 0
+    s.channel_form = false
+    s.label_form = false
+    s.assigning = false
+    s.watch_form = false
+}
+
+priv fn State.open_topic(mut s: State, topic: i64) {
+    s.leave_thread()
+    if s.page != .Topic { s.back = if s.page == .Tasks || s.page == .Inbox { s.page } else { .Board } }
+    s.close_forms()
+    s.turn_to(.Topic)
+    s.topic = topic
+    s.snoozing = 0
+    s.write_to(reply_slot(topic))
+    s.see()
+    s.to_end = true
+}
+
+/// Looking at something on the board is reading it.
+priv fn State.read_board(mut s: State) {
+    if !s.active { return }
+    if s.page == .Topic && s.desk.board.any({ b => b.topic.id == s.topic && b.why == "news" }) { s.act(.Mark { topic: s.topic, mark: "read" }) }
+    if s.page == .Board && s.channel_here() is .Some(c) && c.unread { s.act(.MarkChannel { channel: c.id, mark: "read" }) }
+}
+
+/// Goes back from changing a post to the answer that was being written.
+priv fn State.stop_editing(mut s: State) {
+    if s.editing == 0 { return }
+    s.editing = 0
+    s.draft = Draft.new("")
+    s.write_to(reply_slot(s.topic))
+}
+
+priv fn State.act(mut s: State, move what: Move) { s.do(.Board { what: move what }) }
 
 /// Puts the draft away and takes out the one for `thread`.
 priv fn State.write_to(mut s: State, thread: i64) {
@@ -258,6 +370,12 @@ priv fn State.send(mut s: State) {
         s.schedule_form = false
         s.draft.focused = false
         s.title = ""
+    } else if s.page == .Topic {
+        if s.editing != 0 { s.act(.Edit { post: s.editing, body }); s.stop_editing(); return }
+        else { s.act(.Reply { topic: s.topic, body }); s.to_end = true }
+    } else if s.on_board() {
+        if s.channel.len() == 0 || s.channel.ends_with("/") { s.notice = "Choose a channel first."; return }
+        s.act(.Post { ask: muster.wire.NewTopic { channel: s.channel.clone(), body, project: s.into, task: s.as_task || s.page == .Tasks, whose: s.whose.clone() } })
     } else {
         let thread: i64 = s.subject()
         if thread == 0 { return }
@@ -277,6 +395,13 @@ pub fn clip_words(text: str, most: u64) -> str {
         out.push(word)
     }
     if out.len() == 0 { "Schedule" } else { out.trim_end().clone() }
+}
+
+/// `#Web / Slow pages` is `web/slow-pages`.
+pub fn channel_of(name: str) -> str {
+    let parts: Vec<str> = []
+    for part in name.replace("#", "").split("/") { let p: str = slug_of(part); if p.len() > 0 { parts.push(p) } }
+    std.text.join(parts, "/")
 }
 
 /// `Data pipeline` is `data-pipeline`.
@@ -302,8 +427,12 @@ priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
         .Refused { why, deed } => {
             s.notice = why
             // Give the words back rather than losing them.
-            let words: str = match deed { .Say { ask, .. } => ask.body.clone(), .Open { ask } => ask.prompt.clone(), .AddSchedule { ask } => ask.prompt.clone(), _ => "" }
+            let words: str = match deed { .Say { ask, .. } => ask.body.clone(), .Open { ask } => ask.prompt.clone(), .AddSchedule { ask } => ask.prompt.clone(), .Board { what: .Post { ask } } => ask.body.clone(), .Board { what: .Reply { body, .. } } => body.clone(), .Board { what: .Edit { body, .. } } => body.clone(), _ => "" }
             if words.len() > 0 && s.draft.is_blank() { let on: bool = s.draft.focused; s.draft = Draft.new(words); s.draft.focused = on }
+        },
+        .Seen { view, board } => {
+            let here: bool = match s.page { .Board => !view.tasks && view.topic == 0 && view.channel == s.channel, .Tasks => view.tasks && view.channel == s.channel, .Topic => view.topic == s.topic, _ => false }
+            if here { s.board = .Some(board) }
         },
         .Fresh { desk } => {
             let before: Vec<i64> = [c.id for c in s.waiting()]
@@ -314,6 +443,10 @@ priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
                     let word: str = ""
                     for i in desk.inbox { if i.thread == c.id { word = i.word.clone() } }
                     s.alerts.push(Alert { thread: c.id, title: c.title.clone(), body: clip_words(if word.len() > 0 { word } else { "Has something for you" }, 160) })
+                }
+                for b in desk.board {
+                    if s.desk.board.any({ o => o.topic.id == b.topic.id && o.word == b.word && o.why == b.why }) { continue }
+                    s.alerts.push(Alert { thread: 0, title: "#${b.topic.channel}", body: clip_words(if b.why == "blocked" && b.topic.task.len() > 0 { b.topic.task[0].note } else { b.word }, 160), topic: b.topic.id })
                 }
             }
             s.now_ms = desk.now_ms
@@ -328,6 +461,7 @@ priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
             if s.keep_typing && s.card(s.open) is .Some(_) { s.keep_typing = false; cmds.after(std.time.millis(20), .Focus) }
             // Looking at a thread is reading it.
             if s.page == .Thread && s.active && s.card(s.open) is .Some(c) && c.unread && c.follows { s.do(.Mark { thread: s.open, mark: "read" }) }
+            s.read_board()
             if first && s.page == .Inbox { cmds.focus(ui.Id.none()) }
         },
     }
@@ -344,11 +478,14 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.notice = ""
             s.snoozing = 0
             s.schedule_form = false
+            s.close_forms()
+            if page == .Board || page == .Tasks { s.write_to(TOPIC_SLOT); if s.project != 0 { s.into = s.project }; cmds.focus(ui.Id.none()) }
+            if s.on_board() || s.board is .Some(_) { s.see(); s.read_board() }
             if page == .New { s.write_to(0); if s.project != 0 { s.into = s.project }; cmds.focus(composer_id(.New)) }
             if page == .Inbox { s.write_to(s.picked); cmds.focus(ui.Id.none()) }
             if page == .Search { cmds.focus(find_id()) }
         },
-        .Open(thread) => { s.open_thread(thread); cmds.focus(ui.Id.none()) },
+        .Open(thread) => { if s.on_board() { s.close_forms(); s.board = .None; s.jobs.push(.See { view: .None }) }; s.open_thread(thread); cmds.focus(ui.Id.none()) },
         .Show(scope) => s.scope = scope,
         .Filter(project) => { let before: Vec<i64> = [c.id for c in s.waiting()]; s.project = if s.project == project { 0 } else { project }; s.settle_pick(before) },
         .Move(by) => {
@@ -363,6 +500,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             .Key => s.key = text,
             .Title => s.title = text,
             .ProjectName => s.project_name = text,
+            .ChannelName => s.channel_name = text,
+            .LabelText => s.label_text = text,
+            .WatchPrompt => s.watch_prompt = text,
             .Find => {
                 s.find = text
                 let words: str = s.find.trim().clone()
@@ -379,7 +519,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Escape => {
             if s.snoozing != 0 { s.snoozing = 0 }
             else if s.project_form { s.project_form = false }
+            else if s.editing != 0 { s.stop_editing(); cmds.focus(ui.Id.none()) }
+            else if s.channel_form || s.label_form || s.assigning || s.watch_form || s.post_menu != 0 { s.close_forms() }
             else if s.draft.focused { cmds.focus(ui.Id.none()) }
+            else if s.page == .Topic { cmds.send(.Go(s.back)) }
             else if s.page != .Inbox && s.page != .SignIn { cmds.send(.Go(.Inbox)) }
         },
         .Step(position) => {
@@ -400,6 +543,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SnoozeMenu(thread) => s.snoozing = if s.snoozing == thread { 0 } else { thread },
         .Snooze(thread, minutes) => {
             s.snoozing = 0
+            // A topic counts down from zero, so the two never meet.
+            if thread < 0 { s.act(.Snooze { topic: -thread, minutes }); if minutes > 0 && s.page == .Topic { cmds.send(.Go(s.back)) }; return }
             s.do(.Snooze { thread, minutes })
             if minutes > 0 && s.page == .Thread { cmds.send(.Go(.Inbox)) }
         },
@@ -416,6 +561,40 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.do(.AddProject { ask: muster.wire.NewProject { slug: slug_of(s.project_name), name: s.project_name.trim().clone() } })
             s.project_form = false
         },
+        .Channel(path) => {
+            s.channel = path
+            s.channel_form = false
+            cmds.send(.Go(if s.page == .Tasks { .Tasks } else { .Board }))
+        },
+        .OpenTopic(topic) => { s.open_topic(topic); s.read_board(); cmds.focus(ui.Id.none()) },
+        .Act(what) => {
+            let unread: bool = what is .Mark { mark: "unread", .. }
+            s.close_forms()
+            s.act(move what)
+            if unread && s.page == .Topic { cmds.send(.Go(s.back)) }
+        },
+        .AsTask(yes) => { s.as_task = yes; cmds.focus(composer_id(s.page)) },
+        .Whose(who) => { s.whose = who; cmds.focus(composer_id(s.page)) },
+        .CallIn(agent) => { let _ = s.draft.press(.Put { text: "@$agent " }); cmds.focus(composer_id(s.page)) },
+        .PostMenu(post) => s.post_menu = if s.post_menu == post { 0 } else { post },
+        .EditPost(post, body) => { s.close_forms(); s.write_to(EDIT_SLOT); s.editing = post; s.draft = Draft.new(body); cmds.focus(composer_id(.Topic)) },
+        .ChannelForm(yes) => { s.channel_form = yes; s.channel_name = ""; if yes { cmds.focus(channel_field()) } },
+        .AddChannel => {
+            let path: str = channel_of(s.channel_name)
+            if path.len() > 0 { cmds.send(.Channel(path)) }
+        },
+        .LabelForm(yes) => { s.label_form = yes; s.label_text = ""; if yes { cmds.focus(label_field()) } },
+        .AddLabel => {
+            let pair = s.label_text.split_once("=") catch { _ => { s.notice = "Write a label as key=value."; return } }
+            s.act(.Label { topic: s.topic, key: std.text.ascii_lower_str(pair.before.trim()), value: pair.after.trim().clone() })
+            s.label_form = false
+        },
+        .Assigning(yes) => s.assigning = yes,
+        .WatchForm(yes) => { s.watch_form = yes; s.watch_prompt = ""; if yes { cmds.focus(watch_field()) } },
+        .AddWatch => if s.watch_prompt.trim().len() > 0 && s.desk.agents.len() > 0 {
+            s.act(.Watch { ask: muster.wire.NewWatch { path: s.channel.clone(), agent: if s.agent.len() > 0 { s.agent.clone() } else { s.desk.agents[0].id.clone() }, prompt: s.watch_prompt.trim().clone() } })
+            s.watch_form = false
+        },
         .CopyText(text) => s.wish = .Copy { text },
         .SignIn => if s.key.trim().len() > 0 && !s.signing_in { s.signing_in = true; s.notice = ""; s.jobs.push(.SignIn { address: s.address.clone(), key: s.key.clone() }) },
         .SignOut => {
@@ -430,6 +609,12 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.project = 0
             s.into = 0
             s.agent = ""
+            s.channel = ""
+            s.topic = 0
+            s.board = .None
+            s.whose = ""
+            s.as_task = false
+            s.close_forms()
         },
         .Window(info) => {
             if info.focused && !s.active { s.jobs.push(.Appearance) }

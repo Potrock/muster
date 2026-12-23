@@ -207,6 +207,7 @@ priv fn work_forever(number: i64, office: Office) needs { sql.Db, std.sys.Clock,
     loop {
         if std.tasks.scope_cancelled() { break }
         if number == 0 {
+            let _ = try { sweep_board()? } catch { e => pause_after("the board", "$e") }
             let opened: u64 = try { start_due_automations()? } catch {
                 Refused.SignedOut | Refused.Missing | Refused.TooLate => 0,
                 Refused.Invalid { why } => { pause_after("schedules", why); 0 },
@@ -319,6 +320,7 @@ pub fn main() -> u8 {
                 let strays: i64 = end_strays()?
                 if strays > 0 { log_event("info", "ended agents left from last time", [("count", "$strays")]) }
                 let resumed: i64 = recover()?
+                enlist(s.office.agents)?
                 if resumed > 0 { log_event("info", "resuming interrupted turns", [("count", "$resumed")]) }
             }
             // Watched from before the workers start, or one of them could take the signal instead.

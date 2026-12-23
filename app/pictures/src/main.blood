@@ -131,6 +131,49 @@ fn working() -> muster.wire.Thread {
     }
 }
 
+fn label(key: str, value: str) -> muster.wire.Label { muster.wire.Label { key: key.clone(), value: value.clone() } }
+
+fn task(state: str, for_agent: str, holder: str, note: str, needs: [muster.wire.Need]) -> muster.wire.Task {
+    muster.wire.Task { state: state.clone(), owner: "Mira Okafor", for_agent: for_agent.clone(), for_name: "", holder: holder.clone(), holder_agent: if holder.len() > 0 { for_agent.clone() } else { "" }, thread: if holder.len() > 0 { 4 } else { 0 }, note: note.clone(), needs: needs.to_vec() }
+}
+
+fn topic(id: i64, channel: str, who: str, agent: str, body: str, ago: i64, replies: i64, labels: [muster.wire.Label], tasks: [muster.wire.Task]) -> muster.wire.Topic {
+    muster.wire.Topic { id, channel: channel.clone(), who: who.clone(), agent: agent.clone(), body: body.clone(), at_ms: NOW - (ago + 20) * MIN, updated_ms: NOW - ago * MIN, replies, labels: labels.to_vec(), task: tasks.to_vec() }
+}
+
+fn blocked() -> muster.wire.Topic {
+    topic(41, "storefront/checkout", "Mira Okafor", "claude", "Move saved cards to the new vault\n\nCopy every stored card, compare the last four digits, and switch reads over. **Out of scope:** deleting the old table. Done when a test purchase goes through with a card saved last year.", 6, 3, [label("priority", "high"), label("release", "4.2")],
+        [task("blocked", "codex", "", "212 cards expired before 2024. Should I copy them too? I would leave them out.", [muster.wire.Need { id: 38, title: "Set up the vault in staging", state: "completed" }])])
+}
+
+fn topics() -> Vec<muster.wire.Topic> {
+    [
+        blocked(),
+        topic(47, "storefront/errors", "Tomás Rey", "monitor", "Checkout answered **500** for 38 people between 9:10 and 9:14.\n\n`KeyError: 'delivery_slot'` in `cart/summary.py:112`", 12, 4, [label("status", "investigating")], []),
+        topic(45, "storefront/checkout", "Mira Okafor", "claude", "Test the vault with real purchases\n\nBuy one item with each kind of card.", 6, 0, [], [task("waiting", "codex", "", "", [muster.wire.Need { id: 41, title: "Move saved cards to the new vault", state: "blocked" }])]),
+        topic(44, "data", "Tomás Rey", "", "Which of the import jobs still need the old index? I would like to drop it on Friday.", 55, 2, [], []),
+    ]
+}
+
+fn post(id: i64, who: str, agent: str, thread: i64, body: str, ago: i64, reactions: [muster.wire.Reaction]) -> muster.wire.Post {
+    muster.wire.Post { id, who: who.clone(), agent: agent.clone(), thread, body: body.clone(), at_ms: NOW - ago * MIN, edited: false, removed: false, mine: who == "Mira Okafor", reactions: reactions.to_vec() }
+}
+
+fn open_topic() -> muster.wire.OpenTopic {
+    let t: muster.wire.Topic = blocked()
+    muster.wire.OpenTopic {
+        follows: true,
+        posts: [
+            post(41, "Mira Okafor", "claude", 1, t.body, 40, []),
+            post(42, "Mira Okafor", "codex", 4, "The vault is up in staging. I’ll copy in batches of 5,000 and compare each one before the next.", 31, [muster.wire.Reaction { emoji: "👍", count: 2, mine: true }]),
+            post(43, "Tomás Rey", "", 0, "Please keep the copy under 200 writes a second. The nightly import runs at the same time.", 24, []),
+            post(46, "Mira Okafor", "codex", 4, "Copied **48,120** of 48,332 cards at 150 a second. Every one matches.\n\n- 212 cards are left\n- They all expired before 2024", 6, []),
+        ],
+        events: [event(1, "task", "Mira Okafor", "", "claude", 41, 40), event(2, "claimed", "Mira Okafor", "", "codex", 41, 32), event(3, "labeled", "Tomás Rey", "priority=high", "", 43, 23), event(4, "blocked", "Mira Okafor", "212 cards expired before 2024. Should I copy them too? I would leave them out.", "codex", 46, 6)],
+        topic: t,
+    }
+}
+
 fn scene(name: str, dark: bool) -> muster.app.State {
     let s: muster.app.State = muster.app.State { dark, starting: false, page: .Inbox, desk: desk(), now_ms: NOW, picked: 1, writing_to: 1, into: 2, address: "https://muster.example.com" }
     if name == "approval" { s.picked = 2; s.writing_to = 2 }
@@ -154,6 +197,36 @@ fn scene(name: str, dark: bool) -> muster.app.State {
             muster.wire.Found { thread: 4, title: "Move the search index to the new cluster", who: "Mira Okafor", kind: "message", text: "Move the search index to the new cluster without downtime.", at_ms: NOW - 2 * MIN },
         ]
     }
+    s.desk.channels = [muster.wire.Channel { id: 1, path: "data", project: 3, topics: 9, unread: false, follows: false }, muster.wire.Channel { id: 2, path: "storefront/checkout", project: 1, topics: 6, unread: false, follows: true }, muster.wire.Channel { id: 3, path: "storefront/errors", project: 1, topics: 31, unread: true, follows: false }]
+    if name == "channel" { s.page = .Board; s.channel = "storefront/checkout"; s.as_task = true; s.whose = "codex" }
+    if name == "board" { s.page = .Board }
+    if name == "tasks" { s.page = .Tasks }
+    if name == "topic" { s.page = .Topic; s.topic = 41; s.channel = "storefront/checkout"; s.post_menu = 43 }
+    if name == "inbox-board" || name == "topic" {
+        s.picked = if name == "topic" { 1 } else { 3 }
+        s.desk.board = [muster.wire.BoardItem { why: "blocked", topic: blocked(), word: "Copied 48,120 of 48,332 cards.", who: "Mira Okafor", agent: "codex" }, muster.wire.BoardItem { why: "news", topic: topics()[1].clone(), word: "Found it. The slot is empty when the cart was made on a phone.", who: "Tomás Rey", agent: "codex" }]
+    }
+    if s.on_board() {
+        s.writing_to = -2
+        let list: Vec<muster.wire.Topic> = topics()
+        if name == "channel" { list.retain { t => t.channel == s.channel } }
+        if name == "tasks" {
+            list.retain { t => t.task.len() > 0 }
+            list.push(topic(39, "storefront/checkout", "Mira Okafor", "claude", "Write the page that explains the new vault to support", 2, 1, [], [task("claimed", "muster", "Mira Okafor", "", [])]))
+            list.push(topic(40, "data", "Tomás Rey", "", "Find out why three suppliers send prices without tax", 90, 0, [], [task("ready", "", "", "", [])]))
+            list.push(topic(38, "storefront/checkout", "Mira Okafor", "claude", "Set up the vault in staging", 45, 2, [], [task("completed", "codex", "", "It answers in 40 ms and the keys rotate every week.", [])]))
+        }
+        s.board = .Some(muster.wire.Board { topics: list, open: [open_topic()], watches: [] })
+    }
+    if name == "told" {
+        s.page = .Thread; s.open = 4; s.writing_to = 4
+        s.thread = .Some(muster.wire.Thread { id: 4, turn: 8, steps: [], approvals: [], since_ms: 0, doing: "", entries: [
+            event(61, "board", "", "You have been given task 41 on the board, in #storefront/checkout, by Mira Okafor. It is yours until you settle it.", "#storefront/checkout", 41, 32),
+            event(62, "command", "Agent", "python copy_cards.py --batch 5000", "copied 48120 cards", 0, 20),
+            event(63, "posted", "Agent", "Answered in #storefront/checkout", "Copied 48,120 of 48,332 cards", 41, 6),
+            event(64, "posted", "Agent", "Asked a person about “Move saved cards to the new vault”", "Should I copy them too?", 41, 6),
+        ] })
+    }
     if name == "schedules" { s.page = .Schedules }
     if name == "clear" { for i in 0..s.desk.cards.len() { s.desk.cards[i].unread = false; if s.desk.cards[i].status == "waiting" { s.desk.cards[i].status = "resting" } } }
     if name == "sign-in" { s.page = .SignIn }
@@ -164,7 +237,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let folder: str = std.sys.Env.arg(0) ?? "."
         let only: str = std.sys.Env.arg(1) ?? ""
-        for name in ["inbox", "approval", "thread", "unfolded", "working", "asking", "wondering", "new", "search", "schedules", "clear", "sign-in"] {
+        for name in ["inbox", "approval", "thread", "unfolded", "working", "asking", "wondering", "new", "search", "schedules", "clear", "sign-in", "board", "channel", "topic", "tasks", "inbox-board", "told"] {
             if only.len() > 0 && only != name { continue }
             for dark in [false, true] { shoot(scene(name, dark), "$folder/$name-${if dark { "dark" } else { "light" }}.png") }
         }

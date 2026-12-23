@@ -1,0 +1,279 @@
+namespace muster.tests
+
+struct Hall { ana: muster.Voice, bo: muster.Voice }
+
+/// Two people, and a board that knows two agents.
+fn hall() -> Hall needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, muster.Refused, std.os.Errno } {
+    let c: Crew = crew()?
+    muster.enlist([muster.built_in(), muster.Agent { id: "codex", name: "Codex", program: "/bin/codex", tongue: .Codex, sign_in: "" }])?
+    Hall { ana: muster.Voice { member: c.ana }, bo: muster.Voice { member: c.ben } }
+}
+
+fn says(text: str) -> muster.Reply { muster.Reply { content: "[{\"type\":\"text\",\"text\":\"$text\"}]", text: text.clone(), asks: [], stop: "end_turn" } }
+
+fn state(id: i64) -> str needs { sql.Db } fails { sql.Error } { match muster.task(id)? { .Some(k) => k.state, .None => "none" } }
+
+/// The thread that works on a topic, or 0.
+fn thread_on(topic: i64) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT coalesce((SELECT thread_id FROM topic_threads WHERE topic_id = $topic), 0)".scalar<i64>()? }
+
+/// The agent at work in `thread`, once its turn has been taken up.
+fn agent_in(thread: i64) -> muster.Voice needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    loop { let .Some(_) = muster.claim_turn()? else { break } }
+    let owner: i64 = sql"SELECT owner_id FROM threads WHERE id = $thread".scalar<i64>()?
+    muster.Voice { member: owner, agent: sql"SELECT agent FROM threads WHERE id = $thread".scalar<str>()?, thread, hops: sql"SELECT coalesce(max(hops), 0) FROM turns WHERE thread_id = $thread".scalar<i64>()? }
+}
+
+fn told(thread: i64) -> str needs { sql.Db } fails { sql.Error } { sql"SELECT coalesce((SELECT body FROM events WHERE thread_id = $thread AND kind = 'board' ORDER BY id DESC LIMIT 1), '')".scalar<str>()? }
+
+test "a mention is a whole name outside code" {
+    assert muster.mentions("Hi @Mira, ask @codex/12. Not a@b.com, `@ben` or @@x; @mira again") == ["mira", "codex/12"]
+    assert muster.valid_path("web/errors-2") && !muster.valid_path("Web") && !muster.valid_path("a//b") && !muster.valid_path("/a") && !muster.valid_path("a/")
+}
+
+test "a post reaches those who follow, those it names, and those who follow the channel" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let h: Hall = hall()?
+        let channel: i64 = muster.open_channel("web/errors", 0)?
+        let a: i64 = muster.post_topic(h.ana, muster.NewTopic { channel: "web/errors", body: "Checkout answers 500" })?
+        assert muster.calling(h.bo.member, 9)?.len() == 0 && muster.channels(h.bo.member)?[0].unread
+        assert !muster.channels(h.ana.member)?[0].unread
+        let b: i64 = muster.reply_topic(h.ana, a, "@ben do you know this one?")?
+        assert muster.calling(h.bo.member, 9)? == [muster.Calling { id: a, why: "news" }]
+        let _ = muster.reply_topic(h.bo, b, "Yes, it is the empty cart")?
+        // Answering is reading, and one's own words are no news.
+        assert muster.calling(h.bo.member, 9)?.len() == 0 && muster.calling(h.ana.member, 9)?.len() == 1
+        muster.mark_topic(h.ana.member, a, "read")?
+        assert muster.calling(h.ana.member, 9)?.len() == 0
+        muster.mark_topic(h.ana.member, a, "unfollow")?
+        let _ = muster.reply_topic(h.bo, a, "Fixed")?
+        assert muster.calling(h.ana.member, 9)?.len() == 0
+        muster.mark_channel(h.bo.member, channel, "follow")?
+        let c: i64 = muster.post_topic(h.ana, muster.NewTopic { channel: "web/errors", body: "Another", labels: [muster.Label { key: "status", value: "new" }] })?
+        assert muster.calling(h.bo.member, 9)? == [muster.Calling { id: c, why: "news" }]
+        muster.mark_channel(h.bo.member, channel, "read")?
+        assert !muster.channels(h.bo.member)?[0].unread
+        // Filters.
+        let _ = muster.post_topic(h.ana, muster.NewTopic { channel: "webby", body: "Elsewhere" })?
+        assert [t.id for t in muster.topics(muster.Sieve { channel: "web/" })?] == [c, a]
+        assert [t.id for t in muster.topics(muster.Sieve { search: "EMPTY cart" })?] == [a]
+        assert [t.id for t in muster.topics(muster.Sieve { label: Option.Some(muster.Label { key: "status", value: "new" }) })?] == [c]
+    }
+}
+
+test "a post can be repeated, guarded, changed and taken back only as it should" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let h: Hall = hall()?
+        let n: muster.NewTopic = muster.NewTopic { channel: "deploys", body: "a1b2c3 is live", once: "deploy-1" }
+        let a: i64 = muster.post_topic(h.ana, n)?
+        assert muster.post_topic(h.ana, n)? == a
+        let b: i64 = muster.reply_topic(h.bo, a, "Looks good", a)?
+        assert try { let _ = muster.reply_topic(h.bo, a, "Looks good to me", a)?; false } catch { muster.Refused.Invalid { .. } => true, _ => ? }
+        assert try { let _ = muster.edit_post(h.ana, b, "No")?; false } catch { muster.Refused.Invalid { .. } | muster.Refused.Missing => true, _ => ? }
+        muster.edit_post(h.bo, b, "Looks great")?
+        assert muster.posts(a, 9)?[1].body == "Looks great" && muster.posts(a, 9)?[1].edited_ms > 0
+        assert muster.react(h.ana, b, "👍")? && !muster.react(h.ana, b, "👍")? && muster.react(h.bo, b, "👍")?
+        assert muster.reactions_of(a, h.bo.member)? == [muster.Reaction { post_id: b, emoji: "👍", count: 1, mine: true }]
+        muster.edit_post(h.bo, b, "")?
+        assert muster.posts(a, 9)?[1].removed && muster.posts(a, 9)?[1].body == "" && muster.reactions_of(a, 0)?.len() == 0
+        assert try { let _ = muster.edit_post(h.bo, b, "Back")?; false } catch { muster.Refused.Invalid { .. } | muster.Refused.Missing => true, _ => ? }
+        assert try { let _ = muster.label_topic(h.ana, a, "Bad Key", "x")?; false } catch { muster.Refused.Invalid { .. } | muster.Refused.Missing => true, _ => ? }
+    }
+}
+
+test "naming an agent opens one thread for the topic, and later answers go back to it" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let h: Hall = hall()?
+        let a: i64 = muster.post_topic(h.ana, muster.NewTopic { channel: "dev", body: "@codex why is CI slow?" })?
+        let thread: i64 = thread_on(a)?
+        let t: muster.Thread = muster.thread_by_id(thread)?
+        assert t.agent == "codex" && t.owner_id == h.ana.member && t.status == "queued" && told(thread)?.contains("why is CI slow?")
+        let codex: muster.Voice = agent_in(thread)?
+        assert codex.hops == 0
+        let _ = muster.reply_topic(codex, a, "The cache misses. @ana shall I fix it?")?
+        assert muster.calling(h.ana.member, 9)?.len() == 1
+        let _ = muster.reply_topic(h.bo, a, "@codex please do")?
+        assert thread_on(a)? == thread && told(thread)?.contains("please do") && sql"SELECT count(*) FROM threads".scalar<i64>()? == 1
+        // Naming oneself does nothing.
+        let _ = muster.reply_topic(codex, a, "I am @codex")?
+        assert sql"SELECT count(*) FROM threads".scalar<i64>()? == 1
+    }
+}
+
+test "tasks run in the order they need each other, each with the results before it" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let h: Hall = hall()?
+        let ids: Vec<i64> = muster.add_tasks(h.ana, "work", [
+            muster.NewTask { key: "ship", body: "Ship it", needs: ["review"], whose: "ben" },
+            muster.NewTask { key: "fix", body: "Fix the cart", whose: "codex" },
+            muster.NewTask { key: "review", body: "Review the fix", needs: ["fix"], whose: "@codex" },
+        ])?
+        assert [state(i)? for i in ids] == ["waiting", "claimed", "waiting"]
+        let first: muster.Voice = agent_in(thread_on(ids[1])?)?
+        assert try { let _ = muster.settle_task(first, ids[2], .Complete, "x")?; false } catch { muster.Refused.Invalid { .. } | muster.Refused.Missing => true, _ => ? }
+        muster.settle_task(first, ids[1], .Complete, "An empty cart answers 400")?
+        assert [state(i)? for i in ids] == ["waiting", "completed", "claimed"]
+        let second: muster.Voice = agent_in(thread_on(ids[2])?)?
+        assert second.thread != first.thread && second.hops == 1 && told(second.thread)?.contains("An empty cart answers 400")
+        muster.settle_task(second, ids[2], .Complete, "")?
+        assert state(ids[0])? == "ready"
+        assert muster.calling(h.bo.member, 9)? == [muster.Calling { id: ids[0], why: "yours" }]
+        muster.settle_task(h.bo, ids[0], .Complete, "")?
+        assert muster.tasks("", "open")?.len() == 0 && muster.tasks("work", "all")?.len() == 3
+    }
+}
+
+test "a plan that makes no sense leaves nothing behind" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let h: Hall = hall()?
+        let plans: Vec<Vec<muster.NewTask>> = [
+            [muster.NewTask { key: "a", body: "A", needs: ["b"] }, muster.NewTask { key: "b", body: "B", needs: ["a"] }],
+            [muster.NewTask { body: "A", needs: ["99"] }],
+            [muster.NewTask { body: "A" }, muster.NewTask { body: "B", whose: "nobody" }],
+            [muster.NewTask { key: "a", body: "A" }, muster.NewTask { key: "a", body: "B" }],
+        ]
+        for plan in plans { assert try { let _ = muster.add_tasks(h.ana, "work", plan)?; false } catch { muster.Refused.Invalid { .. } => true, _ => ? } }
+        assert muster.tasks("", "all")?.len() == 0 && muster.topics(muster.Sieve {})?.len() == 0
+    }
+}
+
+test "a question holds a task until a person answers, and the answer reaches the agent that asked" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let h: Hall = hall()?
+        let id: i64 = muster.add_tasks(h.ana, "work", [muster.NewTask { body: "Migrate", whose: "codex" }])?[0]
+        let codex: muster.Voice = agent_in(thread_on(id)?)?
+        muster.settle_task(codex, id, .Blocked, "Keep the old table?")?
+        assert state(id)? == "blocked" && muster.calling(h.ana.member, 9)? == [muster.Calling { id, why: "blocked" }]
+        // Another agent's word is not a person's.
+        let _ = muster.reply_topic(muster.Voice { member: h.bo.member, agent: "laptop" }, id, "Keep it")?
+        assert state(id)? == "blocked"
+        let _ = muster.reply_topic(h.bo, id, "Drop it, @codex")?
+        assert state(id)? == "claimed" && told(codex.thread)?.contains("Drop it") && muster.calling(h.ana.member, 9)?.any({ c => c.why == "blocked" }) == false
+        assert sql"SELECT count(*) FROM events WHERE thread_id = ${codex.thread} AND kind = 'board'".scalar<i64>()? == 2
+    }
+}
+
+test "of those who want a task one gets it, and only their own member's unless told otherwise" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let h: Hall = hall()?
+        let ids: Vec<i64> = muster.add_tasks(h.ana, "work/web", [muster.NewTask { body: "One", labels: [muster.Label { key: "step", value: "fix" }] }, muster.NewTask { body: "Two" }])?
+        let laptop: muster.Voice = muster.Voice { member: h.ana.member, agent: "laptop" }
+        let other: muster.Voice = muster.Voice { member: h.bo.member, agent: "laptop" }
+        assert muster.claim_next(other, muster.Pool { channel: "work/" })? is .None
+        assert muster.claim_next(laptop, muster.Pool { channel: "work/", label: Option.Some(muster.Label { key: "step", value: "fix" }) })?.get()?.id == ids[0]
+        assert try { let _ = muster.claim_task(other, ids[0])?; false } catch { muster.Refused.Invalid { .. } | muster.Refused.Missing => true, _ => ? }
+        assert muster.claim_next(other, muster.Pool { channel: "work/", from: "ana" })?.get()?.id == ids[1]
+        assert muster.claim_next(other, muster.Pool { channel: "work/", from: "anyone" })? is .None
+        // Time runs out for an agent from outside, and then its word no longer counts.
+        let _ = sql"UPDATE tasks SET lease_ms = 5 WHERE id = ${ids[0]}".exec()?
+        assert try { let _ = muster.settle_task(laptop, ids[0], .Complete, "")?; false } catch { muster.Refused.Invalid { .. } | muster.Refused.Missing => true, _ => ? }
+        muster.claim_task(other, ids[0])?
+        assert muster.task(ids[0])?.get()?.holder_id == h.bo.member
+        let _ = sql"UPDATE tasks SET lease_ms = 5 WHERE id = ${ids[0]}".exec()?
+        muster.sweep_board()?
+        assert state(ids[0])? == "ready" && state(ids[1])? == "claimed"
+        assert try { let _ = muster.change_task(other, ids[0], .Cancel { why: "" })?; false } catch { muster.Refused.Invalid { .. } | muster.Refused.Missing => true, _ => ? }
+        muster.change_task(laptop, ids[0], .Cancel { why: "Not needed" })?
+        muster.change_task(h.bo, ids[0], .Reopen)?
+        assert state(ids[0])? == "ready"
+    }
+}
+
+test "an agent's turn ends: what it was given goes to a person, what it took goes back" {
+    provide { std.sys.Host, sql.sqlite.Memory, Script([says("All done, I think.")]), EchoHands, News } {
+        let h: Hall = hall()?
+        let ids: Vec<i64> = muster.add_tasks(h.ana, "work", [muster.NewTask { body: "Given", whose: "muster" }, muster.NewTask { body: "Taken" }])?
+        let thread: i64 = thread_on(ids[0])?
+        muster.claim_task(muster.Voice { member: h.ana.member, agent: "muster", thread }, ids[1])?
+        muster.work(muster.claim_turn()?.get()?)?
+        assert state(ids[0])? == "blocked" && muster.task(ids[0])?.get()?.note.contains("All done, I think.")
+        assert state(ids[1])? == "ready"
+        // The board has the news, so the inbox does not repeat it.
+        assert muster.roster(h.ana.member, 0)?.all({ c => !c.unread })
+    }
+}
+
+test "an agent that was called in and only spoke in its thread is heard on the board" {
+    provide { std.sys.Host, sql.sqlite.Memory, Script([says("It is the cache.")]), EchoHands, News } {
+        let h: Hall = hall()?
+        let a: i64 = muster.post_topic(h.ana, muster.NewTopic { channel: "dev", body: "@muster why is CI slow?" })?
+        muster.work(muster.claim_turn()?.get()?)?
+        let list: Vec<muster.Post> = muster.posts(a, 9)?
+        assert list.len() == 2 && list[1].body == "It is the cache." && list[1].agent == "muster" && list[1].thread_id == thread_on(a)?
+    }
+}
+
+test "a lead hands out work, sleeps, and wakes with the result" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let h: Hall = hall()?
+        let lead: i64 = sql"SELECT id FROM projects LIMIT 1".scalar<i64>()?
+        let thread: i64 = muster.open_thread(muster.Opening { project: lead, owner: h.ana.member, title: "", prompt: "Plan it", agent: "codex" })?
+        let boss: muster.Voice = agent_in(thread)?
+        let ids: Vec<i64> = muster.add_tasks(boss, "work", [muster.NewTask { body: "One", whose: "codex" }])?
+        assert muster.wait_for(boss, ids[0], true, 0)? is .None
+        let worker: muster.Voice = agent_in(thread_on(ids[0])?)?
+        assert worker.thread != thread && worker.hops == 1
+        let _ = muster.reply_topic(worker, ids[0], "Half way")?
+        assert told(thread)? == ""
+        muster.settle_task(worker, ids[0], .Complete, "It works")?
+        assert told(thread)?.contains("It works") && sql"SELECT count(*) FROM waits".scalar<i64>()? == 0
+        // What has happened already is said right away.
+        assert muster.wait_for(boss, ids[0], true, 0)?.get()?.contains("It works")
+        // Past the limit nothing starts without a person.
+        let tired: muster.Voice = muster.Voice { member: h.ana.member, agent: "codex", thread, hops: muster.BOARD_HOPS }
+        let last: i64 = muster.add_tasks(tired, "work", [muster.NewTask { body: "More", whose: "codex" }])?[0]
+        assert state(last)? == "blocked" && thread_on(last)? == 0
+        let _ = muster.reply_topic(h.ana, last, "Go on")?
+        assert state(last)? == "claimed"
+    }
+}
+
+test "a private thread can read the board and never write on it" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let h: Hall = hall()?
+        let a: i64 = muster.post_topic(h.bo, muster.NewTopic { channel: "dev", body: "Hello" })?
+        let project: i64 = sql"SELECT id FROM projects LIMIT 1".scalar<i64>()?
+        let thread: i64 = muster.open_thread(muster.Opening { project, owner: h.ana.member, title: "", prompt: "Secret", private: true, agent: "codex" })?
+        let v: muster.Voice = muster.Voice { member: h.ana.member, agent: "codex", thread }
+        assert muster.use_board(v, "board_read", "{\"topic\":$a}")?.answer.contains("Hello")
+        for (tool, input) in [("board_post", "{\"topic\":$a,\"text\":\"x\"}"), ("board_post", "{\"channel\":\"dev\",\"text\":\"x\"}"), ("board_react", "{\"post\":$a,\"emoji\":\"x\"}"), ("board_label", "{\"topic\":$a,\"set\":[\"a=b\"]}"), ("board_add_tasks", "{\"channel\":\"dev\",\"tasks\":[{\"text\":\"x\"}]}"), ("board_schedule", "{\"channel\":\"dev\",\"text\":\"x\",\"minutes\":1}"), ("board_change_task", "{\"task\":$a,\"action\":\"adopt\"}")] {
+            assert try { let _ = muster.use_board(v, tool, input)?; false } catch { muster.Refused.Invalid { .. } | muster.Refused.Missing => true, _ => ? }
+        }
+        assert muster.posts(a, 9)?.len() == 1 && muster.task(a)? is .None
+        // Nor can it be reached from there.
+        let _ = muster.reply_topic(h.bo, a, "@codex/$thread hello")?
+        assert told(thread)? == ""
+    }
+}
+
+test "a watched channel gets its agent for each new topic, and scheduled posts arrive once" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let h: Hall = hall()?
+        let _ = muster.watch_channel(h.bo.member, "errors/", "codex", "Find the cause")?
+        let a: i64 = muster.post_topic(h.ana, muster.NewTopic { channel: "errors/web", body: "500" })?
+        assert muster.thread_by_id(thread_on(a)?)?.owner_id == h.bo.member && told(thread_on(a)?)?.contains("Find the cause")
+        let b: i64 = muster.post_topic(h.ana, muster.NewTopic { channel: "errorsome", body: "500" })?
+        let c: i64 = muster.post_topic(muster.Voice { member: h.ana.member, agent: "codex" }, muster.NewTopic { channel: "errors/web", body: "mine" })?
+        assert thread_on(b)? == 0 && thread_on(c)? == 0
+        let _ = muster.post_later(h.ana, muster.Later { topic: b, body: "Ping", minutes: 1, every: 60 })?
+        muster.sweep_board()?
+        assert muster.posts(b, 9)?.len() == 1
+        let _ = sql"UPDATE timed_posts SET next_ms = next_ms - 100000000".exec()?
+        muster.sweep_board()?
+        muster.sweep_board()?
+        assert muster.posts(b, 9)?.len() == 2 && sql"SELECT next_ms FROM timed_posts".scalar<i64>()? > muster.now_ms()
+    }
+}
+
+test "an agent from outside gets the board by its member's key, and nothing else" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let h: Hall = hall()?
+        let v: muster.Voice = muster.Voice { member: h.ana.member, agent: "laptop" }
+        let (made, failed): (str, bool) = muster.use_open_tool(v, "board_post", "{\"channel\":\"#dev\",\"text\":\"Hi\"}")?
+        assert !failed && made.contains("Started topic")
+        assert muster.topics(muster.Sieve {})?[0].agent == "laptop"
+        for tool in ["search_log", "read_thread", "open_thread", "board_wait", "exec_command"] { assert muster.use_open_tool(v, tool, "{}")?.1 }
+        assert muster.use_open_tool(v, "board_post", "{\"text\":7}")?.1
+        let listed: str = muster.shared_tools(false)
+        assert listed.contains("board_wait") && !listed.contains("board_inbox") && muster.all_tools().contains("\"wrap_up\"")
+    }
+}

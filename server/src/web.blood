@@ -84,6 +84,7 @@ priv fn doing(c: Call) -> str {
         t if t == "nudge_thread" => "Writing to another thread",
         t if t == "open_thread" => "Opening a thread",
         t if t == "use_connector" => "Sending",
+        t if t.starts_with("board_") => "Using the board",
         _ => "Working",
     }
 }
@@ -114,6 +115,90 @@ priv fn thread_wire(me: Member, id: i64) -> muster.wire.Thread needs { sql.Db } 
         since_ms: match turn { .Some(u) => u.claimed_ms, .None => 0 },
         doing: match call { .Some(c) => doing(c), .None => under_way },
     }
+}
+
+priv fn task_wire(k: Task) -> muster.wire.Task needs { sql.Db } fails { sql.Error } {
+    muster.wire.Task {
+        state: k.state.clone(),
+        owner: k.owner.clone(),
+        for_agent: k.for_agent.clone(),
+        for_name: k.for_name.clone(),
+        holder: k.holder.clone(),
+        holder_agent: k.holder_agent.clone(),
+        thread: k.holder_thread,
+        note: k.note.clone(),
+        needs: [muster.wire.Need { id: n.id, title: one_line(n.body, 100), state: n.state.clone() } for n in needs_of(k.id)?],
+    }
+}
+
+/// `most` is how much of the first post to send.
+priv fn topic_wire(t: Topic, most: u64) -> muster.wire.Topic needs { sql.Db } fails { sql.Error } {
+    let task: Vec<muster.wire.Task> = []
+    if t.state.len() > 0 && muster.task(t.id)? is .Some(k) { task.push(task_wire(k)?) }
+    muster.wire.Topic {
+        id: t.id,
+        channel: t.channel.clone(),
+        who: t.who.clone(),
+        agent: t.agent.clone(),
+        body: clip(t.body, most),
+        at_ms: t.created_ms,
+        updated_ms: t.updated_ms,
+        replies: t.replies,
+        labels: [muster.wire.Label { key: l.key.clone(), value: l.value.clone() } for l in labels_of(t.id)?],
+        task,
+    }
+}
+
+priv fn open_topic_wire(me: Member, id: i64) -> muster.wire.OpenTopic needs { sql.Db } fails { sql.Error, Refused } {
+    let t: Topic = topic(id)?
+    let marks: Vec<Reaction> = reactions_of(t.id, me.id)?
+    let list: Vec<muster.wire.Post> = []
+    for p in posts(t.id, 300)? {
+        list.push(muster.wire.Post {
+            id: p.id,
+            who: p.who.clone(),
+            agent: p.agent.clone(),
+            thread: p.thread_id,
+            body: p.body.clone(),
+            at_ms: p.created_ms,
+            edited: p.edited_ms > 0,
+            removed: p.removed,
+            mine: p.member_id == me.id && !p.removed,
+            reactions: [muster.wire.Reaction { emoji: r.emoji.clone(), count: r.count, mine: r.mine } for r in marks if r.post_id == p.id],
+        })
+    }
+    let events: Vec<muster.wire.Entry> = []
+    let last: i64 = t.id
+    for e in topic_events(t.id)? {
+        if e.post_id > last { last = e.post_id }
+        if e.kind == "replied" { continue }
+        events.push(muster.wire.Entry { id: e.id, kind: e.kind.clone(), who: e.who.clone(), body: e.body.clone(), detail: e.agent.clone(), amount: last, at_ms: e.at_ms })
+    }
+    muster.wire.OpenTopic { topic: topic_wire(t, MAX_BODY)?, follows: follows_topic(me.id, t.id)?, posts: list, events }
+}
+
+priv fn board_wire(me: Member, channel: str, open: i64, only_tasks: bool) -> muster.wire.Board needs { sql.Db } fails { sql.Error, Refused } {
+    let list: Vec<muster.wire.Topic> = []
+    if open == 0 && only_tasks {
+        for state in ["open", "over"] { for k in tasks(channel, state, Option.None, if state == "open" { 200 } else { 40 })? { list.push(topic_wire(topic(k.id)?, 600)?) } }
+    }
+    if open == 0 && !only_tasks { for t in topics(Sieve { channel: channel.clone(), limit: 60 })? { list.push(topic_wire(t, 600)?) } }
+    muster.wire.Board {
+        topics: list,
+        open: if open == 0 { [] } else { try { [open_topic_wire(me, open)?] } catch { Refused.Missing => [], _ => ? } },
+        watches: [muster.wire.Watch { id: w.id, path: w.path.clone(), agent: w.agent.clone(), owner: w.owner.clone(), prompt: w.prompt.clone() } for w in watches()?],
+    }
+}
+
+priv fn board_items(me: Member) -> Vec<muster.wire.BoardItem> needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let out: Vec<muster.wire.BoardItem> = []
+    for c in calling(me.id, INBOX.to_i64())? {
+        let t: Topic = topic(c.id)?
+        let last: Vec<Post> = posts(t.id, 1)?
+        let p: Post = last[last.len() - 1]
+        out.push(muster.wire.BoardItem { why: c.why.clone(), topic: topic_wire(t, 600)?, word: clip(p.body, 600), who: p.who.clone(), agent: p.agent.clone() })
+    }
+    out
 }
 
 priv fn desk_wire(me: Member, open: i64, agents: [Agent]) -> muster.wire.Desk needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
@@ -154,6 +239,8 @@ priv fn desk_wire(me: Member, open: i64, agents: [Agent]) -> muster.wire.Desk ne
         schedules,
         thread,
         agents: [muster.wire.Agent { id: a.id.clone(), name: a.name.clone() } for a in agents],
+        channels: [muster.wire.Channel { id: h.id, path: h.path.clone(), project: h.project_id, topics: h.topics, unread: h.unread, follows: h.follows } for h in channels(me.id)?],
+        board: board_items(me)?,
     }
 }
 
@@ -173,6 +260,33 @@ priv enum Deed {
     AddProject { ask: muster.wire.NewProject },
     AddSchedule { ask: muster.wire.NewSchedule },
     MarkSchedule { schedule: i64, mark: str },
+    AddTopic { ask: muster.wire.NewTopic },
+    Reply { topic: i64, body: str },
+    MarkTopic { topic: i64, mark: str },
+    SnoozeTopic { topic: i64, minutes: i64 },
+    LabelTopic { topic: i64, ask: muster.wire.Label },
+    EditPost { post: i64, body: str },
+    React { post: i64, emoji: str },
+    MoveTask { task: i64, ask: muster.wire.TaskMove },
+    MarkChannel { channel: i64, mark: str },
+    AddWatch { ask: muster.wire.NewWatch },
+    DropWatch { watch: i64 },
+}
+
+/// Moves a task the way a person asked.
+priv fn move_task(v: Voice, id: i64, ask: muster.wire.TaskMove) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    match ask.action {
+        a if a == "claim" => claim_task(v, id)?,
+        a if a == "complete" => settle_task(v, id, .Complete, ask.text)?,
+        a if a == "fail" => settle_task(v, id, .Failed, ask.text)?,
+        a if a == "block" => settle_task(v, id, .Blocked, ask.text)?,
+        a if a == "release" => settle_task(v, id, .Release, ask.text)?,
+        a if a == "cancel" => change_task(v, id, .Cancel { why: ask.text.clone() })?,
+        a if a == "reopen" => change_task(v, id, .Reopen)?,
+        a if a == "assign" => change_task(v, id, .Give { whose: ask.whose.clone() })?,
+        a if a == "adopt" => adopt_task(v, id, ask.whose)?,
+        _ => fail Refused.Missing,
+    }
 }
 
 /// The agent asked for by `id`, or the usual one.
@@ -185,7 +299,22 @@ priv fn pick_agent(agents: [Agent], id: str) -> str fails { Refused } {
 
 /// Does one deed. Returns the id of what it made, or 0.
 priv fn carry_out(me: i64, deed: Deed, agents: [Agent]) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let v: Voice = Voice { member: me }
     match deed {
+        .AddTopic { ask } => {
+            if !ask.task { return post_topic(v, NewTopic { channel: ask.channel.clone(), body: ask.body.clone(), project: ask.project })? }
+            return add_tasks(v, ask.channel, [NewTask { body: ask.body.clone(), whose: ask.whose.clone() }], ask.project)?[0]
+        },
+        .Reply { topic, body } => return reply_topic(v, topic, body)?,
+        .MarkTopic { topic, mark } => mark_topic(me, topic, mark)?,
+        .SnoozeTopic { topic, minutes } => snooze_topic(me, topic, minutes)?,
+        .LabelTopic { topic, ask } => label_topic(v, topic, ask.key, ask.value)?,
+        .EditPost { post, body } => edit_post(v, post, body)?,
+        .React { post, emoji } => { let _ = react(v, post, emoji)? },
+        .MoveTask { task, ask } => move_task(v, task, ask)?,
+        .MarkChannel { channel, mark } => mark_channel(me, channel, mark)?,
+        .AddWatch { ask } => return watch_channel(me, ask.path, ask.agent, ask.prompt)?,
+        .DropWatch { watch } => unwatch(watch)?,
         .Open { ask } => return open_thread(Opening { project: ask.project, owner: me, title: "", prompt: ask.prompt.clone(), private: ask.private, agent: pick_agent(agents, ask.agent)? })?,
         .AddProject { ask } => return add_project(ask.slug.trim(), ask.name)?,
         .AddSchedule { ask } => return add_automation(me, ask.project, ask.title, ask.prompt, ask.every_min, if ask.first_ms > 0 { ask.first_ms } else { now_ms() }, pick_agent(agents, ask.agent)?)?,
@@ -304,6 +433,58 @@ pub layer Front(move agents: Vec<Agent>): muster.wire.Api needs { sql.Db, std.sy
 
     fn mark_schedule(id: i64, mark: str, pass: str) -> () fails { http.Answered } {
         let _ = act(pass, .MarkSchedule { schedule: id, mark: mark.clone() }, agents)?
+    }
+
+    fn board(pass: str, channel: str, topic: i64, tasks: bool) -> muster.wire.Board fails { http.Answered } {
+        let me: Member = reader(pass)?
+        try { board_wire(me, channel, topic, tasks)? } catch {
+            Refused.SignedOut | Refused.Missing | Refused.TooLate | Refused.Invalid { .. } => fail missing(),
+            e => fail trouble("board", "$e"),
+        }
+    }
+
+    fn add_topic(pass: str, ask: muster.wire.NewTopic) -> muster.wire.Made fails { http.Answered } {
+        muster.wire.Made { id: act(pass, .AddTopic { ask: ask.clone() }, agents)? }
+    }
+
+    fn reply(id: i64, pass: str, ask: muster.wire.Words) -> muster.wire.Made fails { http.Answered } {
+        muster.wire.Made { id: act(pass, .Reply { topic: id, body: ask.body.clone() }, agents)? }
+    }
+
+    fn mark_topic(id: i64, mark: str, pass: str) -> () fails { http.Answered } {
+        let _ = act(pass, .MarkTopic { topic: id, mark: mark.clone() }, agents)?
+    }
+
+    fn snooze_topic(id: i64, pass: str, ask: muster.wire.Snooze) -> () fails { http.Answered } {
+        let _ = act(pass, .SnoozeTopic { topic: id, minutes: ask.minutes }, agents)?
+    }
+
+    fn label_topic(id: i64, pass: str, ask: muster.wire.Label) -> () fails { http.Answered } {
+        let _ = act(pass, .LabelTopic { topic: id, ask: ask.clone() }, agents)?
+    }
+
+    fn edit_post(id: i64, pass: str, ask: muster.wire.Words) -> () fails { http.Answered } {
+        let _ = act(pass, .EditPost { post: id, body: ask.body.clone() }, agents)?
+    }
+
+    fn react(id: i64, pass: str, ask: muster.wire.Words) -> () fails { http.Answered } {
+        let _ = act(pass, .React { post: id, emoji: ask.body.clone() }, agents)?
+    }
+
+    fn move_task(id: i64, pass: str, ask: muster.wire.TaskMove) -> () fails { http.Answered } {
+        let _ = act(pass, .MoveTask { task: id, ask: ask.clone() }, agents)?
+    }
+
+    fn mark_channel(id: i64, mark: str, pass: str) -> () fails { http.Answered } {
+        let _ = act(pass, .MarkChannel { channel: id, mark: mark.clone() }, agents)?
+    }
+
+    fn add_watch(pass: str, ask: muster.wire.NewWatch) -> muster.wire.Made fails { http.Answered } {
+        muster.wire.Made { id: act(pass, .AddWatch { ask: ask.clone() }, agents)? }
+    }
+
+    fn drop_watch(id: i64, pass: str) -> () fails { http.Answered } {
+        let _ = act(pass, .DropWatch { watch: id }, agents)?
     }
 }
 

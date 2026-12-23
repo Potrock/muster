@@ -1,0 +1,521 @@
+/// The board's pages: a channel, a topic and the tasks.
+namespace muster.app
+
+pub fn channel_field() -> ui.Id { ui.key("window").child("body").child("side").child("rest").child("in").child("channels").child("name") }
+pub fn label_field() -> ui.Id { ui.key("window").child("body").child("main").child("topic").child("strip").child("in").child("labels").child("label") }
+pub fn watch_field() -> ui.Id { ui.key("window").child("body").child("main").child("board").child("list").child("column").child("watch").child("prompt") }
+
+const REACTIONS: [str; 4] = ["👍", "👀", "🎉", "❤️"]
+
+// ---- words ----
+
+/// What an agent is called, whether this server has it or it only came by.
+pub fn agent_called(s: State, id: str) -> str {
+    let name: str = s.agent_name(id)
+    if name.len() > 0 { return name }
+    if id.len() == 0 { return "" }
+    "${std.text.ascii_upper_str(first_char(id))}${id[first_char(id).len()..]}"
+}
+
+/// `Mira Okafor`, or `Codex for Mira Okafor`.
+pub fn voice(s: State, who: str, agent: str) -> str { if agent.len() == 0 { who.clone() } else { "${agent_called(s, agent)} for $who" } }
+
+/// The state of a task in a word.
+pub fn state_word(state: str) -> str {
+    match state {
+        w if w == "waiting" => "Waiting",
+        w if w == "ready" => "Ready",
+        w if w == "claimed" => "Working",
+        w if w == "blocked" => "Needs an answer",
+        w if w == "completed" => "Done",
+        w if w == "failed" => "Failed",
+        _ => "Canceled",
+    }
+}
+
+pub fn is_over(state: str) -> bool { state == "completed" || state == "failed" || state == "canceled" }
+
+/// Who has a task, or who it is for.
+pub fn whose_task(s: State, t: muster.wire.Task) -> str {
+    if t.state == "claimed" { return voice(s, t.holder, t.holder_agent) }
+    if t.for_agent.len() > 0 { "For ${agent_called(s, t.for_agent)}" } else if t.for_name.len() > 0 { "For ${t.for_name}" } else { "For anyone" }
+}
+
+/// What happened in a topic, as a sentence.
+pub fn happened(s: State, e: muster.wire.Entry) -> str {
+    let who: str = voice(s, e.who, e.detail)
+    let more: str = if e.body.len() > 0 { ": ${e.body}" } else { "" }
+    match e.kind {
+        k if k == "task" => "$who made this a task",
+        k if k == "ready" => "The task is ready",
+        k if k == "claimed" => "$who took the task",
+        k if k == "released" => "$who gave the task back$more",
+        k if k == "blocked" => "$who needs an answer$more",
+        k if k == "unblocked" => "$who let the task go on",
+        k if k == "completed" => "$who finished the task$more",
+        k if k == "failed" => "The task failed$more",
+        k if k == "canceled" => "$who canceled the task$more",
+        k if k == "reopened" => "$who opened the task again",
+        k if k == "assigned" => if e.body.len() > 0 { "$who gave the task to ${agent_called(s, e.body)}" } else { "$who left the task to anyone" },
+        k if k == "labeled" => "$who set ${e.body}",
+        k if k == "unlabeled" => "$who removed ${e.body}",
+        k if k == "removed" => "$who removed a post",
+        _ => e.body.clone(),
+    }
+}
+
+// ---- pieces ----
+
+priv fn state_ink(l: Look, state: str) -> ui.Color {
+    if state == "blocked" { l.amber } else if state == "claimed" { l.blue } else if state == "completed" { l.green } else if state == "failed" { l.red } else { l.soft }
+}
+
+fn state_mark(mut v: ui.View<Msg>, l: Look, state: str) {
+    v.row("mark", ui.Box { w: pt(14.0), h: pt(14.0), align: .Center, justify: .Center }) { mut v =>
+        if state == "claimed" { spinner(mut v, "g", 13.0, l.blue) }
+        else if state == "completed" { icon(mut v, "g", .Check, 14.0, l.green) }
+        else if state == "failed" { icon(mut v, "g", .Warn, 14.0, l.red) }
+        else if state == "canceled" { icon(mut v, "g", .Close, 13.0, l.faint) }
+        else if state == "blocked" { dot(mut v, "g", 8.0, l.amber_dot) }
+        else { v.rect("g", ui.Box { w: pt(10.0), h: pt(10.0), style: v.style(ui.Style { corners: .Circle, border_w: 1.5, border: .Some(if state == "ready" { l.soft } else { l.faint.with_alpha(0.5) }) }) }) }
+    }
+}
+
+/// Who wrote something: a face for a person, a square for an agent.
+fn author(mut v: ui.View<Msg>, l: Look, s: State, who: str, agent: str, size: f32) {
+    if agent.len() == 0 { face(mut v, l, "face", who, size); return }
+    let ink: ui.Color = shade(agent, l.dark)
+    v.row("face", ui.Box { w: pt(size), h: pt(size), align: .Center, justify: .Center, style: v.style(ui.Style { radius: size * 0.3, corners: .Squircle, bg: .Some(ink.with_alpha(if l.dark { 0.24 } else { 0.14 })) }) }) { mut v => icon(mut v, "g", .Bolt, size * 0.56, ink) }
+    v.decorative()
+}
+
+fn tag(mut v: ui.View<Msg>, l: Look, key: str, text: str, ink: ui.Color) {
+    v.row(key, ui.Box { w: .Hug, h: pt(20.0), align: .Center, style: v.style(ui.Style { radius: 6.0, corners: .Squircle, bg: .Some(l.tint(0.05)), pad: ui.Insets.xy(7.0, 0.0) }) }) { mut v => words(mut v, "t", text, 11.5, MEDIUM, ink) }
+}
+
+priv fn wide(mut v: ui.View<Msg>, text: str, size: f32, face: u8) -> f32 { std.f32.ceil(v.measure_text(text, ui.Font.sized(size, face))) + 1.0 }
+
+// ---- a channel ----
+
+fn board_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32) {
+    let col: f32 = column_width(w)
+    let one: bool = s.channel.len() > 0 && !s.channel.ends_with("/")
+    let here: Option<muster.wire.Channel> = s.channel_here()
+    v.col("board", ui.Box { w: pt(w), h: .Fill, style: panel }) { mut v =>
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            v.col("column", ui.Box { w: pt(w), gap: 14.0, pad: ui.Insets { left: (w - col) / 2.0, top: 44.0, bottom: 44.0 } }) { mut v =>
+                v.row("head", ui.Box { w: pt(col), align: .Center, gap: 4.0 }) { mut v =>
+                    v.col("t", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+                        line(mut v, "t", if s.channel.len() == 0 { "Board" } else { "#${s.channel}" }, 26.0, SEMIBOLD, l.text, col - 150.0)
+                        words(mut v, "sub", channel_line(s, here), 14.0, REGULAR, l.soft)
+                    }
+                    v.space()
+                    if here is .Some(c) {
+                        icon_button(mut v, l, "watch", "Agents that watch this channel", .Bolt, s.watch_form, .WatchForm(!s.watch_form))
+                        icon_button(mut v, l, "follow", if c.follows { "Stop following" } else { "Follow" }, .Bell, c.follows, .Act(.MarkChannel { channel: c.id, mark: if c.follows { "unfollow" } else { "follow" } }))
+                    }
+                }
+                if s.watch_form && one { watch_form(mut v, l, s, col) }
+                if one {
+                    composer(mut v, l, s, "card", if s.as_task { "What has to be done, and how will you know that it is?" } else { "Start a topic. Write @ and a name to call somebody in." }, col, 2, "Post") { mut v =>
+                        pill(mut v, l, "message", "Message", .Note, !s.as_task, .AsTask(false))
+                        pill(mut v, l, "task", "Task", .Tasks, s.as_task, .AsTask(true))
+                        if !s.as_task { callers(mut v, l, s) }
+                    }
+                    if s.as_task { givers(mut v, l, s, s.whose) { who => .Whose(who.clone()) } }
+                    if here is .None && s.desk.projects.len() > 0 {
+                        v.row("into", ui.Box { w: pt(col), align: .Center, gap: 6.0 }) { mut v =>
+                            words(mut v, "l", "Agents here work in", 13.0, REGULAR, l.faint)
+                            for p in s.desk.projects { option(mut v, l, "p${p.id}", p.name, p.id, s.into == p.id, .ChooseProject(p.id)) }
+                        }
+                    }
+                }
+                match s.board {
+                    .None => v.row("wait", ui.Box { w: pt(col), h: pt(80.0), align: .Center, justify: .Center }) { mut v => spinner(mut v, "spin", 20.0, l.faint) },
+                    .Some(b) => {
+                        for t in b.topics { topic_card(mut v, l, s, t, col, s.channel.len() == 0 || s.channel.ends_with("/")) }
+                        if b.topics.len() == 0 { plain(mut v, l, "none", if one { "Nothing here yet." } else { "People and agents talk here, and hand each other tasks. Add a channel in the sidebar to begin." }, 13.5, 20.0, l.faint, col) }
+                    },
+                }
+            }
+        }
+    }
+}
+
+priv fn channel_line(s: State, here: Option<muster.wire.Channel>) -> str {
+    if s.channel.len() == 0 { return "Everything your team and its agents talk about" }
+    let .Some(c) = here else { return if s.channel.ends_with("/") { "Every channel under ${s.channel}" } else { "A new channel. The first post makes it." } }
+    let where_to: str = project_name(s, c.project)
+    if where_to.len() == 0 { count(c.topics, "topic") } else { "${count(c.topics, "topic")}, agents work in $where_to" }
+}
+
+/// Buttons that write an agent's name into the message.
+fn callers(mut v: ui.View<Msg>, l: Look, s: State) {
+    for a in s.desk.agents { pill(mut v, l, "call${a.id}", "@${a.id}", .Bolt, false, .CallIn(a.id.clone())) }
+}
+
+/// Who a task is for.
+fn givers(mut v: ui.View<Msg>, l: Look, s: State, chosen: str, pick: |str| -> Msg from {}) {
+    v.row("givers", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        words(mut v, "l", "For", 13.0, REGULAR, l.faint)
+        option(mut v, l, "any", "Anyone", 0, chosen.len() == 0, pick(""))
+        option(mut v, l, "me", "Me", 0, chosen == s.desk.me.handle, pick(s.desk.me.handle))
+        for a in s.desk.agents { option(mut v, l, "a${a.id}", a.name, 0, chosen == a.id, pick(a.id)) }
+    }
+}
+
+fn watch_form(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.sunken), radius: 14.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), pad: ui.Insets.all(16.0) })
+    v.col("watch", ui.Box { w: pt(w), gap: 12.0, style: card }) { mut v =>
+        words(mut v, "t", "Agents that read every new topic here", 14.0, SEMIBOLD, l.text)
+        if s.board is .Some(b) {
+            for x in b.watches {
+                if x.path != s.channel && !(x.path.ends_with("/") && s.channel.starts_with(x.path)) { continue }
+                v.row("w${x.id}", ui.Box { w: pt(w - 32.0), align: .Center, gap: 9.0 }) { mut v =>
+                    author(mut v, l, s, x.owner, x.agent, 22.0)
+                    let name: str = agent_called(s, x.agent)
+                    words(mut v, "n", name, 13.0, MEDIUM, l.text)
+                    line(mut v, "p", x.prompt, 13.0, REGULAR, l.soft, w - 130.0 - wide(mut v, name, 13.0, MEDIUM))
+                    v.space()
+                    icon_button(mut v, l, "x", "Remove", .Close, false, .Act(.Unwatch { watch: x.id }))
+                }
+            }
+        }
+        if s.desk.agents.len() > 0 {
+            v.row("agent", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                let chosen: str = if s.agent.len() > 0 { s.agent.clone() } else { s.desk.agents[0].id.clone() }
+                for a in s.desk.agents { option(mut v, l, "a${a.id}", a.name, 0, chosen == a.id, .ChooseAgent(a.id.clone())) }
+            }
+            v.field("prompt", "What should it do with each one?", s.watch_prompt, ui.FieldSpec { h: pt(36.0), style: v.style(field_style(l, 14.0, 36.0, s.watch_prompt.len() == 0)) }) { move t => .Fill(.WatchPrompt, move t) }
+            v.on_key(.Enter, ui.Mods {}, .AddWatch)
+            v.row("do", ui.Box {}) { mut v => push_button(mut v, l, "add", "Add agent", "", .Primary, .AddWatch) }
+        }
+    }
+}
+
+fn topic_card(mut v: ui.View<Msg>, l: Look, s: State, t: muster.wire.Topic, w: f32, channel: bool) {
+    let inner: f32 = w - 36.0
+    let style: ui.Style = ui.Style { radius: 14.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), bg: .Some(l.raised), hover_bg: .Some(l.sunken), pad: ui.Insets.xy(18.0, 14.0) }
+    v.col("t${t.id}", ui.Box { w: pt(w), gap: 9.0, style: v.style(style) }) { mut v =>
+        v.on_click(.OpenTopic(t.id))
+        v.row("by", ui.Box { w: pt(inner), align: .Center, gap: 8.0 }) { mut v =>
+            author(mut v, l, s, t.who, t.agent, 22.0)
+            words(mut v, "n", voice(s, t.who, t.agent), 13.0, MEDIUM, l.text)
+            if channel { words(mut v, "c", "#${t.channel}", 12.5, REGULAR, l.soft) }
+            v.space()
+            words(mut v, "at", ago(s.now_ms, t.updated_ms), 12.0, REGULAR, l.faint)
+        }
+        if t.body.len() == 0 { words(mut v, "gone", "Removed", 14.0, REGULAR, l.faint) } else { let _ = preview(mut v, l, "body", t.body, 14.0, l.text, inner, 4) }
+        if t.replies > 0 || t.labels.len() > 0 || t.task.len() > 0 {
+            v.row("foot", ui.Box { w: pt(inner), align: .Center, gap: 8.0 }) { mut v =>
+                for k in t.task {
+                    state_mark(mut v, l, k.state)
+                    words(mut v, "s", state_word(k.state), 12.5, MEDIUM, state_ink(l, k.state))
+                    if !is_over(k.state) { words(mut v, "w", whose_task(s, k), 12.5, REGULAR, l.soft) }
+                }
+                for b in t.labels { tag(mut v, l, "l${b.key}", "${b.key}: ${b.value}", l.soft) }
+                v.space()
+                if t.replies > 0 { words(mut v, "r", if t.replies == 1 { "1 reply" } else { "${t.replies} replies" }, 12.5, REGULAR, l.faint) }
+            }
+        }
+    }
+}
+
+// ---- a topic ----
+
+fn topic_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32) {
+    let col: f32 = column_width(w)
+    v.col("topic", ui.Box { w: pt(w), h: .Fill, style: panel }) { mut v =>
+        let .Some(o) = s.topic_here() else {
+            v.row("wait", ui.Box { w: pt(w), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                if s.board is .Some(_) { words(mut v, "gone", "This topic is gone.", 14.0, REGULAR, l.faint) } else { spinner(mut v, "spin", 20.0, l.faint) }
+            }
+            return
+        }
+        let t: muster.wire.Topic = o.topic
+        v.row("head", ui.Box { w: pt(w), h: pt(60.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 14.0, right: 14.0 } }) { mut v =>
+            v.row("back", ui.Box { w: pt(30.0), h: pt(30.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 8.0, corners: .Squircle, hover_bg: .Some(l.tint(0.07)) }) }) { mut v =>
+                v.on_click(.Go(s.back))
+                icon(mut v, "g", .Back, 16.0, l.soft)
+            }
+            v.describe(0, "Back")
+            v.col("what", ui.Box { w: .Hug, gap: 2.0, pad: ui.Insets { left: 4.0 } }) { mut v =>
+                let title: str = first_line(t.body)
+                line(mut v, "t", if title.len() > 0 { title } else { "Removed" }, 15.0, SEMIBOLD, l.text, w - 210.0)
+                v.row("sub", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                    v.row("c", ui.Box { w: .Hug }) { mut v => v.on_click(.Channel(t.channel.clone())); words(mut v, "t", "#${t.channel}", 12.0, MEDIUM, l.soft) }
+                    words(mut v, "n", "topic ${t.id}, everyone can see it", 12.0, REGULAR, l.faint)
+                }
+            }
+            v.space()
+            icon_button(mut v, l, "follow", if o.follows { "Stop following" } else { "Follow" }, .Bell, o.follows, .Act(.Mark { topic: t.id, mark: if o.follows { "unfollow" } else { "follow" } }))
+            icon_button(mut v, l, "snooze", "Snooze", .Snooze, s.snoozing == -t.id, .SnoozeMenu(-t.id))
+            icon_button(mut v, l, "unread", "Mark as unread", .Inbox, false, .Act(.Mark { topic: t.id, mark: "unread" }))
+        }
+        v.rect("rule", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
+        v.row("strip", ui.Box { w: pt(w), justify: .Center, pad: ui.Insets { top: 14.0 } }) { mut v =>
+            v.col("in", ui.Box { w: pt(col), gap: 10.0 }) { mut v =>
+                for k in t.task { task_strip(mut v, l, s, t.id, k, col) }
+                label_row(mut v, l, s, t, col)
+            }
+        }
+        v.scroll("log${t.id}", ui.Box { h: .Fill }) { mut v =>
+            v.row("in", ui.Box { w: pt(w), justify: .Center, pad: ui.Insets { top: 20.0, bottom: 26.0 } }) { mut v =>
+                v.col("column", ui.Box { w: pt(col), gap: 18.0 }) { mut v =>
+                    let shown: u64 = 0
+                    for i in 0..o.posts.len() {
+                        post_view(mut v, l, s, o.posts[i], col)
+                        // What happened before the next post goes between the two.
+                        while shown < o.events.len() && (i + 1 == o.posts.len() || o.events[shown].amount < o.posts[i + 1].id) { event_line(mut v, l, s, o.events[shown], col); shown += 1 }
+                    }
+                }
+            }
+        }
+        v.row("dock", ui.Box { w: pt(w), justify: .Center, pad: ui.Insets { top: 6.0, bottom: 16.0 } }) { mut v =>
+            let asked: bool = t.task.any({ k => k.state == "blocked" })
+            composer(mut v, l, s, "card", if s.editing != 0 { "Change your post" } else if asked { "Answer, and the task goes on" } else { "Write a reply" }, col, 1, if s.editing != 0 { "Save" } else { "Post" }) { mut v =>
+                if s.editing != 0 { push_button(mut v, l, "stop", "Cancel", "", .Quiet, .Escape) } else { callers(mut v, l, s) }
+            }
+        }
+    }
+}
+
+fn task_strip(mut v: ui.View<Msg>, l: Look, s: State, id: i64, k: muster.wire.Task, w: f32) {
+    let asks: bool = k.state == "blocked"
+    let inner: f32 = w - 32.0
+    let card: ui.StyleId = v.style(ui.Style { bg: .Some(if asks { l.amber_wash } else { l.sunken }), radius: 13.0, corners: .Squircle, border_w: 1.0, border: .Some(if asks { l.amber.with_alpha(0.3) } else { l.line }), pad: ui.Insets.xy(16.0, 12.0) })
+    v.col("task", ui.Box { w: pt(w), gap: 9.0, style: card }) { mut v =>
+        v.row("top", ui.Box { w: pt(inner), h: pt(30.0), align: .Center, gap: 8.0 }) { mut v =>
+            state_mark(mut v, l, k.state)
+            words(mut v, "s", state_word(k.state), 13.5, SEMIBOLD, state_ink(l, k.state))
+            if !is_over(k.state) { words(mut v, "w", whose_task(s, k), 13.0, REGULAR, l.soft) }
+            if k.thread > 0 && s.card(k.thread) is .Some(_) { push_button(mut v, l, "thread", "Watch it work", "", .Quiet, .Open(k.thread)) }
+            v.space()
+            if is_over(k.state) { push_button(mut v, l, "again", "Reopen", "", .Plain, moved(id, "reopen")) }
+            else {
+                let mine: bool = k.state == "claimed" && k.holder == s.desk.me.name && k.holder_agent.len() == 0
+                if k.state == "ready" { push_button(mut v, l, "take", "Take it", "", .Plain, moved(id, "claim")) }
+                if asks { push_button(mut v, l, "go", "Let it go on", "", .Plain, moved(id, "reopen")) }
+                if mine { push_button(mut v, l, "done", "Mark as done", "", .Primary, moved(id, "complete")) }
+                push_button(mut v, l, "give", "Give to", "", .Quiet, .Assigning(!s.assigning))
+                push_button(mut v, l, "drop", "Cancel task", "", .Quiet, moved(id, "cancel"))
+            }
+        }
+        if s.assigning && !is_over(k.state) {
+            givers(mut v, l, s, if k.for_agent.len() > 0 { k.for_agent } else if k.for_name == s.desk.me.name { s.desk.me.handle } else if k.for_name.len() > 0 { k.for_name } else { "" }) { who => .Act(.Task { task: id, ask: muster.wire.TaskMove { action: "assign", whose: who.clone() } }) }
+        }
+        if k.note.len() > 0 { let _ = preview(mut v, l, "note", k.note, 13.5, l.text, inner, 6) }
+        for n in k.needs {
+            v.row("n${n.id}", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.on_click(.OpenTopic(n.id))
+                state_mark(mut v, l, n.state)
+                line(mut v, "t", if is_over(n.state) { "Built on “${n.title}”" } else { "Waits for “${n.title}”" }, 13.0, REGULAR, l.soft, inner - 30.0)
+            }
+        }
+    }
+}
+
+priv fn moved(id: i64, action: str) -> Msg { .Act(.Task { task: id, ask: muster.wire.TaskMove { action: action.clone() } }) }
+
+fn label_row(mut v: ui.View<Msg>, l: Look, s: State, t: muster.wire.Topic, w: f32) {
+    v.row("labels", ui.Box { w: pt(w), h: pt(26.0), align: .Center, gap: 6.0 }) { mut v =>
+        for b in t.labels {
+            v.row("l${b.key}", ui.Box { w: .Hug, h: pt(24.0), align: .Center, gap: 5.0, style: v.style(ui.Style { radius: 7.0, corners: .Squircle, bg: .Some(l.tint(0.05)), pad: ui.Insets { left: 9.0, right: 4.0 } }) }) { mut v =>
+                words(mut v, "k", b.key, 12.0, REGULAR, l.faint)
+                words(mut v, "v", b.value, 12.0, MEDIUM, l.text)
+                v.row("x", ui.Box { w: pt(18.0), h: pt(18.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, hover_bg: .Some(l.tint(0.1)) }) }) { mut v =>
+                    v.on_click(.Act(.Label { topic: t.id, key: b.key.clone(), value: "" }))
+                    icon(mut v, "g", .Close, 11.0, l.faint)
+                }
+                v.describe(0, "Remove ${b.key}")
+            }
+        }
+        if s.label_form {
+            v.field("label", "status=open", s.label_text, ui.FieldSpec { w: pt(180.0), h: pt(26.0), style: v.style(field_style(l, 12.5, 26.0, s.label_text.len() == 0)) }) { move x => .Fill(.LabelText, move x) }
+            v.on_key(.Enter, ui.Mods {}, .AddLabel)
+        } else { pill(mut v, l, "add", "Label", .Plus, false, .LabelForm(true)) }
+        if t.task.len() == 0 { pill(mut v, l, "adopt", "Make it a task", .Tasks, false, moved(t.id, "adopt")) }
+    }
+}
+
+fn post_view(mut v: ui.View<Msg>, l: Look, s: State, p: muster.wire.Post, w: f32) {
+    let inner: f32 = w - 40.0
+    v.row("p${p.id}", ui.Box { w: pt(w), gap: 12.0 }) { mut v =>
+        author(mut v, l, s, p.who, p.agent, 28.0)
+        v.col("said", ui.Box { w: pt(inner), gap: 6.0 }) { mut v =>
+            v.row("who", ui.Box { w: pt(inner), h: pt(24.0), align: .Center, gap: 7.0 }) { mut v =>
+                words(mut v, "n", voice(s, p.who, p.agent), 13.5, MEDIUM, l.text)
+                words(mut v, "at", "${ago(s.now_ms, p.at_ms)}${if p.edited && !p.removed { ", edited" } else { "" }}", 12.0, REGULAR, l.faint)
+                if p.thread > 0 && s.card(p.thread) is .Some(_) {
+                    v.row("thread", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v => v.on_click(.Open(p.thread)); words(mut v, "t", "Open thread", 12.0, MEDIUM, l.blue); icon(mut v, "g", .Arrow, 11.0, l.blue) }
+                }
+                v.space()
+                if !p.removed { icon_button(mut v, l, "more", "React or change", .More, s.post_menu == p.id, .PostMenu(p.id)) }
+            }
+            if p.removed { words(mut v, "gone", "This post was removed.", 14.0, REGULAR, l.faint) } else { markdown(mut v, l, "t", p.body, 14.5, l.text, inner) }
+            if s.post_menu == p.id && !p.removed {
+                v.row("menu", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    for r in REACTIONS { push_button(mut v, l, "r$r", r, "", .Plain, .Act(.React { post: p.id, emoji: r.clone() })) }
+                    push_button(mut v, l, "copy", "Copy", "", .Quiet, .CopyText(p.body.clone()))
+                    // An agent's own words are only changed by the agent, or taken back.
+                    if p.mine && p.agent.len() == 0 { push_button(mut v, l, "edit", "Edit", "", .Quiet, .EditPost(p.id, p.body.clone())) }
+                    if p.mine { push_button(mut v, l, "drop", "Remove", "", .Quiet, .Act(.Edit { post: p.id, body: "" })) }
+                }
+            }
+            if p.reactions.len() > 0 {
+                v.row("marks", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                    for r in p.reactions {
+                        v.row("r${r.emoji}", ui.Box { w: .Hug, h: pt(26.0), align: .Center, gap: 6.0, style: v.style(ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(if r.mine { l.blue.with_alpha(0.5) } else { l.line }), bg: .Some(if r.mine { l.blue_wash } else { l.raised }), pad: ui.Insets.xy(9.0, 0.0) }) }) { mut v =>
+                            v.on_click(.Act(.React { post: p.id, emoji: r.emoji.clone() }))
+                            words(mut v, "e", r.emoji, 13.0, REGULAR, l.text)
+                            words(mut v, "n", "${r.count}", 12.0, MEDIUM, if r.mine { l.blue } else { l.soft })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn event_line(mut v: ui.View<Msg>, l: Look, s: State, e: muster.wire.Entry, w: f32) {
+    let glyph: Glyph = if e.kind == "completed" { .Check } else if e.kind == "failed" || e.kind == "trouble" || e.kind == "blocked" { .Warn } else if e.kind == "labeled" || e.kind == "unlabeled" { .Hash } else if e.kind == "removed" || e.kind == "canceled" { .Close } else { .Tasks }
+    let ink: ui.Color = if e.kind == "completed" { l.green } else if e.kind == "failed" || e.kind == "trouble" { l.red } else if e.kind == "blocked" { l.amber } else { l.soft }
+    v.row("v${e.id}", ui.Box { w: pt(w), gap: 12.0 }) { mut v =>
+        v.row("g", ui.Box { w: pt(28.0), h: pt(20.0), align: .Center, justify: .Center }) { mut v => icon(mut v, "g", glyph, 14.0, ink) }
+        plain(mut v, l, "t", happened(s, e), 13.0, 20.0, l.soft, w - 100.0)
+        v.space()
+        v.row("at", ui.Box { w: .Hug, h: pt(20.0), align: .Center }) { mut v => words(mut v, "t", ago(s.now_ms, e.at_ms), 12.0, REGULAR, l.faint) }
+    }
+}
+
+// ---- tasks ----
+
+const GROUPS: [(str, str); 5] = [("blocked", "Needs an answer"), ("claimed", "Working"), ("ready", "Ready to take"), ("waiting", "Waiting for other tasks"), ("over", "Finished")]
+
+fn tasks_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32) {
+    let col: f32 = column_width(w)
+    let one: bool = s.channel.len() > 0 && !s.channel.ends_with("/")
+    v.col("tasks", ui.Box { w: pt(w), h: .Fill, style: panel }) { mut v =>
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            v.col("column", ui.Box { w: pt(w), gap: 18.0, pad: ui.Insets { left: (w - col) / 2.0, top: 44.0, bottom: 44.0 } }) { mut v =>
+                v.col("head", ui.Box { gap: 5.0 }) { mut v =>
+                    line(mut v, "t", if s.channel.len() == 0 { "Tasks" } else { "Tasks in #${s.channel}" }, 26.0, SEMIBOLD, l.text, col)
+                    words(mut v, "sub", if one { "A task given to an agent starts right away." } else { "Choose a channel in the sidebar to add one." }, 14.0, REGULAR, l.soft)
+                }
+                if one {
+                    composer(mut v, l, s, "card", "What has to be done, and how will you know that it is?", col, 2, "Add task") { mut v => words(mut v, "n", "", 12.0, REGULAR, l.faint) }
+                    givers(mut v, l, s, s.whose) { who => .Whose(who.clone()) }
+                }
+                let .Some(b) = s.board else {
+                    v.row("wait", ui.Box { w: pt(col), h: pt(80.0), align: .Center, justify: .Center }) { mut v => spinner(mut v, "spin", 20.0, l.faint) }
+                    return
+                }
+                for (state, name) in GROUPS {
+                    let group: Vec<muster.wire.Topic> = [t.clone() for t in b.topics if t.task.len() > 0 && (t.task[0].state == state || (state == "over" && is_over(t.task[0].state)))]
+                    if group.len() == 0 { continue }
+                    v.col("g$state", ui.Box { w: pt(col), gap: 6.0 }) { mut v =>
+                        v.row("h", ui.Box { h: pt(24.0), align: .Center, gap: 7.0 }) { mut v =>
+                            words(mut v, "t", name, 13.0, SEMIBOLD, l.text)
+                            words(mut v, "n", "${group.len()}", 13.0, REGULAR, l.faint)
+                        }
+                        for t in group { task_row(mut v, l, s, t, col) }
+                    }
+                }
+                if b.topics.len() == 0 { words(mut v, "none", "There are no tasks yet.", 13.5, REGULAR, l.faint) }
+            }
+        }
+    }
+}
+
+fn task_row(mut v: ui.View<Msg>, l: Look, s: State, t: muster.wire.Topic, w: f32) {
+    let k: muster.wire.Task = t.task[0]
+    let over: bool = is_over(k.state)
+    let style: ui.Style = ui.Style { radius: 12.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), bg: .Some(l.raised), hover_bg: .Some(l.sunken), pad: ui.Insets.xy(14.0, 10.0) }
+    v.row("t${t.id}", ui.Box { w: pt(w), align: .Center, gap: 11.0, style: v.style(style) }) { mut v =>
+        v.on_click(.OpenTopic(t.id))
+        state_mark(mut v, l, k.state)
+        v.col("what", ui.Box { w: pt(w - 100.0), gap: 3.0 }) { mut v =>
+            line(mut v, "t", first_line(t.body), 14.0, MEDIUM, if over { l.soft } else { l.text }, w - 100.0)
+            let open: i64 = 0
+            for n in k.needs { if n.state != "completed" { open += 1 } }
+            let who: str = if k.state == "waiting" { "${whose_task(s, k)}, after ${count(open, "other task")}" } else if over { k.owner.clone() } else { whose_task(s, k) }
+            let more: str = if k.note.len() > 0 { ". ${first_line(k.note)}" } else { "" }
+            line(mut v, "s", "${if s.channel.len() == 0 { "#${t.channel}, " } else { "" }}$who$more", 12.5, REGULAR, if k.state == "blocked" { l.amber } else { l.soft }, w - 100.0)
+        }
+        v.space()
+        words(mut v, "at", ago(s.now_ms, t.updated_ms), 12.0, REGULAR, l.faint)
+    }
+}
+
+// ---- elsewhere in the app ----
+
+/// The board's channels in the sidebar, in place of the threads.
+fn channel_list(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    v.col("channels", ui.Box { gap: 1.0 }) { mut v =>
+        v.row("head", ui.Box { h: pt(24.0), align: .Center, pad: ui.Insets { left: 9.0 } }) { mut v =>
+            words(mut v, "t", "Channels", 12.0, MEDIUM, l.faint)
+            v.space()
+            v.row("add", ui.Box { w: pt(24.0), h: pt(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(l.tint(0.07)) }) }) { mut v =>
+                v.on_click(.ChannelForm(!s.channel_form))
+                icon(mut v, "g", if s.channel_form { .Close } else { .Plus }, 13.0, l.faint)
+            }
+            v.describe(0, "Add a channel")
+        }
+        if s.channel_form {
+            v.field("name", "web/errors", s.channel_name, ui.FieldSpec { h: pt(30.0), style: v.style(field_style(l, 13.0, 30.0, s.channel_name.len() == 0)) }) { move t => .Fill(.ChannelName, move t) }
+            v.on_key(.Enter, ui.Mods {}, .AddChannel)
+        }
+        channel_row(mut v, l, s, "", "All channels", false, w)
+        for c in s.desk.channels { channel_row(mut v, l, s, c.path, c.path, c.unread, w) }
+        if s.channel.len() > 0 && s.channel_here() is .None { channel_row(mut v, l, s, s.channel, s.channel, false, w) }
+    }
+}
+
+fn channel_row(mut v: ui.View<Msg>, l: Look, s: State, path: str, name: str, unread: bool, w: f32) {
+    let on: bool = s.channel == path && s.page != .Topic
+    v.row("c$path", ui.Box { h: pt(28.0), align: .Center, gap: 9.0, style: v.style(ui.Style { radius: 7.0, corners: .Squircle, pad: ui.Insets.xy(9.0, 0.0), bg: if on { .Some(l.tint(0.08)) } else { .None }, hover_bg: .Some(l.tint(if on { 0.08 } else { 0.045 })) }) }) { mut v =>
+        v.on_click(.Channel(path.clone()))
+        icon(mut v, "g", if path.len() == 0 { .Board } else { .Hash }, 13.0, l.faint)
+        line(mut v, "t", name, 13.0, if unread || on { MEDIUM } else { REGULAR }, if unread || on { l.text } else { l.soft }, w - 66.0)
+        v.space()
+        if unread { dot(mut v, "dot", 7.0, l.blue) }
+    }
+}
+
+/// What waits for this member on the board, under the threads that do.
+fn board_calls(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    if s.desk.board.len() == 0 { return }
+    v.row("board-head", ui.Box { h: pt(30.0), align: .End, pad: ui.Insets { top: 8.0 } }) { mut v => words(mut v, "t", "On the board", 13.0, SEMIBOLD, l.text) }
+    for b in s.desk.board {
+        let style: ui.Style = ui.Style { radius: 13.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), pad: ui.Insets.xy(16.0, 10.0), hover_bg: .Some(l.sunken) }
+        v.row("b${b.topic.id}", ui.Box { w: pt(w), align: .Center, gap: 12.0, style: v.style(style) }) { mut v =>
+            v.on_click(.OpenTopic(b.topic.id))
+            dot(mut v, "dot", 8.0, if b.why == "news" { l.blue } else { l.amber_dot })
+            v.col("what", ui.Box { w: pt(w - 100.0), gap: 3.0 }) { mut v =>
+                line(mut v, "t", first_line(b.topic.body), 14.0, MEDIUM, l.text, w - 100.0)
+                let question: str = if b.why == "blocked" && b.topic.task.len() > 0 { first_line(b.topic.task[0].note) } else { "" }
+                line(mut v, "w", if question.len() > 0 { question } else if b.why == "yours" { "This task is yours" } else { "${voice(s, b.who, b.agent)}: ${first_line(b.word)}" }, 13.0, REGULAR, l.soft, w - 100.0)
+            }
+            v.space()
+            words(mut v, "at", ago(s.now_ms, b.topic.updated_ms), 12.0, REGULAR, l.faint)
+        }
+    }
+}
+
+/// What the board told an agent, in that agent's thread.
+fn from_board(mut v: ui.View<Msg>, l: Look, s: State, e: muster.wire.Entry, w: f32) {
+    let shown: bool = s.unfolded.contains(e.id)
+    let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.sunken), radius: 13.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), pad: ui.Insets.xy(14.0, 11.0) })
+    v.col("e${e.id}", ui.Box { w: pt(w), gap: 8.0, style: card }) { mut v =>
+        v.row("t", ui.Box { w: pt(w - 28.0), align: .Center, gap: 8.0 }) { mut v =>
+            icon(mut v, "g", .Board, 14.0, l.soft)
+            words(mut v, "t", "From the board", 13.0, MEDIUM, l.text)
+            words(mut v, "c", e.detail, 13.0, REGULAR, l.soft)
+            words(mut v, "at", ago(s.now_ms, e.at_ms), 12.0, REGULAR, l.faint)
+            v.space()
+            push_button(mut v, l, "fold", if shown { "Show less" } else { "Show all" }, "", .Quiet, .Unfold(e.id))
+            push_button(mut v, l, "open", "Open topic", "", .Plain, .OpenTopic(e.amount))
+        }
+        if shown { plain(mut v, l, "b", e.body, 13.5, 20.0, l.soft, w - 28.0) } else { line(mut v, "b", e.body.replace("\n", " "), 13.5, REGULAR, l.soft, w - 28.0) }
+    }
+}

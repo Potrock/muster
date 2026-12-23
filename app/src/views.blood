@@ -15,6 +15,9 @@ pub fn composer_id(page: Page) -> ui.Id {
         .New => main.child("new").child("form").child("card").child("composer"),
         .Schedules => main.child("schedules").child("form").child("card").child("composer"),
         .Inbox => main.child("inbox").child("list").child("column").child("picked").child("reply").child("composer"),
+        .Board => main.child("board").child("list").child("column").child("card").child("composer"),
+        .Tasks => main.child("tasks").child("list").child("column").child("card").child("composer"),
+        .Topic => main.child("topic").child("dock").child("card").child("composer"),
         _ => main.child("thread").child("dock").child("card").child("composer"),
     }
 }
@@ -57,6 +60,9 @@ fn pages(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32, h: f
         .New => new_thread(mut v, l, s, panel, w),
         .Search => search(mut v, l, s, panel, w),
         .Schedules => schedules(mut v, l, s, panel, w),
+        .Board => board_page(mut v, l, s, panel, w),
+        .Topic => topic_page(mut v, l, s, panel, w),
+        .Tasks => tasks_page(mut v, l, s, panel, w),
         .SignIn => {},
     }
 }
@@ -70,6 +76,8 @@ fn shortcuts(mut v: ui.View<Msg>, s: State) {
     v.key(letter("1"), cmd, .Go(.Inbox))
     v.key(letter("2"), cmd, .Go(.Search))
     v.key(letter("3"), cmd, .Go(.Schedules))
+    v.key(letter("4"), cmd, .Go(.Board))
+    v.key(letter("5"), cmd, .Go(.Tasks))
     v.key(.Escape, ui.Mods {}, .Escape)
     if !s.keys_are_free() || s.snoozing != 0 { return }
     let none: ui.Mods = ui.Mods {}
@@ -107,13 +115,16 @@ fn sidebar(mut v: ui.View<Msg>, l: Look, s: State, h: f32) {
             icon_button(mut v, l, "new", "New thread", .Compose, false, .Go(.New))
         }
         v.col("places", ui.Box { gap: 1.0 }) { mut v =>
-            let waiting: u64 = s.waiting().len()
+            let waiting: u64 = s.calls()
             place(mut v, l, "inbox", "Inbox", .Inbox, s.page == .Inbox, waiting, .Go(.Inbox))
             place(mut v, l, "search", "Search", .Search, s.page == .Search, 0, .Go(.Search))
             place(mut v, l, "schedules", "Schedules", .Clock, s.page == .Schedules, 0, .Go(.Schedules))
+            place(mut v, l, "board", "Board", .Board, s.page == .Board || (s.page == .Topic && s.back != .Tasks), 0, .Go(.Board))
+            place(mut v, l, "tasks", "Tasks", .Tasks, s.page == .Tasks || (s.page == .Topic && s.back == .Tasks), 0, .Go(.Tasks))
         }
         v.scroll("rest", ui.Box { h: .Fill }) { mut v =>
             v.col("in", ui.Box { pad: ui.Insets { top: 18.0, bottom: 12.0 }, gap: 18.0 }) { mut v =>
+                if s.on_board() { channel_list(mut v, l, s, inner); return }
                 projects(mut v, l, s, inner)
                 v.col("threads", ui.Box { gap: 14.0 }) { mut v =>
                     v.row("scope", ui.Box { h: pt(28.0), align: .Center, style: v.style(ui.Style { bg: .Some(l.tint(0.05)), radius: 8.0, corners: .Squircle, pad: ui.Insets.all(2.0) }) }) { mut v =>
@@ -349,21 +360,23 @@ const SNOOZES: [(str, i64); 4] = [("For an hour", 60), ("For 3 hours", 180), ("U
 
 /// Floats over the window. The number beside each choice picks it.
 fn snooze_menu(mut v: ui.View<Msg>, l: Look, s: State) {
-    let .Some(c) = s.card(s.snoozing) else { return }
+    // A topic counts down from zero.
+    let (title, snoozed): (str, bool) = if s.snoozing < 0 { (if s.topic_here() is .Some(o) { first_line(o.topic.body) } else { "" }, false) } else { match s.card(s.snoozing) { .Some(c) => (c.title.clone(), c.snoozed), .None => return } }
+    let id: i64 = s.snoozing
     v.col("snooze", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: SIDE_W, top: 150.0 }, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, if l.dark { 0.4 } else { 0.12 })), fade_enter: true }) }) { mut v =>
         v.on_click(.SnoozeMenu(0))
         // While this is up, only what is inside it hears the keyboard.
-        for i in 0..SNOOZES.len() { v.key(letter("${i + 1}"), ui.Mods {}, .Snooze(c.id, SNOOZES[i].1)) }
-        if c.snoozed { v.key(letter("${SNOOZES.len() + 1}"), ui.Mods {}, .Snooze(c.id, 0)) }
+        for i in 0..SNOOZES.len() { v.key(letter("${i + 1}"), ui.Mods {}, .Snooze(id, SNOOZES[i].1)) }
+        if snoozed { v.key(letter("${SNOOZES.len() + 1}"), ui.Mods {}, .Snooze(id, 0)) }
         v.key(.Escape, ui.Mods {}, .Escape)
         let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.raised), border_w: 1.0, border: .Some(l.line), radius: 16.0, corners: .Squircle, pad: ui.Insets.all(8.0), shadow_blur: 50.0, shadow_dy: 18.0, shadow_alpha: 0.25 })
         v.col("card", ui.Box { w: pt(320.0), gap: 1.0, style: card }) { mut v =>
             v.col("t", ui.Box { gap: 3.0, pad: ui.Insets { left: 10.0, top: 8.0, bottom: 10.0 } }) { mut v =>
                 words(mut v, "t", "Snooze", 15.0, SEMIBOLD, l.text)
-                line(mut v, "c", c.title, 12.5, REGULAR, l.faint, 280.0)
+                line(mut v, "c", title, 12.5, REGULAR, l.faint, 280.0)
             }
-            for i in 0..SNOOZES.len() { menu_row(mut v, l, "m$i", SNOOZES[i].0, "${i + 1}", .Snooze(c.id, SNOOZES[i].1)) }
-            if c.snoozed { menu_row(mut v, l, "wake", "Bring back now", "${SNOOZES.len() + 1}", .Snooze(c.id, 0)) }
+            for i in 0..SNOOZES.len() { menu_row(mut v, l, "m$i", SNOOZES[i].0, "${i + 1}", .Snooze(id, SNOOZES[i].1)) }
+            if snoozed { menu_row(mut v, l, "wake", "Bring back now", "${SNOOZES.len() + 1}", .Snooze(id, 0)) }
         }
     }
 }

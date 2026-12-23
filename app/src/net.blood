@@ -10,13 +10,37 @@ pub enum Job {
     SignOut,
     /// The thread on screen, or 0. The desk that comes back includes it.
     Look { thread: i64 },
+    /// The page of the board on screen, or nothing.
+    See { view: Option<View> },
     Find { text: str },
     Do { deed: Deed },
     /// Reads whether the Mac is in dark mode.
     Appearance,
 }
 
+/// A page of the board: one topic, or a list of topics or tasks in `channel`, or in all of them.
+@derive(Eq, Show)
+pub struct View { pub channel: str = "", pub topic: i64 = 0, pub tasks: bool = false }
+
+/// What can be done on the board.
+pub enum Move {
+    Post { ask: muster.wire.NewTopic },
+    Reply { topic: i64, body: str },
+    /// An empty body removes the post.
+    Edit { post: i64, body: str },
+    React { post: i64, emoji: str },
+    Mark { topic: i64, mark: str },
+    Snooze { topic: i64, minutes: i64 },
+    /// An empty value takes the label off.
+    Label { topic: i64, key: str, value: str },
+    Task { task: i64, ask: muster.wire.TaskMove },
+    MarkChannel { channel: i64, mark: str },
+    Watch { ask: muster.wire.NewWatch },
+    Unwatch { watch: i64 },
+}
+
 pub enum Deed {
+    Board { what: Move },
     Open { ask: muster.wire.NewThread },
     Say { thread: i64, ask: muster.wire.Say },
     Step { thread: i64, ask: muster.wire.TakeStep },
@@ -35,6 +59,7 @@ pub enum News {
     SignedIn { address: str, token: str },
     SignedOut { why: str },
     Fresh { desk: muster.wire.Desk },
+    Seen { view: View, board: muster.wire.Board },
     Opened { thread: i64 },
     Found { text: str, found: Vec<muster.wire.Found> },
     /// The server turned the last deed down, or could not be reached to do it.
@@ -47,7 +72,7 @@ const DEFAULT_ADDRESS: str = "http://127.0.0.1:4242"
 const BEAT_NS: u64 = 1_000_000_000
 
 /// Who we are to the server. An empty token means signed out.
-struct Line { address: str, token: str = "", looking: i64 = 0, beat: i64 = -1, offline: bool = false }
+struct Line { address: str, token: str = "", looking: i64 = 0, view: Option<View> = Option.None, beat: i64 = -1, offline: bool = false }
 
 priv fn Line.api(l: Line) -> muster.wire.Api.Client { muster.wire.Api.Client { base: l.address.clone() } }
 priv fn Line.pass(l: Line) -> str { "Bearer ${l.token}" }
@@ -77,6 +102,19 @@ priv fn perform(l: Line, deed: Deed) -> i64 needs { http.Call } fails { http.Cli
     let api: muster.wire.Api.Client = l.api()
     let pass: str = l.pass()
     match deed {
+        .Board { what } => match what {
+            .Post { ask } => { let _ = api.add_topic(pass, ask)? },
+            .Reply { topic, body } => { let _ = api.reply(topic, pass, muster.wire.Words { body: body.clone() })? },
+            .Edit { post, body } => api.edit_post(post, pass, muster.wire.Words { body: body.clone() })?,
+            .React { post, emoji } => api.react(post, pass, muster.wire.Words { body: emoji.clone() })?,
+            .Mark { topic, mark } => api.mark_topic(topic, mark, pass)?,
+            .Snooze { topic, minutes } => api.snooze_topic(topic, pass, muster.wire.Snooze { minutes })?,
+            .Label { topic, key, value } => api.label_topic(topic, pass, muster.wire.Label { key: key.clone(), value: value.clone() })?,
+            .Task { task, ask } => api.move_task(task, pass, ask)?,
+            .MarkChannel { channel, mark } => api.mark_channel(channel, mark, pass)?,
+            .Watch { ask } => { let _ = api.add_watch(pass, ask)? },
+            .Unwatch { watch } => api.drop_watch(watch, pass)?,
+        },
         .Open { ask } => return api.open(pass, ask)?.id,
         .Say { thread, ask } => api.say(thread, pass, ask)?,
         .Step { thread, ask } => api.step(thread, pass, ask)?,
@@ -100,6 +138,7 @@ priv fn refresh(mut l: Line, anyway: bool) -> Vec<News> needs { http.Call } {
         l.beat = desk.beat
         let out: Vec<News> = back_online(mut l)
         out.push(.Fresh { desk })
+        if l.view is .Some(view) { out.push(.Seen { view: view.clone(), board: api.board(l.pass(), view.channel, view.topic, view.tasks)? }) }
         out
     } catch {
         e => {
@@ -151,6 +190,7 @@ priv fn handle(mut l: Line, job: Job) -> Vec<News> needs { http.Call, std.sys.Pr
             [.Stranger { address: l.address.clone() }]
         },
         .Look { thread } => { l.looking = thread; refresh(mut l, true) },
+        .See { view } => { l.view = view.clone(); refresh(mut l, true) },
         .Find { text } => {
             let got: muster.wire.Results = l.api().search(l.pass(), text) catch { _ => return [] }
             [.Found { text: text.clone(), found: got.found.clone() }]

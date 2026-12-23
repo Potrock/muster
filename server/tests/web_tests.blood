@@ -89,3 +89,50 @@ test "a refusal says why in words the app can show" {
         assert early == 409
     }
 }
+
+test "the board works over the API: a task is handed out, asked about, answered and finished" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front([muster.built_in(), muster.Agent { id: "codex", name: "Codex", program: "/bin/codex", tongue: .Codex, sign_in: "" }]), muster.wire.Api.App, http.Call.Loopback } {
+        let c: Crew = crew()?
+        muster.enlist([muster.built_in(), muster.Agent { id: "codex", name: "Codex", program: "/bin/codex", tongue: .Codex, sign_in: "" }])?
+        let ana: str = pass_for("ana")?
+        let ben: str = pass_for("ben")?
+        let talk: i64 = api().add_topic(ana, muster.wire.NewTopic { channel: "web/errors", body: "The page is slow", project: c.project })?.id
+        let reply: i64 = api().reply(talk, ben, muster.wire.Words { body: "@ana since when?" })?.id
+        let desk: muster.wire.Desk = api().desk(ana, 0)?
+        assert desk.channels[0].path == "web/errors" && desk.channels[0].project == c.project && desk.channels[0].topics == 1
+        assert desk.board.len() == 1 && desk.board[0].why == "news" && desk.board[0].word == "@ana since when?" && desk.board[0].who == "Ben Achebe"
+        api().mark_topic(talk, "read", ana)?
+        assert api().desk(ana, 0)?.board.len() == 0
+        api().react(reply, ana, muster.wire.Words { body: "👍" })?
+        api().label_topic(talk, ana, muster.wire.Label { key: "status", value: "open" })?
+        let page: muster.wire.OpenTopic = api().board(ben, "", talk, false)?.open[0]
+        assert page.posts[1].mine && !page.posts[0].mine && page.posts[1].reactions[0].count == 1 && !page.posts[1].reactions[0].mine
+        assert page.topic.labels[0].value == "open" && page.topic.replies == 1
+
+        // A task for a person.
+        let task: i64 = api().add_topic(ana, muster.wire.NewTopic { channel: "web/errors", body: "Find the cause", task: true, whose: "ben" })?.id
+        assert api().desk(ben, 0)?.board.any({ b => b.topic.id == task && b.why == "yours" })
+        assert [t.id for t in api().board(ana, "web/", 0, true)?.topics] == [task]
+        api().move_task(task, ben, muster.wire.TaskMove { action: "claim" })?
+        assert try { api().move_task(task, ana, muster.wire.TaskMove { action: "claim" })?; false } catch { e => refusal(e).0 == 400 && refusal(e).1.contains("Ben") }
+        api().move_task(task, ben, muster.wire.TaskMove { action: "block", text: "May I turn the cache off?" })?
+        let asked: muster.wire.BoardItem = api().desk(ana, 0)?.board[0].clone()
+        assert asked.why == "blocked" && asked.topic.task[0].note == "May I turn the cache off?"
+        let _ = api().reply(task, ana, muster.wire.Words { body: "Yes" })?
+        assert api().board(ana, "", task, false)?.open[0].topic.task[0].state == "ready"
+        api().move_task(task, ben, muster.wire.TaskMove { action: "claim" })?
+        api().move_task(task, ben, muster.wire.TaskMove { action: "complete", text: "It was the cache" })?
+        assert api().board(ana, "", task, false)?.open[0].topic.task[0].state == "completed"
+        assert try { api().move_task(task, ana, muster.wire.TaskMove { action: "complete" })?; false } catch { e => refusal(e).0 == 400 }
+
+        // An agent that watches, and one that is not here.
+        let watch: i64 = api().add_watch(ana, muster.wire.NewWatch { path: "web/errors", agent: "codex", prompt: "Look into it" })?.id
+        assert api().board(ben, "web/errors", 0, false)?.watches[0].prompt == "Look into it"
+        api().drop_watch(watch, ana)?
+        assert api().board(ben, "web/errors", 0, false)?.watches.len() == 0
+        assert try { let _ = api().add_watch(ana, muster.wire.NewWatch { path: "web/errors", agent: "nobody", prompt: "Look" })?; false } catch { e => refusal(e).0 >= 400 && refusal(e).1.len() > 0 }
+        assert try { api().edit_post(talk, ben, muster.wire.Words { body: "Mine now" })?; false } catch { e => refusal(e).0 >= 400 }
+        assert try { let _ = api().board("Bearer nothing", "", 0, false)?; false } catch { e => refusal(e).0 == 401 }
+        assert try { let _ = api().add_topic("", muster.wire.NewTopic { channel: "web", body: "Hi" })?; false } catch { e => refusal(e).0 == 401 }
+    }
+}

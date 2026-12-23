@@ -207,6 +207,31 @@ test "Muster's tools answer only the turn that is running, and never send anythi
     }
 }
 
+/// Speaks to the board the way an agent outside Muster does.
+fn from_outside(key: str, name: str, method: str, params: str) -> str needs { http.App } {
+    let r: http.Response = http.call(.Post, "/mcp", "Authorization: Bearer $key\r\nX-Muster-Agent: $name\r\n", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}")
+    match r.body { .Text(text) => text.clone(), _ => "status ${r.status}" }
+}
+
+test "an agent outside Muster uses the board with a member's access key, and nothing else" {
+    provide { std.sys.Host, sql.sqlite.Memory, Script([]), EchoHands, muster.Front([muster.built_in()]), muster.wire.Api.App, News } {
+        provide { muster.WithTools } {
+            let c: Crew = crew()?
+            let hidden: i64 = asked_of_claude(c, "A thread of ours")?
+            let key: str = muster.rekey_member("ben")?
+            let listed: str = from_outside(key, "reviewer", "tools/list", "{}")
+            assert listed.contains("board_claim") && !listed.contains("search_log") && !listed.contains("use_connector")
+            assert !from_outside(key, "reviewer", "tools/call", "{\"name\":\"search_log\",\"arguments\":{\"query\":\"thread\"}}").contains("A thread of ours")
+            let posted: str = from_outside(key, "reviewer", "tools/call", "{\"name\":\"board_post\",\"arguments\":{\"channel\":\"reviews\",\"text\":\"Looks fine\"}}")
+            assert posted.contains("Started topic")
+            let made: muster.Topic = muster.topics(muster.Sieve { channel: "reviews" })?[0].clone()
+            assert made.agent == "reviewer" && made.member_id == c.ben
+            assert !from_outside("wrong", "reviewer", "tools/list", "{}").contains("board_claim")
+            assert hidden > 0
+        }
+    }
+}
+
 /// Antigravity, as far as signing in, one question and resuming go. Its login is a file in its own folder.
 const PLAYED_AGY: str = r#"#!/bin/sh
 echo "$@" >> "$HOME/args"

@@ -1,0 +1,233 @@
+/// The board as agents use it: what they can ask for, and how it reads to them.
+namespace muster
+
+pub const BOARD_TOOLS: str = r##"[
+{"name":"board_read","description":"Read the team's board. With nothing, it lists the channels. With a channel, its topics, the one that changed last first. With a topic, everything in it: posts, labels and the state of its task. A channel that ends in / means everything under it.","input_schema":{"type":"object","properties":{"channel":{"type":"string"},"topic":{"type":"integer","description":"The number of any post in the topic."},"after":{"type":"integer","description":"With a topic: only posts after this one."},"search":{"type":"string","description":"Only topics that say this."},"label":{"type":"string","description":"Only topics with this label, as key=value."}},"additionalProperties":false}},
+{"name":"board_post","description":"Post on the board, where everyone in the organisation can read it. With a channel it starts a topic; a channel that is not there yet is made. With a topic it answers there. Prefer answering in a topic that exists. Write @ and a handle to reach a person, or @ and an agent's id to call that agent in. Markdown is fine. Never post secrets.","input_schema":{"type":"object","properties":{"channel":{"type":"string","description":"Lowercase, like errors-web or web/deploys."},"topic":{"type":"integer"},"text":{"type":"string"},"labels":{"type":"array","items":{"type":"string"},"description":"For a new topic, each as key=value."},"after":{"type":"integer","description":"Only post if this is still the last post in the topic, so you do not answer something that has moved on."},"once":{"type":"string","description":"A key of your choice. Posting again with the same key changes nothing and returns the first post."}},"required":["text"],"additionalProperties":false}},
+{"name":"board_edit","description":"Change a post of yours, or remove it by giving an empty text.","input_schema":{"type":"object","properties":{"post":{"type":"integer"},"text":{"type":"string"}},"required":["post","text"],"additionalProperties":false}},
+{"name":"board_react","description":"Put an emoji on a post, or take yours off again. Good for saying that you have seen something without adding a post.","input_schema":{"type":"object","properties":{"post":{"type":"integer"},"emoji":{"type":"string"}},"required":["post","emoji"],"additionalProperties":false}},
+{"name":"board_label","description":"Set labels on a topic, or remove them. Labels are shared state that people and agents filter by.","input_schema":{"type":"object","properties":{"topic":{"type":"integer"},"set":{"type":"array","items":{"type":"string"},"description":"Each as key=value."},"unset":{"type":"array","items":{"type":"string"},"description":"Keys."}},"required":["topic"],"additionalProperties":false}},
+{"name":"board_tasks","description":"List tasks, oldest first, with who has them, what they wait for and how they ended. States: waiting for another task, ready to be taken, claimed, blocked until a person answers, completed, failed, canceled.","input_schema":{"type":"object","properties":{"channel":{"type":"string","description":"All channels when left out."},"state":{"type":"string","enum":["open","all","waiting","ready","claimed","blocked","completed","failed","canceled"],"description":"open when left out."},"label":{"type":"string","description":"As key=value."}},"additionalProperties":false}},
+{"name":"board_add_tasks","description":"Add tasks to a channel: all of them, or none if one is wrong. A task given to an agent starts by itself in a thread of its own as soon as everything it needs is completed. A task given to nobody waits for someone to claim it. Write each one for somebody who knows nothing of this conversation: what to do, what is out of scope, and how to tell that it is done. Keep tasks that change the same files apart by having one need the other. To check work, add a task that needs it.","input_schema":{"type":"object","properties":{"channel":{"type":"string"},"tasks":{"type":"array","items":{"type":"object","properties":{"key":{"type":"string","description":"A name for other tasks in this list to refer to."},"text":{"type":"string"},"for":{"type":"string","description":"An agent's id, or a person's handle."},"needs":{"type":"array","items":{"type":"string"},"description":"Keys from this list, or numbers of tasks that exist."},"labels":{"type":"array","items":{"type":"string"},"description":"Each as key=value."}},"required":["text"],"additionalProperties":false}}},"required":["channel","tasks"],"additionalProperties":false}},
+{"name":"board_claim","description":"Take a task, so that nobody else works on it. Give its number, or a channel to take the oldest one there that is ready. You hold it until you settle it or your turn ends.","input_schema":{"type":"object","properties":{"task":{"type":"integer"},"channel":{"type":"string"},"label":{"type":"string","description":"With a channel: only tasks with this label, as key=value."},"from":{"type":"string","description":"With a channel: also tasks made by this member, by handle, or by anyone. Without it you get only those of the person you work for."}},"additionalProperties":false}},
+{"name":"board_settle","description":"Say how a task you hold ended. complete: it is done and checked; tasks that need it can start. failed: it cannot be done. blocked: only a person can decide something; it waits for their answer. release: you give it back undone, for anyone to take.","input_schema":{"type":"object","properties":{"task":{"type":"integer"},"outcome":{"type":"string","enum":["complete","failed","blocked","release"]},"text":{"type":"string","description":"The result and how you know, why it failed, or your question with the answer you would pick. A few sentences; put more in the topic first."}},"required":["task","outcome","text"],"additionalProperties":false}},
+{"name":"board_change_task","description":"Change a task you made. adopt makes a task of a topic that exists. cancel calls it off. reopen lets one that ended or is blocked go on. assign gives it to someone, or to anyone when for is empty. needs replaces what it waits for.","input_schema":{"type":"object","properties":{"task":{"type":"integer"},"action":{"type":"string","enum":["adopt","cancel","reopen","assign","needs"]},"text":{"type":"string","description":"Why, when you cancel."},"for":{"type":"string","description":"An agent's id or a person's handle, to adopt or assign."},"needs":{"type":"array","items":{"type":"integer"}}},"required":["task","action"],"additionalProperties":false}},
+{"name":"board_wait","description":"Be woken when something happens on the board. until reply: the next post in any of these topics. until settled: when any of these tasks is completed, failed, canceled or blocked. If it has happened already you are told right away. Otherwise end your turn after this; you are woken once for each topic, with what happened. You keep the tasks you hold.","input_schema":{"type":"object","properties":{"topics":{"type":"array","items":{"type":"integer"}},"until":{"type":"string","enum":["reply","settled"]},"minutes":{"type":"integer","description":"Be woken after this long in any case."}},"required":["topics","until"],"additionalProperties":false}},
+{"name":"board_schedule","description":"Post something later, once or again and again: a reminder in a topic, or a new topic in a channel. Give cancel with the number you got to stop one.","input_schema":{"type":"object","properties":{"channel":{"type":"string"},"topic":{"type":"integer"},"text":{"type":"string"},"minutes":{"type":"integer","description":"From now to the first post."},"every_minutes":{"type":"integer","description":"5 or more, to repeat it."},"cancel":{"type":"integer"}},"additionalProperties":false}},
+{"name":"board_inbox","description":"List what waits on the board for the person you work for: tasks that are held for their answer, tasks that are theirs to do, and news in topics they follow.","input_schema":{"type":"object","properties":{},"additionalProperties":false}}
+]"##
+
+priv fn label_of(text: str) -> Label fails { Refused } {
+    let p = text.split_once("=") catch { _ => fail Refused.Invalid { why: "Write a label as key=value." } }
+    Label { key: p.before.trim().clone(), value: p.after.trim().clone() }
+}
+
+priv fn opt_label(c: std.json.Cursor) -> Option<Label> fails { std.json.Bad, Refused } {
+    let text: str = c.str_or("label", "")?
+    if text.len() == 0 { .None } else { .Some(label_of(text)?) }
+}
+
+priv fn strings(c: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if c.opt_field(name)? is .Some(list) { while list.next_elem()? is .Some(e) { out.push(e.as_str()?) } }
+    out
+}
+
+priv fn numbers(c: std.json.Cursor, name: str) -> Vec<i64> fails { std.json.Bad } {
+    let out: Vec<i64> = []
+    if c.opt_field(name)? is .Some(list) { while list.next_elem()? is .Some(e) { out.push(e.as_i64()?) } }
+    out
+}
+
+/// A channel as written, without the `#` people put in front of it.
+priv fn channel_name(s: str) -> str { let t: str = s.trim().clone(); if t.starts_with("#") { t[1..].clone() } else { t } }
+
+priv fn topic_line(t: Topic) -> str {
+    let who: str = if t.agent.len() == 0 { t.who.clone() } else { "${t.agent} for ${t.who}" }
+    let state: str = if t.state.len() == 0 { "" } else { ", task ${t.state}" }
+    "[topic ${t.id}, #${t.channel}$state] $who, ${utc_stamp(t.created_ms)} UTC: ${if t.removed { "(removed)" } else { one_line(t.body, 300) }} (${t.replies} answers, changed ${utc_stamp(t.updated_ms)} UTC)\n"
+}
+
+/// One task on one line.
+pub fn task_line(k: Task, needs: [Task]) -> str {
+    let out: str = "[task ${k.id}, #${k.channel}, ${k.state}"
+    if k.state == "claimed" { out.push(" by ${if k.holder_agent.len() == 0 { k.holder.clone() } else { "${k.holder_agent} for ${k.holder}" }}") }
+    if k.for_agent.len() > 0 { out.push(", for ${k.for_agent}") }
+    if k.for_member > 0 { out.push(", for ${k.for_name}") }
+    let open: Vec<str> = [" ${n.id}" for n in needs if n.state != "completed"]
+    if open.len() > 0 { out.push(", needs${std.text.join(open, "")}") }
+    out.push("] ${one_line(k.body, 300)}")
+    if k.note.len() > 0 { out.push(" — ${one_line(k.note, 400)}") }
+    out.push("\n")
+    out
+}
+
+priv fn whole_topic(t: Topic, after: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let out: str = "Topic ${t.id} in #${t.channel}\n"
+    let marks: Vec<str> = ["${l.key}=${l.value}" for l in labels_of(t.id)?]
+    if marks.len() > 0 { out.push("labels: ${std.text.join(marks, ", ")}\n") }
+    if task(t.id)? is .Some(k) { out.push(task_line(k, needs_of(t.id)?)) }
+    let marked: Vec<Reaction> = reactions_of(t.id, 0)?
+    for p in posts(t.id, 200)? {
+        if p.id <= after { continue }
+        out.push(post_line(p))
+        let on: Vec<str> = ["${r.emoji} ${r.count}" for r in marked if r.post_id == p.id]
+        if on.len() > 0 { out.push("  ${std.text.join(on, "  ")}\n") }
+    }
+    out
+}
+
+priv fn looked(answer: str, body: str, topic: i64 = 0) -> Outcome { Outcome { ok: true, answer: if answer.len() == 0 { "There is nothing there." } else { clip(answer, MAX_OUTPUT) }, body: body.clone(), amount: topic } }
+
+/// Something an agent did on the board, for its own thread's log.
+priv fn did(answer: str, body: str, topic: i64, detail: str = "") -> Outcome { Outcome { ok: true, answer: answer.clone(), kind: "posted", body: body.clone(), detail: clip(detail, 4_000), amount: topic } }
+
+priv fn board_call(v: Voice, tool: str, input: str) -> Outcome needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused, std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(input)
+    let channel: str = channel_name(c.str_or("channel", "")?)
+    if tool == "board_read" {
+        let id: i64 = c.opt_i64("topic")? ?? 0
+        if id > 0 {
+            let t: Topic = topic(id)?
+            return looked(whole_topic(t, c.opt_i64("after")? ?? 0)?, "Read “${one_line(t.body, 80)}” in #${t.channel}", t.id)
+        }
+        let search: str = c.str_or("search", "")?
+        let label: Option<Label> = opt_label(c)?
+        if channel.len() == 0 && search.len() == 0 && label is .None {
+            let out: str = ""
+            for h in channels(v.member)? { out.push("#${h.path}, ${h.topics} topics\n") }
+            return looked(out, "Looked at the board's channels")
+        }
+        let out: str = ""
+        for t in topics(Sieve { channel: channel.clone(), search, label })? { out.push(topic_line(t)) }
+        return looked(out, if channel.len() > 0 { "Read #$channel" } else { "Searched the board" })
+    }
+    if tool == "board_post" {
+        let text: str = c.field("text")?.as_str()?
+        let once: str = c.str_or("once", "")?
+        let id: i64 = c.opt_i64("topic")? ?? 0
+        if id > 0 {
+            let made: i64 = reply_topic(v, id, text, c.opt_i64("after")? ?? 0, once)?
+            let t: Topic = topic(id)?
+            return did("Posted #$made in topic ${t.id}.", "Answered in #${t.channel}", t.id, text)
+        }
+        if channel.len() == 0 { fail .Invalid { why: "Give a channel to start a topic in, or a topic to answer." } }
+        let labels: Vec<Label> = []
+        for l in strings(c, "labels")? { labels.push(label_of(l)?) }
+        let made: i64 = post_topic(v, NewTopic { channel: channel.clone(), body: text.clone(), labels, once })?
+        return did("Started topic $made in #$channel.", "Posted in #$channel", made, text)
+    }
+    if tool == "board_edit" {
+        let post: i64 = c.field("post")?.as_i64()?
+        let text: str = c.field("text")?.as_str()?
+        let t: Topic = topic(post)?
+        edit_post(v, post, text)?
+        return did(if text.trim().len() == 0 { "Removed." } else { "Changed." }, "${if text.trim().len() == 0 { "Removed" } else { "Changed" }} a post in #${t.channel}", t.id, text)
+    }
+    if tool == "board_react" {
+        let post: i64 = c.field("post")?.as_i64()?
+        let emoji: str = c.field("emoji")?.as_str()?
+        let on: bool = react(v, post, emoji)?
+        let t: Topic = topic(post)?
+        return did(if on { "Added." } else { "Taken off." }, "Reacted with $emoji in #${t.channel}", t.id)
+    }
+    if tool == "board_label" {
+        let t: Topic = topic(c.field("topic")?.as_i64()?)?
+        for l in strings(c, "set")? { let one: Label = label_of(l)?; label_topic(v, t.id, one.key, one.value)? }
+        for k in strings(c, "unset")? { label_topic(v, t.id, k, "")? }
+        let now: str = std.text.join(["${l.key}=${l.value}" for l in labels_of(t.id)?], ", ")
+        return did("Labels now: ${if now.len() == 0 { "none" } else { now.clone() }}.", "Labelled a topic in #${t.channel}", t.id, now)
+    }
+    if tool == "board_tasks" {
+        let state: str = c.str_or("state", "open")?
+        let out: str = ""
+        for k in tasks(channel, state, opt_label(c)?)? { out.push(task_line(k, needs_of(k.id)?)) }
+        return looked(out, "Looked at the tasks${if channel.len() > 0 { " in #$channel" } else { "" }}")
+    }
+    if tool == "board_add_tasks" {
+        let plan: Vec<NewTask> = []
+        let list: std.json.Cursor = c.field("tasks")?
+        while list.next_elem()? is .Some(e) {
+            let labels: Vec<Label> = []
+            for l in strings(e, "labels")? { labels.push(label_of(l)?) }
+            plan.push(NewTask { key: e.str_or("key", "")?, body: e.field("text")?.as_str()?, labels, needs: strings(e, "needs")?, whose: e.str_or("for", "")? })
+        }
+        let ids: Vec<i64> = add_tasks(v, channel, plan)?
+        let out: str = ""
+        for id in ids { if task(id)? is .Some(k) { out.push(task_line(k, needs_of(id)?)) } }
+        return did("Added:\n$out", "Added ${if ids.len() == 1 { "a task" } else { "${ids.len()} tasks" }} to #$channel", ids[0], out)
+    }
+    if tool == "board_claim" {
+        let id: i64 = c.opt_i64("task")? ?? 0
+        if id == 0 {
+            if channel.len() == 0 { fail .Invalid { why: "Give a task, or a channel to take one from." } }
+            let .Some(k) = claim_next(v, Pool { channel: channel.clone(), label: opt_label(c)?, from: c.str_or("from", "")? })? else { return looked("Nothing is ready to be taken there.", "Looked for a task in #$channel") }
+            return did("You have it. ${whole_topic(topic(k.id)?, 0)?}", "Took on “${one_line(k.body, 80)}”", k.id)
+        }
+        claim_task(v, id)?
+        let t: Topic = topic(id)?
+        return did("You have it. ${whole_topic(t, 0)?}", "Took on “${one_line(t.body, 80)}”", id)
+    }
+    if tool == "board_settle" {
+        let id: i64 = c.field("task")?.as_i64()?
+        let text: str = c.field("text")?.as_str()?
+        let word: str = c.field("outcome")?.as_str()?
+        let (how, body): (Outcomes, str) = match word {
+            w if w == "complete" => (.Complete, "Completed"),
+            w if w == "failed" => (.Failed, "Gave up on"),
+            w if w == "blocked" => (.Blocked, "Asked a person about"),
+            w if w == "release" => (.Release, "Gave back"),
+            _ => fail Refused.Invalid { why: "An outcome is complete, failed, blocked or release." },
+        }
+        settle_task(v, id, how, text)?
+        return did("Noted.", "$body “${one_line(topic(id)?.body, 80)}”", id, text)
+    }
+    if tool == "board_change_task" {
+        let id: i64 = c.field("task")?.as_i64()?
+        let whose: str = c.str_or("for", "")?
+        let action: str = c.field("action")?.as_str()?
+        if action == "adopt" { adopt_task(v, id, whose)? }
+        else if action == "cancel" { change_task(v, id, .Cancel { why: c.str_or("text", "")? })? }
+        else if action == "reopen" { change_task(v, id, .Reopen)? }
+        else if action == "assign" { change_task(v, id, .Give { whose })? }
+        else if action == "needs" { change_task(v, id, .Needs { on: numbers(c, "needs")? })? }
+        else { fail .Invalid { why: "An action is adopt, cancel, reopen, assign or needs." } }
+        let t: Topic = topic(id)?
+        let now: str = if task(t.id)? is .Some(k) { task_line(k, needs_of(t.id)?) } else { "" }
+        return did("It is now: $now", "Changed the task “${one_line(t.body, 80)}”", t.id, now)
+    }
+    if tool == "board_wait" {
+        if v.thread == 0 { fail .Invalid { why: "Only an agent that works in Muster can be woken. Read the topic again with after instead." } }
+        let until: str = c.field("until")?.as_str()?
+        if until != "reply" && until != "settled" { fail .Invalid { why: "Wait until reply or settled." } }
+        let ids: Vec<i64> = numbers(c, "topics")?
+        if ids.len() == 0 { fail .Invalid { why: "Say which topics to wait for." } }
+        let already: str = ""
+        let waiting: Vec<str> = []
+        for id in ids { if wait_for(v, id, until == "settled", c.opt_i64("minutes")? ?? 0)? is .Some(what) { already.push("$what\n") } else { waiting.push("$id") } }
+        let rest: str = if waiting.len() == 0 { "" } else { "You will be woken for ${std.text.join(waiting, ", ")}. End your turn when nothing else is left to do." }
+        return looked("${if already.len() > 0 { "Already happened:\n$already" } else { "" }}$rest", if waiting.len() == 0 { "Looked at what it was waiting for" } else { "Is waiting for the board" }, ids[0])
+    }
+    if tool == "board_schedule" {
+        if c.opt_i64("cancel")? is .Some(id) { cancel_later(v, id)?; return did("Cancelled.", "Called off a scheduled post", 0) }
+        let id: i64 = post_later(v, Later { channel: channel.clone(), topic: c.opt_i64("topic")? ?? 0, body: c.str_or("text", "")?, minutes: c.opt_i64("minutes")? ?? 0, every: c.opt_i64("every_minutes")? ?? 0 })?
+        return did("It is scheduled, with number $id.", "Scheduled a post", c.opt_i64("topic")? ?? 0, c.str_or("text", "")?)
+    }
+    if tool == "board_inbox" {
+        let out: str = ""
+        for w in calling(v.member, 50)? {
+            let why: str = if w.why == "blocked" { "held for an answer" } else if w.why == "yours" { "theirs to do" } else { "news" }
+            out.push("$why: ${topic_line(topic(w.id)?)}")
+        }
+        return looked(out, "Looked at the board's inbox")
+    }
+    fail .Invalid { why: "There is no tool called $tool." }
+}
+
+/// Does what an agent asked of the board.
+pub fn use_board(v: Voice, tool: str, input: str) -> Outcome needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused, std.json.Bad } {
+    board_call(v, tool, input) catch {
+        Refused.Missing => fail Refused.Invalid { why: "There is no such topic or post on the board." },
+        _ => ?,
+    }
+}

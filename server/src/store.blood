@@ -133,6 +133,11 @@ pub fn members() -> Vec<Member> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, handle, name FROM members ORDER BY handle".query_as<Member>()?
 }
 
+pub fn member_by_key(key: str) -> Option<Member> needs { sql.Db } fails { sql.Error } {
+    let hashed: str = key_hash(key)
+    sql"SELECT id, handle, name FROM members WHERE key_hash = $hashed".query_opt<Member>()?
+}
+
 pub fn member_by_handle(handle: str) -> Option<Member> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, handle, name FROM members WHERE handle = $handle".query_opt<Member>()?
 }
@@ -292,6 +297,9 @@ pub struct Opening {
     pub hops: i64 = 0,
     /// Set when a schedule opened it.
     pub automation: i64 = 0,
+    /// Set when it is work from the board: the topic, and its channel in `detail`.
+    pub topic: i64 = 0,
+    pub detail: str = "",
 }
 
 pub fn open_thread_in(tx: sql.Tx, o: Opening) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
@@ -304,13 +312,14 @@ pub fn open_thread_in(tx: sql.Tx, o: Opening) -> i64 needs { sql.Db, std.sys.Clo
     let at: i64 = now_ms()
     let id: i64 = tx.scalar<i64>(sql"INSERT INTO threads(project_id, owner_id, title, audience, agent, created_ms, updated_ms) VALUES(${o.project}, ${o.owner}, $title, $audience, ${o.agent}, $at, $at) RETURNING id")?
     follow(tx, id, o.owner)?
-    let machine: bool = o.from_thread > 0 || o.automation > 0
+    let machine: bool = o.from_thread > 0 || o.automation > 0 || o.topic > 0
     let _ = record(tx, Note {
         thread: id,
-        kind: if o.from_thread > 0 { "nudge" } else if o.automation > 0 { "scheduled" } else { "message" },
+        kind: if o.topic > 0 { "board" } else if o.from_thread > 0 { "nudge" } else if o.automation > 0 { "scheduled" } else { "message" },
         body: prompt,
         member: if machine { 0 } else { o.owner },
-        amount: o.from_thread,
+        amount: if o.topic > 0 { o.topic } else { o.from_thread },
+        detail: o.detail.clone(),
     })?
     wake(tx, id, o.hops)?
     id

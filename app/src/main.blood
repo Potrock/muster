@@ -13,7 +13,7 @@ const NEWS: u64 = 0x5001
 pub enum Win { Main }
 
 pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
-    let waiting: u64 = s.waiting().len()
+    let waiting: u64 = s.calls()
     sh.window_with(.Main, if waiting > 0 { "Muster ($waiting)" } else { "Muster" }, ui.app.WindowSpec {
         kind: .Standard {
             initial_size: ui.app.Size.new(1240.0, 820.0),
@@ -28,31 +28,35 @@ pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
     if s.page == .Thread && s.card(s.open) is .Some(c) && busy(c) { sh.every("tick", std.time.millis(1000), .Tick) }
 }
 
-/// Puts the end of the open thread in view. It is held to the end of what is there when next laid out.
-priv fn scroll_to_end(mut r: ui.app.Runner<Win, Msg>, thread: i64) {
+/// Puts the end of the open thread or topic in view. It is held to the end of what is there when next laid out.
+priv fn scroll_to_end(mut r: ui.app.Runner<Win, Msg>, log: ui.Id) {
     let .Some(ix) = r.find_slot(.Main) else { return }
     let at: u64 = r.now_ns()
     if r.take_slot(ix) is .Some(slot) {
-        let _ = slot.session.scene.eph.scroll_by(log_id(thread), 1_000_000.0, 1_000_000.0, at)
+        let _ = slot.session.scene.eph.scroll_by(log, 1_000_000.0, 1_000_000.0, at)
         r.restore_slot(ix, move slot)
     }
 }
 
-/// Whether the open thread is scrolled to its end, or near enough that new lines should follow.
-priv fn at_end(mut r: ui.app.Runner<Win, Msg>, thread: i64) -> bool {
+/// Whether the open thread or topic is scrolled to its end, or near enough that new lines should follow.
+priv fn at_end(mut r: ui.app.Runner<Win, Msg>, log: ui.Id) -> bool {
     let .Some(ix) = r.find_slot(.Main) else { return true }
     let near: bool = true
     if r.take_slot(ix) is .Some(slot) {
         let size: ui.Size = slot.session.scene.vp()
         if slot.session.scene.scroll_range(SIDE_W + 60.0, size.h / 2.0) is .Some(range) {
-            near = range.most - slot.session.scene.scroll_of(log_id(thread)) < 80.0
+            near = range.most - slot.session.scene.scroll_of(log) < 80.0
         }
         r.restore_slot(ix, move slot)
     }
     near
 }
 
-pub fn log_id(thread: i64) -> ui.Id { ui.key("window").child("body").child("main").child("thread").child("log$thread") }
+/// What scrolls on this page.
+pub fn State.log_id(s: State) -> ui.Id {
+    let main: ui.Id = ui.key("window").child("body").child("main")
+    if s.page == .Topic { main.child("topic").child("log${s.topic}") } else { main.child("thread").child("log${s.open}") }
+}
 
 priv const SERVICE: str = "app.muster"
 
@@ -85,16 +89,17 @@ priv fn settle(mut r: ui.app.Runner<Win, Msg>, mut s: State, jobs: std.sync.Sink
             if pasted.len() > 0 { let _ = r.send(mut s, .Main, .Type(.Put { text: pasted.replace("\r\n", "\n") }), update) }
         },
     }
-    if s.to_end { s.to_end = false; scroll_to_end(mut r, s.open); r.invalidate(.Main); r.wake_now() }
-    // The thread's id travels in the notification, so clicking it can open that thread.
-    for a in s.alerts { ui.desktop.notify(ui.desktop.Notification { title: a.title.clone(), body: a.body.clone(), identifier: .Some("thread-${a.thread}") }) ?? () }
+    if s.to_end { s.to_end = false; scroll_to_end(mut r, s.log_id()); r.invalidate(.Main); r.wake_now() }
+    // Where it leads travels in the notification, so clicking it can go there.
+    for a in s.alerts { ui.desktop.notify(ui.desktop.Notification { title: a.title.clone(), body: a.body.clone(), identifier: .Some(if a.topic > 0 { "topic-${a.topic}" } else { "thread-${a.thread}" }) }) ?? () }
     s.alerts.clear()
     let clicked: Option<str> = ui.desktop.poll_notification_click() ?? .None
     if clicked is .Some(name) {
-        let id: i64 = std.num.parse_i64(name.replace("thread-", "")) ?? 0
-        if id > 0 { let _ = r.send(mut s, .Main, .Open(id), update) }
+        let board: bool = name.starts_with("topic-")
+        let id: i64 = std.num.parse_i64(name.replace("thread-", "").replace("topic-", "")) ?? 0
+        if id > 0 { let _ = r.send(mut s, .Main, if board { .OpenTopic(id) } else { .Open(id) }, update) }
     }
-    let waiting: u64 = s.waiting().len()
+    let waiting: u64 = s.calls()
     if waiting != badge { ui.desktop.set_dock_badge(if waiting > 0 { .Some("$waiting") } else { .None }) ?? () }
     waiting
 }
@@ -126,7 +131,7 @@ pub fn main() -> u8 {
                 while r.next(mut s, shell, { _, s, mut v => draw(s, mut v) }, update) {
                     loop {
                         let .Ok(item) = news.try_recv() else { break }
-                        let follow: bool = item is .Fresh { .. } && s.page == .Thread && at_end(mut r, s.open)
+                        let follow: bool = ((item is .Fresh { .. } && s.page == .Thread) || (item is .Seen { .. } && s.page == .Topic)) && at_end(mut r, s.log_id())
                         let _ = r.send(mut s, .Main, .Heard(move item), update)
                         if follow { s.to_end = true }
                     }

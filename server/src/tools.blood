@@ -12,6 +12,9 @@ pub const TOOLS: str = r#"[
 {"name":"wrap_up","description":"End your turn. Give the outcome and two to four next steps for the person to choose from by number. Call it on its own, once, when the work is done or you need a decision.","input_schema":{"type":"object","properties":{"summary":{"type":"string","description":"What happened and what it means, in a few sentences, outcome first. Markdown is fine."},"next_steps":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string","description":"The choice, in at most ten words."},"prompt":{"type":"string","description":"The full instruction you will receive if they pick it."},"recommended":{"type":"boolean","description":"True for the one you would pick."}},"required":["label","prompt","recommended"],"additionalProperties":false}}},"required":["summary","next_steps"],"additionalProperties":false}}
 ]"#
 
+/// Everything the built-in agent can do.
+pub fn all_tools() -> str { "${TOOLS.trim()[0..TOOLS.trim().len() - 1]},${BOARD_TOOLS.trim()[1..]}" }
+
 /// How many times agents may wake or open one another before a person has to step in.
 pub const MAX_HOPS: i64 = 3
 
@@ -160,6 +163,9 @@ priv fn run_tool(desk: Desk, call: Call) -> Outcome
         if !call.approved { fail .Invalid { why: "This needs a person's approval." } }
         let sent: Dispatch = Outside.send(name, title, input.field("body")?.as_str()?, "muster-${call.id}")
         return Outcome { ok: sent.ok, answer: sent.answer.clone(), kind: "sent", body: title, detail: sent.answer, amount: if sent.ok { 1 } else { 0 } }
+    }
+    if call.tool.starts_with("board_") {
+        return use_board(Voice { member: desk.thread.owner_id, agent: desk.thread.agent.clone(), thread: here, hops: desk.hops }, call.tool, call.input)?
     }
     fail .Invalid { why: "There is no tool called ${call.tool}." }
 }

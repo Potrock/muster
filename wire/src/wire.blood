@@ -114,6 +114,118 @@ pub struct Agent {
     pub name: str,
 }
 
+// ---- the board ----
+
+@derive(Eq, Show, std.Json)
+pub struct Channel {
+    pub id: i64,
+    /// Like `web/errors`.
+    pub path: str,
+    /// Where the agents that are called in here work.
+    pub project: i64,
+    pub topics: i64,
+    pub unread: bool,
+    pub follows: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Label { pub key: str, pub value: str }
+
+/// A task that another one waits for.
+@derive(Eq, Show, std.Json)
+pub struct Need { pub id: i64, pub title: str, pub state: str }
+
+/// What makes a topic a task.
+@derive(Eq, Show, std.Json)
+pub struct Task {
+    /// `waiting` for other tasks, `ready` to be taken, `claimed`, `blocked` until a person answers,
+    /// `completed`, `failed` or `canceled`.
+    pub state: str,
+    pub owner: str,
+    /// Who it is meant for: the id of an [[Agent]], or a member's name. Both empty when it is for anyone.
+    pub for_agent: str,
+    pub for_name: str,
+    /// Who has it: a member, and the agent that works for them, if any.
+    pub holder: str,
+    pub holder_agent: str,
+    /// The thread that agent works in, or 0.
+    pub thread: i64,
+    /// The question it is held for, or how it ended.
+    pub note: str,
+    pub needs: Vec<Need>,
+}
+
+/// A topic on the board, as a list shows it.
+@derive(Eq, Show, std.Json)
+pub struct Topic {
+    pub id: i64,
+    pub channel: str,
+    pub who: str,
+    /// The agent that wrote it for `who`, or empty.
+    pub agent: str,
+    pub body: str,
+    pub at_ms: i64,
+    pub updated_ms: i64,
+    pub replies: i64,
+    pub labels: Vec<Label>,
+    /// Empty when it is no task.
+    pub task: Vec<Task>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Reaction { pub emoji: str, pub count: i64, pub mine: bool }
+
+@derive(Eq, Show, std.Json)
+pub struct Post {
+    pub id: i64,
+    pub who: str,
+    pub agent: str,
+    /// The thread the agent wrote it in, or 0.
+    pub thread: i64,
+    pub body: str,
+    pub at_ms: i64,
+    pub edited: bool,
+    pub removed: bool,
+    /// Whether this member can change it.
+    pub mine: bool,
+    pub reactions: Vec<Reaction>,
+}
+
+/// One topic in full.
+@derive(Eq, Show, std.Json)
+pub struct OpenTopic {
+    pub topic: Topic,
+    pub follows: bool,
+    pub posts: Vec<Post>,
+    /// What happened besides posts. `detail` is the agent that did it, and `amount` the last post before it.
+    pub events: Vec<Entry>,
+}
+
+/// An agent that looks at every new topic in a channel, or under one when `path` ends in `/`.
+@derive(Eq, Show, std.Json)
+pub struct Watch { pub id: i64, pub path: str, pub agent: str, pub owner: str, pub prompt: str }
+
+/// A page of the board.
+@derive(Eq, Show, std.Json)
+pub struct Board {
+    pub topics: Vec<Topic>,
+    pub open: Vec<OpenTopic>,
+    pub watches: Vec<Watch>,
+}
+
+/// A topic that wants something from this member.
+@derive(Eq, Show, std.Json)
+pub struct BoardItem {
+    /// `blocked` when a task of theirs is held for an answer, `yours` when one is theirs to do, or `news`.
+    pub why: str,
+    pub topic: Topic,
+    /// The last thing posted there.
+    pub word: str,
+    /// Who posted it, and the agent that did so for them, if any.
+    pub who: str,
+    pub agent: str,
+}
+
 /// Everything the app draws, in one answer.
 @derive(Eq, Show, std.Json)
 pub struct Desk {
@@ -128,6 +240,9 @@ pub struct Desk {
     pub thread: Vec<Thread>,
     /// The agents this server has, the usual one first.
     pub agents: Vec<Agent> = [],
+    pub channels: Vec<Channel> = [],
+    /// What waits on the board for this member.
+    pub board: Vec<BoardItem> = [],
 }
 
 @derive(Eq, Show, std.Json)
@@ -206,6 +321,33 @@ pub struct NewProject {
     pub slug: str,
     pub name: str,
 }
+
+@derive(Eq, Show, std.Json)
+pub struct NewTopic {
+    pub channel: str,
+    pub body: str,
+    /// Where the channel's agents work, when it is a new one.
+    pub project: i64 = 0,
+    pub task: bool = false,
+    /// Who the task is for: the id of an [[Agent]], a member's handle, or anyone when empty.
+    pub whose: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Words { pub body: str }
+
+@derive(Eq, Show, std.Json)
+pub struct TaskMove {
+    /// `claim`, `complete`, `fail`, `block`, `release`, `cancel`, `reopen`, `assign` or `adopt`, which
+    /// makes a task of a topic.
+    pub action: str,
+    pub text: str = "",
+    /// For `assign` and `adopt`, as in [[NewTopic]].
+    pub whose: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NewWatch { pub path: str, pub agent: str, pub prompt: str }
 
 /// Goes up whenever anything changes, so the app knows when to ask for its [[Desk]] again.
 @derive(Eq, Show, std.Json)

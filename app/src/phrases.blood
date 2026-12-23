@@ -7,7 +7,7 @@ pub fn needs_you(c: muster.wire.Card) -> bool { c.follows && !c.snoozed && (c.st
 /// Whether an agent is working on it right now, or about to.
 pub fn busy(c: muster.wire.Card) -> bool { c.status == "queued" || c.status == "running" }
 
-pub fn by_agent(kind: str) -> bool { kind != "message" && kind != "note" && kind != "nudge" && kind != "scheduled" }
+pub fn by_agent(kind: str) -> bool { kind != "message" && kind != "note" && kind != "nudge" && kind != "scheduled" && kind != "board" }
 
 /// Whether this stays between the agent and the thread: a permission, or a question. The rest sends something out.
 pub fn at_home(e: muster.wire.Entry) -> bool { (e.kind == "request" || e.kind == "approved" || e.kind == "declined") && e.amount >= 1 }
@@ -62,8 +62,9 @@ pub fn outgoing(title: str) -> str {
     "“${pair.after}” to ${pair.before}"
 }
 
-/// `3 threads need you`, in words that fit the count.
-pub fn waiting_line(n: u64) -> str {
+/// `3 threads need you`, in words that fit the count. `board` is how many things wait on the board.
+pub fn waiting_line(n: u64, board: u64) -> str {
+    if board > 0 { return if n + board == 1 { "One thing needs you" } else { "${n + board} things need you" } }
     if n == 0 { "You’re all caught up" } else if n == 1 { "One thread needs you" } else { "$n threads need you" }
 }
 
