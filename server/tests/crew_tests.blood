@@ -216,7 +216,7 @@ fn call_tool(key: str, tool: str, input: str) -> str needs { http.App } {
 }
 
 test "Muster's tools answer only the turn that is running, and never send anything themselves" {
-    provide { std.sys.Host, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, News, muster.Hands.Off } {
+    provide { std.sys.Host, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.App, News, muster.Hands.Off } {
         provide { muster.WithTools } {
             let c: Crew = crew()?
             let t: i64 = asked_of_claude(c, "Post it")?
@@ -242,7 +242,7 @@ fn from_outside(key: str, name: str, method: str, params: str) -> str needs { ht
 }
 
 test "an agent outside Muster uses the board with a member's access key, and nothing else" {
-    provide { std.sys.Host, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, News, muster.Hands.Off } {
+    provide { std.sys.Host, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.App, News, muster.Hands.Off } {
         provide { muster.WithTools } {
             let c: Crew = crew()?
             let hidden: i64 = asked_of_claude(c, "A thread of ours")?

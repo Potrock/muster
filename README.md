@@ -38,8 +38,8 @@ Sign in with the server address `http://127.0.0.1:4242` and the access key.
 ## Agents
 
 Muster has no agent of its own. It runs the coding agents installed on the server's machine, without their
-own windows and with your own subscription. When it has more than one, you choose the agent when you start
-a thread or a schedule.
+own windows and with your own subscription. You choose a model for a
+thread or a schedule, and the agent follows from it.
 
 | Agent | Program | How to sign in | How Muster talks to it |
 | --- | --- | --- | --- |
@@ -56,9 +56,17 @@ conversations stay apart from the ones in your terminal and editor. Sign in with
 the server. To use a Gemini API key instead of a Google account, set `GEMINI_API_KEY` and name it in
 `MUSTER_AGENT_ENV`.
 
+- **Models.** You choose a model, and the agent that runs it follows from that. The list comes from the
+  programs themselves, along with how hard each model can be asked to think and whether it has a fast mode.
+  You can change all of it in the middle of a thread, from its next turn on. If that brings in another
+  agent, it reads what the thread's log says and goes on in the same folder. Schedules have their own
+  choice. Agents called in on the board, and those that watch a channel, use the model they are set to.
 - **Permission.** When an agent wants to run a command or change a file, the question shows up in the
-  inbox with the whole command or change. `MUSTER_AGENT_ACCESS` lets it do more without asking. What
-  the program's own settings allow, and what it considers harmless, is not asked about.
+  inbox with the whole command or change. Each thread can be allowed more: changes in its folder, or
+  everything. `MUSTER_AGENT_ACCESS` is what threads start with, and `MUSTER_AGENT_ACCESS_LIMIT` is the most
+  anyone can allow. When an agent and not a person starts the turn, it gets no more than threads start with.
+  What the program's own settings allow, and what it considers harmless, is not asked about. Claude Code
+  refuses full access when the server runs as root.
 - **Waiting.** A question can wait for days. After 15 minutes, or sooner when other threads need the
   room, Muster closes the program and resumes the conversation once somebody answers.
 - **Questions.** When Antigravity offers a choice of answers, they show up as buttons. The other two are
@@ -98,7 +106,7 @@ export MUSTER_VERCEL_PROJECT=prj_...
   that has not been used for 30 days.
 - **No logins inside.** Muster puts no token or login in a sandbox, and the copy of the repository has no
   remote. Files that are committed go along, whatever is in them. A sandbox can reach the internet.
-- **Permission.** Questions work as they do without sandboxes. With `MUSTER_AGENT_ACCESS=full`, agents do
+- **Permission.** Questions work as they do without sandboxes. With full access, agents do
   not ask. Their commands run in the sandbox. Claude Code still fetches web pages from the server.
 
 Some things are different there:
@@ -159,7 +167,8 @@ The server reads these from its environment.
 | `MUSTER_PORT` | `4242` | Port to listen on |
 | `MUSTER_BIND` | `local` | `local` for this machine only, `all` for the network |
 | `MUSTER_AGENTS` | all found | Which of `claude`, `codex` and `antigravity` to offer, separated by commas |
-| `MUSTER_AGENT_ACCESS` | `ask` | What they may do without asking: `ask` for little more than reading, `edits` for changes in the thread's folder, `full` for everything |
+| `MUSTER_AGENT_ACCESS` | `ask` | What threads start with, when nobody chooses: `ask` for little more than reading without a question, `edits` for changes in the thread's folder, `full` for everything |
+| `MUSTER_AGENT_ACCESS_LIMIT` | `full` | The most anyone can allow in a thread, in the same words |
 | `MUSTER_AGENT_ENV` | | Names of more variables to pass on to them, such as `OPENAI_API_KEY`, separated by commas |
 | `MUSTER_SANDBOX` | `off` | `vercel` for agents that work in [sandboxes](#sandboxes) |
 | `MUSTER_VERCEL_TOKEN`, `MUSTER_VERCEL_TEAM`, `MUSTER_VERCEL_PROJECT` | | The Vercel account and project the sandboxes belong to |

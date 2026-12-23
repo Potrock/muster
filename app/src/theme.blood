@@ -81,6 +81,9 @@ pub fn Look.sheet(l: Look, radius: f32) -> ui.Style {
     }
 }
 
+/// The fill of a sheet with a lot to read on it.
+pub fn Look.dense(l: Look) -> ui.Color { l.panel.with_alpha(if l.glass { 0.88 } else { 1.0 }) }
+
 /// The fill of the place you are in, in a list of places.
 pub fn Look.chosen(l: Look, on: bool, radius: f32) -> ui.Style {
     let base: ui.Style = ui.Style { radius, corners: .Squircle, pad: ui.Insets.xy(9.0, 0.0) }
@@ -173,4 +176,4 @@ pub fn icon_button(mut v: ui.View<Msg>, l: Look, key: str, name: str, glyph: Gly
     v.describe(0, name)
 }
 
-pub fn on_mac() -> bool { std.os.target_os() == 2u8 }
+pub fn on_mac() -> bool { std.os.target() is .MacOs }

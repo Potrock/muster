@@ -47,6 +47,8 @@ pub enum Deed {
     Snooze { thread: i64, minutes: i64 },
     Mark { thread: i64, mark: str },
     Decide { approval: i64, approve: bool, choice: i64 },
+    /// `was` is what to go back to if the server says no.
+    ChooseRun { thread: i64, ask: muster.wire.Run, was: muster.wire.Run },
     AddProject { ask: muster.wire.NewProject },
     AddSchedule { ask: muster.wire.NewSchedule },
     MarkSchedule { schedule: i64, mark: str },
@@ -121,6 +123,7 @@ priv fn perform(l: Line, deed: Deed) -> i64 needs { http.Call } fails { http.Cli
         .Snooze { thread, minutes } => api.snooze(thread, pass, muster.wire.Snooze { minutes })?,
         .Mark { thread, mark } => api.mark(thread, mark, pass)?,
         .Decide { approval, approve, choice } => api.decide(approval, pass, muster.wire.Verdict { approve, choice })?,
+        .ChooseRun { thread, ask, .. } => api.choose_run(thread, pass, ask)?,
         .AddProject { ask } => { let _ = api.add_project(pass, ask)? },
         .AddSchedule { ask } => { let _ = api.add_schedule(pass, ask)? },
         .MarkSchedule { schedule, mark } => api.mark_schedule(schedule, mark, pass)?,

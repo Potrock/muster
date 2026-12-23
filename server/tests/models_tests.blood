@@ -1,0 +1,182 @@
+/// Which models there are, and what choosing one does. The answers are cut from what the programs say.
+namespace muster.tests
+
+fn ask_about(id: str) -> muster.Inquiry { muster.Inquiry.new(known(id), "/w", muster.GOOGLE) }
+
+const CLAUDE_MODELS: str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"commands":[],"models":[{"value":"default","resolvedModel":"claude-b","displayName":"Default (recommended)","supportedEffortLevels":["low"]},{"value":"a","resolvedModel":"claude-a","displayName":"A 5","description":"For hard work","supportedEffortLevels":["low","high","max"],"supportsFastMode":true},{"value":"b","resolvedModel":"claude-b","displayName":"B","description":"B 5 · For every day · $1","supportedEffortLevels":["low","medium"]},{"value":"claude-h-4","resolvedModel":"claude-h-4","displayName":"H 4","overflow":true}]}}}"#
+
+const CODEX_MODELS: str = r#"{"id":2,"result":{"data":[{"id":"g-1","model":"g-1","displayName":"G-1","description":"Old","hidden":false,"upgrade":"g-2","defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"low","description":"x"},{"reasoningEffort":"medium","description":"y"}],"serviceTiers":[],"isDefault":false},{"id":"secret","model":"secret","displayName":"Secret","hidden":true}],"nextCursor":"more"}}"#
+const CODEX_MORE: str = r#"{"id":3,"result":{"data":[{"id":"g-2","model":"g-2","displayName":"G-2","description":"New.","hidden":false,"upgrade":null,"defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low","description":"x"},{"reasoningEffort":"xhigh","description":"y"}],"serviceTiers":[{"id":"priority","name":"Fast","description":"z"}],"isDefault":true}],"nextCursor":null}}"#
+
+test "Claude Code and Codex: the usual model comes first, older ones are marked, hidden ones left out" {
+    let i: muster.Inquiry = ask_about("claude")
+    i.hear("{\"type\":\"system\"}")
+    assert !i.over
+    i.hear(CLAUDE_MODELS)
+    assert i.over && [m.id.clone() for m in i.found] == ["b", "a", "claude-h-4"]
+    assert i.found[1].levels() == ["low", "high", "max"] && i.found[1].fast == "fast" && i.found[0].fast == ""
+    assert i.found[0].name == "B 5" && i.found[0].about == "For every day · $1" && i.found[1].name == "A 5"
+    assert i.found[2].older && !i.found[0].older && i.found[2].levels().len() == 0
+
+    let i: muster.Inquiry = ask_about("codex")
+    i.out.clear()
+    i.hear(CODEX_MODELS)
+    assert !i.over && i.out.len() == 1 && i.out[0].contains("\"cursor\":\"more\"")
+    i.hear(CODEX_MORE)
+    assert i.over && [m.id.clone() for m in i.found] == ["g-2", "g-1"]
+    assert i.found[0].fast == "priority" && i.found[0].effort == "low" && i.found[0].levels() == ["low", "xhigh"] && i.found[0].about == "New"
+    assert i.found[1].older && i.found[1].fast == ""
+}
+
+/// Antigravity's settings with `model` selected.
+fn dials(model: str, level: str) -> str { "\"configOptions\":[{\"id\":\"mode\",\"type\":\"select\",\"currentValue\":\"x\",\"options\":[]},{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":${std.json.encode(model)},\"options\":[{\"name\":\"All\",\"options\":[{\"value\":\"p\",\"name\":\"Pro\"},{\"value\":\"f\",\"name\":\"Flash\"}]}]}$level]" }
+const LEVELS: str = r#",{"id":"think","category":"thought_level","type":"select","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}"#
+
+test "Antigravity: each model is selected once to learn how hard it can think" {
+    let i: muster.Inquiry = ask_about("antigravity")
+    i.hear(agy_hello("1.5.30", ""))
+    i.hear(r#"{"jsonrpc":"2.0","id":4,"result":{}}"#)
+    i.out.clear()
+    i.hear("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"g1\",${dials("f", "")}}}")
+    assert !i.over && i.out.len() == 1 && i.out[0].contains("session/set_config_option") && i.out[0].contains("\"value\":\"p\"")
+    i.hear("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{${dials("p", LEVELS)}}}")
+    assert i.over && [m.name.clone() for m in i.found] == ["Flash", "Pro"]
+    assert i.found[0].levels().len() == 0 && i.found[1].levels() == ["low", "high"] && i.found[1].effort == "low"
+}
+
+test "every agent is told which model to use, how hard to think and how fast to answer" {
+    let base: muster.Start = muster.Start { tongue: .Claude, folder: "/w", rules: "Be brief.", prompt: "Fix it", tools_url: "http://127.0.0.1:1/mcp", tools_key: "k", model: "m-1", effort: "high", fast: "quick" }
+    let args: str = std.text.join(base.args(), " ")
+    assert args.contains("--model m-1") && args.contains("--effort high") && args.contains("{\"fastMode\":true}")
+    assert !std.text.join(talk(.Claude, .Ask).start.args(), " ").contains("--model")
+
+    let t: muster.Talk = muster.Talk.new(muster.Start { tongue: .Codex, ..base.clone() })
+    let _ = hear(mut t, [r#"{"id":10,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}"#])
+    let opened: str = sent(mut t)
+    assert opened.contains("\"model\":\"m-1\"") && opened.contains("\"model_reasoning_effort\":\"high\"")
+    let _ = hear(mut t, [r#"{"id":2,"result":{"thread":{"id":"c1"}}}"#])
+    let turn: str = sent(mut t)
+    assert turn.contains("turn/start") && turn.contains("\"model\":\"m-1\",\"effort\":\"high\",\"serviceTier\":\"quick\"")
+    // A conversation that was fast before is told when it no longer is.
+    let slow: muster.Talk = muster.Talk.new(muster.Start { tongue: .Codex, fast: "", ..base.clone() })
+    let _ = hear(mut slow, [r#"{"id":10,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}"#, r#"{"id":2,"result":{"thread":{"id":"c1"}}}"#])
+    assert sent(mut slow).contains("\"serviceTier\":null")
+
+    let t: muster.Talk = muster.Talk.new(muster.Start { tongue: .Acp, model: "p", ..base })
+    let _ = hear(mut t, [agy_hello("1.5.30", ""), r#"{"jsonrpc":"2.0","id":4,"result":{}}"#])
+    let _ = sent(mut t)
+    let _ = hear(mut t, ["{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"g1\",${dials("f", "")}}}"])
+    let first: str = sent(mut t)
+    assert first.contains("\"configId\":\"model\",\"value\":\"p\"") && !first.contains("session/prompt")
+    let _ = hear(mut t, ["{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{${dials("p", LEVELS)}}}"])
+    let second: str = sent(mut t)
+    assert second.contains("\"configId\":\"think\",\"value\":\"high\"") && !second.contains("session/prompt")
+    let _ = hear(mut t, ["{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{${dials("p", LEVELS)}}}"])
+    assert sent(mut t).contains("session/prompt")
+}
+
+test "Antigravity: a model it refuses ends the turn with its reason" {
+    let t: muster.Talk = muster.Talk.new(muster.Start { tongue: .Acp, folder: "/w", rules: "", prompt: "Fix it", tools_url: "http://127.0.0.1:1/mcp", tools_key: "k", model: "gone" })
+    let _ = hear(mut t, [agy_hello("1.5.30", ""), r#"{"jsonrpc":"2.0","id":4,"result":{}}"#, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"g1"}}"#])
+    let words: Vec<muster.Word> = hear(mut t, [r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"No such model"}}"#])
+    assert words.any({ w => match w { .Ended { trouble } => trouble.contains("No such model"), _ => false } })
+}
+
+fn model(agent: str, id: str, efforts: str, fast: str) -> muster.Model {
+    muster.Model { agent: agent.clone(), id: id.clone(), name: std.text.ascii_upper_str(id), about: "", efforts: efforts.clone(), effort: "", fast: fast.clone(), older: false }
+}
+
+/// Two agents with a model or two each.
+fn shelf() -> muster.Terms needs { sql.Db } fails { sql.Error } {
+    let _ = muster.stock("claude", [model("claude", "opus", "[\"low\",\"high\"]", ""), model("claude", "fable", "[\"low\",\"high\"]", "fast")])?
+    let _ = muster.stock("codex", [model("codex", "sol", "[\"medium\",\"ultra\"]", "priority")])?
+    muster.Terms { agents: [known("claude"), known("codex")], access: .Ask, limit: .Edits }
+}
+
+fn no(run: muster.wire.Run, t: muster.Terms) -> bool needs { sql.Db } fails { sql.Error } {
+    let p: Option<muster.Pick> = try t.pick(run, "")
+    p is .None
+}
+
+test "the agent follows from the model, and what cannot be had is refused" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let t: muster.Terms = shelf()?
+        let p: muster.Pick = t.pick(muster.wire.Run { model: "codex/sol", effort: "ultra", fast: true, access: "edits" }, "claude")?
+        assert p == muster.Pick { agent: "codex", model: "sol", effort: "ultra", fast: true, access: "edits" }
+        // Older apps only name an agent.
+        assert t.pick(muster.wire.Run {}, "codex")? == muster.Pick { agent: "codex" }
+        for r in [
+            muster.wire.Run { model: "codex/opus" },
+            muster.wire.Run { model: "antigravity/pro" },
+            muster.wire.Run { model: "claude/opus", effort: "ultra" },
+            muster.wire.Run { model: "claude/opus", fast: true },
+            muster.wire.Run { model: "claude/opus", access: "full" },
+            muster.wire.Run { model: "claude/opus", access: "root" },
+        ] { assert no(r, t)? }
+
+        // The last choice comes back, all but what the agent may do.
+        assert t.usual(c.ana)? == muster.wire.Run { model: "claude/opus", access: "ask" }
+        muster.remember_run(c.ana, muster.wire.Run { model: "codex/sol", effort: "ultra", fast: true, access: "edits" })?
+        assert t.usual(c.ana)? == muster.wire.Run { model: "codex/sol", effort: "ultra", fast: true, access: "ask" }
+        assert t.usual(c.ben)?.model == "claude/opus"
+        // It is not offered once it is gone.
+        assert muster.stock("codex", [model("codex", "terra", "[]", "")])?
+        assert !muster.stock("codex", [model("codex", "terra", "[]", "")])?
+        assert t.usual(c.ana)?.model == "claude/opus"
+    }
+}
+
+test "an agent woken by another agent may do no more than the server gives by itself" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let id: i64 = muster.open_thread(muster.Opening { project: c.project, owner: c.ana, title: "", prompt: "Go", agent: "claude", access: "full" })?
+        let t: muster.Thread = muster.thread_by_id(id)?
+        let .Some(turn) = muster.claim_turn()? else { assert false; return }
+        let o: muster.Office = office("/w", 0)
+        assert muster.reach(t, turn, o) == .Full
+        o.limit = .Edits
+        assert muster.reach(t, turn, o) == .Edits
+        turn.hops = 1
+        assert muster.reach(t, turn, o) == .Ask
+    }
+}
+
+test "a thread goes on with another agent, which is told what happened, and the first can come back" {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
+        std.test.with_temp_dir("muster-models") { root =>
+            let c: Crew = crew()?
+            set_stage(root)?
+            let terms: muster.Terms = shelf()?
+            // The same script plays both.
+            let o: muster.Office = office(root, 60_000)
+            o.agents.push(muster.Agent { id: "codex", name: "Codex", program: "$root/played", tongue: .Claude, sign_in: "" })
+            let t: i64 = asked_of_claude(c, "Look around")?
+            assert attend_next(o)?
+            assert kinds(t)? == "message finish"
+
+            muster.choose_run(c.ana, t, terms.pick(muster.wire.Run { model: "codex/sol", effort: "ultra" }, "")?)?
+            assert kinds(t)? == "message finish"
+            muster.say(c.ana, t, "And again", true)?
+            assert attend_next(o)?
+            assert kinds(t)? == "message finish message switched finish"
+            let events: Vec<muster.Event> = muster.thread_events(t, 100)?
+            assert events[3].body == "SOL · Ultra"
+            let told: str = std.sys.Fs.read_text("$root/prompts")?
+            assert told.contains("another agent worked on it before you") && told.contains("All **done**.")
+            assert sql"SELECT session_agent FROM threads WHERE id = $t".scalar<str>()? == "codex"
+
+            // A change of mind before the next turn costs nothing: the conversation goes on.
+            muster.choose_run(c.ana, t, terms.pick(muster.wire.Run { model: "claude/opus" }, "")?)?
+            muster.choose_run(c.ana, t, terms.pick(muster.wire.Run { model: "codex/sol", effort: "ultra" }, "")?)?
+            muster.say(c.ana, t, "Once more", true)?
+            assert attend_next(o)?
+            assert kinds(t)? == "message finish message switched finish message finish"
+            let lines: str = std.sys.Fs.read_text("$root/prompts")?
+            assert lines.split("another agent worked on it").len() == 2
+
+            let other: Option<()> = try muster.choose_run(c.ben, muster.open_thread(muster.Opening { project: c.project, owner: c.ana, title: "", prompt: "x", private: true, agent: "claude" })?, muster.Pick { agent: "codex" })
+            assert other is .None
+        }?
+    }
+}

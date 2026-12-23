@@ -9,7 +9,7 @@ pub enum Scope { Yours, Everyone, Snoozed }
 
 /// The forms' single-line boxes.
 @derive(Copy, Eq, Show)
-pub enum Box { Address, Key, Find, Title, ProjectName, ChannelName, LabelText, WatchPrompt }
+pub enum Box { Address, Key, Find, Title, ProjectName, ChannelName, LabelText, WatchPrompt, ModelFind }
 
 pub enum Msg {
     Go(Page),
@@ -37,7 +37,18 @@ pub enum Msg {
     Unfold(i64),
     ChooseProject(i64),
     Private(bool),
+    /// Who watches a channel.
     ChooseAgent(str),
+    /// Opens or closes the sheet that chooses what works on this.
+    Choosing(Choice),
+    FindModel,
+    ChooseModel(str),
+    /// Takes the first model that matches what was typed.
+    TakeModel,
+    ChooseEffort(str),
+    ChooseFast(bool),
+    ChooseAccess(str),
+    OlderModels(bool),
     Every(i64),
     ScheduleForm(bool),
     MarkSchedule(i64, str),
@@ -97,8 +108,15 @@ pub struct State {
     pub to_agent: bool = true,
     pub into: i64 = 0,
     pub private: bool = false,
-    /// Who new threads and schedules go to. The server's usual agent when empty.
+    /// Who the next watch is for. The server's usual agent when empty.
     pub agent: str = "",
+    /// What new work is done with. The member's usual when it names no model.
+    pub run: muster.wire.Run = muster.wire.Run {},
+    pub choosing: Choice = .Nothing,
+    pub model_find: str = "",
+    pub older_models: bool = false,
+    /// Whose models are listed first.
+    pub shelf: str = "",
     pub snoozing: i64 = 0,
     pub address: str = "",
     pub key: str = "",
@@ -312,12 +330,13 @@ pub fn State.agent_name(s: State, id: str) -> str {
     ""
 }
 
-priv fn State.do(mut s: State, move deed: Deed) { s.jobs.push(.Do { deed: move deed }) }
+fn State.do(mut s: State, move deed: Deed) { s.jobs.push(.Do { deed: move deed }) }
 
 priv fn State.open_thread(mut s: State, thread: i64) {
     s.turn_to(.Thread)
     s.open = thread
     s.snoozing = 0
+    s.choosing = .Nothing
     s.write_to(thread)
     let known: bool = s.thread is .Some(t) && t.id == thread
     if !known { s.thread = .None; s.unfolded = [] }
@@ -349,6 +368,7 @@ priv fn State.pick(mut s: State, thread: i64) {
     if thread == 0 && s.page == .Inbox { s.draft.focused = false }
     s.picked = thread
     s.snoozing = 0
+    s.choosing = .Nothing
     if s.page == .Inbox { s.write_to(thread) }
 }
 
@@ -372,10 +392,12 @@ priv fn State.send(mut s: State) {
     if body.len() == 0 { return }
     if s.page == .New {
         if s.into == 0 { s.notice = "Choose a project first."; return }
-        s.do(.Open { ask: muster.wire.NewThread { project: s.into, prompt: body, private: s.private, agent: s.agent.clone() } })
+        s.do(.Open { ask: muster.wire.NewThread { project: s.into, prompt: body, private: s.private, run: s.run_here() } })
+        s.run = muster.wire.Run {}
     } else if s.page == .Schedules {
         if s.into == 0 { s.notice = "Choose a project first."; return }
-        s.do(.AddSchedule { ask: muster.wire.NewSchedule { project: s.into, title: if s.title.trim().len() > 0 { s.title.trim().clone() } else { clip_words(body, 48) }, prompt: body, every_min: s.every, agent: s.agent.clone() } })
+        s.do(.AddSchedule { ask: muster.wire.NewSchedule { project: s.into, title: if s.title.trim().len() > 0 { s.title.trim().clone() } else { clip_words(body, 48) }, prompt: body, every_min: s.every, run: s.run_here() } })
+        s.run = muster.wire.Run {}
         s.schedule_form = false
         s.draft.focused = false
         s.title = ""
@@ -435,6 +457,12 @@ priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
         .Opened { thread } => { s.turn_to(.Thread); s.draft.focused = false; s.keep_typing = true; s.open = thread; s.writing_to = thread; s.thread = .None; s.unfolded = []; s.to_end = true; },
         .Refused { why, deed } => {
             s.notice = why
+            match deed {
+                .Open { ask } => s.run = ask.run.clone(),
+                .AddSchedule { ask } => s.run = ask.run.clone(),
+                .ChooseRun { thread, was, .. } => s.set_run(thread, was),
+                _ => {},
+            }
             // Give the words back rather than losing them.
             let words: str = match deed { .Say { ask, .. } => ask.body.clone(), .Open { ask } => ask.prompt.clone(), .AddSchedule { ask } => ask.prompt.clone(), .Board { what: .Post { ask } } => ask.body.clone(), .Board { what: .Reply { body, .. } } => body.clone(), .Board { what: .Edit { body, .. } } => body.clone(), _ => "" }
             if words.len() > 0 && s.draft.is_blank() { let on: bool = s.draft.focused; s.draft = Draft.new(words); s.draft.focused = on }
@@ -480,6 +508,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .Heard(news) => s.hear(move news, mut cmds),
         .Go(page) => {
+            s.choosing = .Nothing
             if page != .Thread { s.leave_thread() }
             // Coming back to the inbox lists it afresh, newest first.
             if page == .Inbox && s.page != .Inbox { s.order = []; s.order = [c.id for c in s.queue()] }
@@ -512,6 +541,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             .ChannelName => s.channel_name = text,
             .LabelText => s.label_text = text,
             .WatchPrompt => s.watch_prompt = text,
+            .ModelFind => s.model_find = text,
             .Find => {
                 s.find = text
                 let words: str = s.find.trim().clone()
@@ -526,7 +556,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .Focus => cmds.focus(composer_id(s.page)),
         .Escape => {
-            if s.snoozing != 0 { s.snoozing = 0 }
+            if s.choosing != .Nothing { s.choosing = .Nothing; cmds.focus(composer_id(s.page)) }
+            else if s.snoozing != 0 { s.snoozing = 0 }
             else if s.project_form { s.project_form = false }
             else if s.editing != 0 { s.stop_editing(); cmds.focus(ui.Id.none()) }
             else if s.channel_form || s.label_form || s.assigning || s.watch_form || s.post_menu != 0 { s.close_forms() }
@@ -562,6 +593,28 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ChooseProject(project) => { s.into = project; cmds.focus(composer_id(s.page)) },
         .Private(yes) => s.private = yes,
         .ChooseAgent(agent) => { s.agent = agent; cmds.focus(composer_id(s.page)) },
+        .Choosing(what) => {
+            s.choosing = what
+            s.model_find = ""
+            if s.model(s.run_here().model) is .Some(m) { s.shelf = m.agent.clone() }
+            match what { .Nothing => cmds.focus(composer_id(s.page)), .Model => cmds.after(std.time.millis(20), .FindModel), .Access => cmds.focus(ui.Id.none()) }
+        },
+        .FindModel => if s.choosing == .Model { cmds.focus(model_find_id()) },
+        .ChooseModel(id) => if s.model(id) is .Some(m) { let run: muster.wire.Run = s.run_here(); s.choose(with_model(run, s.model(run.model), m)) },
+        .TakeModel => {
+            let shelves: Vec<(str, Vec<muster.wire.Model>)> = s.shelves()
+            if s.model_find.trim().len() > 0 && shelves.len() > 0 { cmds.send(.ChooseModel(shelves[0].1[0].id.clone())) }
+            cmds.send(.Choosing(.Nothing))
+        },
+        .ChooseEffort(effort) => { let run: muster.wire.Run = s.run_here(); run.effort = effort; s.choose(run) },
+        .ChooseFast(yes) => { let run: muster.wire.Run = s.run_here(); run.fast = yes; s.choose(run) },
+        .ChooseAccess(access) => {
+            let run: muster.wire.Run = s.run_here()
+            run.access = access
+            s.choose(run)
+            cmds.send(.Choosing(.Nothing))
+        },
+        .OlderModels(yes) => s.older_models = yes,
         .Every(minutes) => s.every = minutes,
         .ScheduleForm(yes) => { s.schedule_form = yes; s.draft.focused = false; s.write_to(if yes { -1 } else { 0 }); if yes { cmds.focus(composer_id(.Schedules)) } },
         .MarkSchedule(schedule, mark) => s.do(.MarkSchedule { schedule, mark }),
@@ -618,6 +671,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.project = 0
             s.into = 0
             s.agent = ""
+            s.run = muster.wire.Run {}
+            s.choosing = .Nothing
             s.channel = ""
             s.topic = 0
             s.board = .None

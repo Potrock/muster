@@ -1,0 +1,421 @@
+/// The models each agent offers. The programs know that best and it changes often, so Muster asks them
+/// instead of keeping a list of its own, and remembers the answers.
+namespace muster
+
+/// A model, as the agent that runs it describes it.
+@derive(sql.Row, Eq, Show)
+pub struct Model {
+    pub agent: str,
+    /// The agent's own name for it. Empty for whatever the agent is set to use.
+    pub id: str,
+    pub name: str,
+    pub about: str,
+    /// How hard it can be asked to think, as a JSON list, from least to most.
+    pub efforts: str,
+    /// Which of them it uses unless told otherwise, or empty when the agent does not say.
+    pub effort: str,
+    /// What the agent calls answering faster, or empty when the model cannot.
+    pub fast: str,
+    pub older: bool,
+}
+
+pub fn Model.levels(m: Model) -> Vec<str> { (try std.json.decode<Vec<str>>(m.efforts)).ok() ?? [] }
+
+/// The id the app uses. The agent is part of it, because it follows from the model.
+pub fn Model.key(m: Model) -> str { "${m.agent}/${m.id}" }
+
+// ---- asking ----
+
+/// A short talk with an agent's program about its models. It never sends a prompt.
+pub struct Inquiry {
+    pub agent: Agent,
+    pub login: str = GOOGLE,
+    pub folder: str,
+    pub out: Vec<str> = [],
+    pub found: Vec<Model> = [],
+    /// Set once there is nothing more to learn.
+    pub over: bool = false,
+    /// Antigravity only: the conversation, and the models whose levels are still unknown.
+    priv session: str = "",
+    priv unsure: Vec<str> = [],
+}
+
+/// The arguments the program is started with.
+pub fn Inquiry.args(i: Inquiry, profile: str) -> Vec<str> {
+    match i.agent.tongue {
+        .Claude => ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--strict-mcp-config", "--settings", "{\"disableAllHooks\":true}"],
+        .Codex => ["app-server"],
+        .Acp => antigravity_args(profile),
+    }
+}
+
+pub fn Inquiry.new(agent: Agent, folder: str, login: str) -> Inquiry {
+    let i: Inquiry = Inquiry { agent: agent.clone(), folder: folder.clone(), login: login.clone() }
+    match agent.tongue {
+        .Claude => i.out.push("{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}"),
+        .Codex => {
+            i.out.push("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"muster\",\"title\":\"Muster\",\"version\":\"0.1.0\"}}}")
+            i.out.push("{\"method\":\"initialized\"}")
+            i.out.push("{\"id\":2,\"method\":\"model/list\",\"params\":{}}")
+        },
+        .Acp => i.out.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"muster\",\"title\":\"Muster\",\"version\":\"0.1.0\"}}}"),
+    }
+    i
+}
+
+/// Takes in a line from the program.
+pub fn Inquiry.hear(mut i: Inquiry, line: str) {
+    if !line.trim().starts_with("{") { return }
+    try {
+        let top: std.json.Cursor = std.json.Cursor.new(line)
+        match i.agent.tongue {
+            .Claude => i.hear_claude(top)?,
+            .Codex => i.hear_codex(top)?,
+            .Acp => i.hear_acp(top)?,
+        }
+    } catch { std.json.Bad { .. } => {} }
+}
+
+/// The texts in a list, or under `key` in each of its objects.
+priv fn texts(field: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let list: std.json.Cursor = field.clone()
+    if !(list.kind()? is .Array) { return out }
+    while list.next_elem()? is .Some(e) {
+        let t: str = if e.kind()? is .Str { e.as_str()? } else { e.str_or(key, "")? }
+        if t.len() > 0 { out.push(t) }
+    }
+    out
+}
+
+/// A description as a label: one sentence needs no full stop.
+priv fn tidy(about: str) -> str { let t: str = about.trim().clone(); if t.ends_with(".") && !t.contains(". ") { t[0..t.len() - 1].clone() } else { t } }
+
+/// Puts the model the agent would use by itself in front.
+priv fn Inquiry.lead_with(mut i: Inquiry, id: str) {
+    let first: Vec<Model> = [m.clone() for m in i.found if m.id == id]
+    for m in i.found { if m.id != id { first.push(m.clone()) } }
+    i.found = first
+}
+
+priv fn Inquiry.hear_claude(mut i: Inquiry, top: std.json.Cursor) fails { std.json.Bad } {
+    if top.str_or("type", "")? != "control_response" { return }
+    i.over = true
+    let list: std.json.Cursor = top.field("response")?.field("response")?.field("models")?
+    let usual: str = ""
+    let ids: Vec<(str, str)> = []
+    while list.next_elem()? is .Some(m) {
+        let id: str = m.str_or("value", "")?
+        let real: str = m.str_or("resolvedModel", "")?
+        // It only says which of the others is used when nobody chooses.
+        if id == "default" { usual = real; continue }
+        if id.len() == 0 { continue }
+        let name: str = m.str_or("displayName", id)?
+        let about: str = m.str_or("description", "")?
+        // With an API key, the version is only in the description: `Opus 5 · For hard work`.
+        if about.contains(" · ") {
+            let parts: Vec<str> = [p.clone() for p in about.split(" · ")]
+            if parts[0].starts_with("$name ") { name = parts[0].clone(); about = std.text.join(parts[1..].to_vec(), " · ") }
+        }
+        i.found.push(Model {
+            agent: i.agent.id.clone(),
+            id: id.clone(),
+            name,
+            about: tidy(about),
+            efforts: std.json.encode(if m.opt_field("supportedEffortLevels")? is .Some(l) { texts(l, "")? } else { [] }),
+            effort: "",
+            fast: if m.bool_or("supportsFastMode", false)? { "fast" } else { "" },
+            older: m.bool_or("overflow", false)?,
+        })
+        ids.push((id, real))
+    }
+    for (id, real) in ids { if real == usual && usual.len() > 0 { i.lead_with(id); break } }
+}
+
+priv fn Inquiry.hear_codex(mut i: Inquiry, top: std.json.Cursor) fails { std.json.Bad } {
+    if top.i64_or("id", 0)? < 2 { return }
+    if top.opt_field("error")? is .Some(_) { i.over = true; return }
+    let result: std.json.Cursor = top.field("result")?
+    let list: std.json.Cursor = result.field("data")?
+    let usual: str = ""
+    while list.next_elem()? is .Some(m) {
+        if m.bool_or("hidden", false)? { continue }
+        let id: str = m.str_or("model", m.str_or("id", "")?)?
+        if id.len() == 0 { continue }
+        let fast: str = ""
+        if m.opt_field("serviceTiers")? is .Some(tiers) {
+            while tiers.next_elem()? is .Some(t) { if std.text.ascii_lower_str(t.str_or("name", "")?) == "fast" { fast = t.str_or("id", "")? } }
+        }
+        i.found.push(Model {
+            agent: i.agent.id.clone(),
+            id: id.clone(),
+            name: m.str_or("displayName", id)?,
+            about: tidy(m.str_or("description", "")?),
+            efforts: std.json.encode(if m.opt_field("supportedReasoningEfforts")? is .Some(l) { texts(l, "reasoningEffort")? } else { [] }),
+            effort: m.str_or("defaultReasoningEffort", "")?,
+            fast,
+            older: (m.opt_str("upgrade")? ?? "").len() > 0,
+        })
+        if m.bool_or("isDefault", false)? { usual = id }
+    }
+    if usual.len() > 0 { i.lead_with(usual) }
+    let more: str = result.opt_str("nextCursor")? ?? ""
+    if more.len() > 0 && i.found.len() < 200 { i.out.push("{\"id\":3,\"method\":\"model/list\",\"params\":{\"cursor\":${std.json.encode(more)}}}") } else { i.over = true }
+}
+
+/// One of the settings an Agent Client Protocol agent offers for a conversation.
+pub struct Dial {
+    pub id: str,
+    pub now: str,
+    /// Each value and its name.
+    pub values: Vec<(str, str)>,
+}
+
+/// The setting among `options` whose id or category is `what`, if it is a choice.
+pub fn dial(options: std.json.Cursor, what: str) -> Option<Dial> fails { std.json.Bad } {
+    let list: std.json.Cursor = options.clone()
+    if !(list.kind()? is .Array) { return .None }
+    while list.next_elem()? is .Some(o) {
+        if o.str_or("id", "")? != what && (o.opt_str("category")? ?? "") != what { continue }
+        if o.str_or("type", "select")? != "select" { continue }
+        let values: Vec<(str, str)> = []
+        let entries: std.json.Cursor = o.field("options")?
+        while entries.next_elem()? is .Some(e) {
+            // Some come in groups.
+            if e.opt_field("options")? is .Some(group) {
+                while group.next_elem()? is .Some(g) { values.push((g.str_or("value", "")?, g.str_or("name", "")?)) }
+            } else { values.push((e.str_or("value", "")?, e.str_or("name", "")?)) }
+        }
+        return .Some(Dial { id: o.str_or("id", "")?, now: o.opt_str("currentValue")? ?? "", values })
+    }
+    .None
+}
+
+/// Writes down how hard the model that is selected now can be asked to think.
+priv fn Inquiry.learn_levels(mut i: Inquiry, options: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(model) = dial(options, "model")? else { return }
+    let .Some(level) = dial(options, "thought_level")? else { return }
+    for k in 0..i.found.len() {
+        if i.found[k].id != model.now { continue }
+        i.found[k].efforts = std.json.encode([v.clone() for (v, _) in level.values if v.len() > 0])
+        i.found[k].effort = level.now.clone()
+    }
+}
+
+priv fn Inquiry.hear_acp(mut i: Inquiry, top: std.json.Cursor) fails { std.json.Bad } {
+    if top.str_or("method", "")?.len() > 0 { return }
+    let number: i64 = top.i64_or("id", 0)?
+    let refused: bool = top.opt_field("error")? is .Some(_)
+    if refused && number != 5 { i.over = true; return }
+    if number == 1 { i.out.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"authenticate\",\"params\":{\"methodId\":${std.json.encode(i.login)}}}"); return }
+    if number == 4 { i.out.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":${std.json.encode(i.folder)},\"mcpServers\":[]}}"); return }
+    if number == 2 {
+        let result: std.json.Cursor = top.field("result")?
+        i.session = result.field("sessionId")?.as_str()?
+        let .Some(options) = result.opt_field("configOptions")? else { i.over = true; return }
+        let .Some(model) = dial(options, "model")? else { i.over = true; return }
+        for (id, name) in model.values {
+            if id.trim().len() == 0 || i.found.any({ m => m.id == id }) { continue }
+            let shown: str = if name.trim().len() == 0 { id.clone() } else if i.found.any({ m => m.name == name }) { "$name ($id)" } else { name.clone() }
+            i.found.push(Model { agent: i.agent.id.clone(), id: id.clone(), name: shown, about: "", efforts: "[]", effort: "", fast: "", older: false })
+            // It tells the levels of a model only while that is selected.
+            if id != model.now && i.unsure.len() < 40 { i.unsure.push(id.clone()) }
+        }
+        i.lead_with(model.now)
+        i.learn_levels(options)?
+    } else if number == 5 && !refused {
+        if top.field("result")?.opt_field("configOptions")? is .Some(options) { i.learn_levels(options)? }
+    } else if number != 5 { return }
+    let .Some(next) = (try i.unsure.remove(0)).ok() else { i.over = true; return }
+    i.out.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":${std.json.encode(i.session)},\"configId\":\"model\",\"value\":${std.json.encode(next)}}}")
+}
+
+/// How long a program may take to answer.
+const ASKING_MS: i64 = 45_000
+
+/// Asks an agent's program for its models. Empty when it does not say, as when nobody has signed in.
+pub fn ask_models(agent: Agent, office: Office) -> Vec<Model> needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let i: Inquiry = Inquiry.new(agent, office.work, office.login)
+    let acp: bool = agent.tongue is .Acp
+    std.sys.Fs.make_dir_all(office.work) catch { std.sys.IoError { .. } => return [] }
+    if acp { make_profile(office.profile) catch { std.sys.IoError { .. } => return [] } }
+    let cmd: std.sys.Command = std.sys.command(agent.program)
+    for a in i.args(office.profile) { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, office.work)
+    cmd.env = .Some(if acp { antigravity_env(office.env, office.profile, office.login) } else { office.env.clone() })
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => return [] }
+    let until: i64 = now_ms() + ASKING_MS
+    let heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    let aside: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        while !i.over && now_ms() < until {
+            for line in i.out { child.write_all("$line\n")? }
+            i.out.clear()
+            let got: u64 = child.read_stdout_within(mut heard, TICK_NS) catch {
+                std.sys.IoError { kind, path } => if kind is .TimedOut { 1 } else { fail std.sys.IoError { kind, path } },
+            }
+            let from: u64 = 0
+            for k in 0..heard.len() {
+                if heard.byte(k) != '\n' { continue }
+                i.hear(heard.to_str_range(from, k) ?? "")
+                from = k + 1
+            }
+            if from > 0 { heard = std.bytes.Bytes.from_vec(heard.view_range(from, heard.len()).to_vec()) }
+            if got == 0 || heard.len() > MAX_LINE { break }
+            let _ = child.read_stderr_within(mut aside, 1_000_000) catch { std.sys.IoError { .. } => 0 }
+            // It would wait for someone at a browser.
+            if acp && (move aside.into_str_lossy()).contains(SIGN_IN_LINK) { break }
+            aside = std.bytes.Bytes.new()
+        }
+    } catch { std.sys.IoError { .. } => {} }
+    fell(["${child.pid()}"])
+    child.abort()
+    i.found
+}
+
+// ---- remembering ----
+
+const MODEL_COLUMNS: str = "agent, id, name, about, efforts, effort, fast, older FROM models"
+
+/// Puts `models` in place of what was known of this agent's. Returns whether that changed anything.
+pub fn stock(agent: str, models: [Model]) -> bool needs { sql.Db } fails { sql.Error } {
+    let known: Vec<Model> = sql.query_as<Model>("SELECT $MODEL_COLUMNS WHERE agent = ? ORDER BY position", [sql.text(agent)])?
+    if known.len() == models.len() {
+        let same: bool = true
+        for i in 0..known.len() { if known[i] != models[i] { same = false } }
+        if same { return false }
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"DELETE FROM models WHERE agent = $agent")?
+        let position: i64 = 0
+        for m in models {
+            let _ = tx.exec(sql"INSERT OR IGNORE INTO models(agent, position, id, name, about, efforts, effort, fast, older) VALUES($agent, $position, ${m.id}, ${clip(m.name, 80)}, ${clip(m.about, 200)}, ${m.efforts}, ${m.effort}, ${m.fast}, ${m.older})")?
+            position += 1
+        }
+        touch(tx)?
+    })?
+    true
+}
+
+/// Everything there is to choose from, by agent, the usual one of each first. An agent that has not
+/// said yet can be chosen with whatever it is set to use.
+pub fn models_of(agents: [Agent]) -> Vec<Model> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Model> = []
+    for a in agents {
+        let list: Vec<Model> = sql.query_as<Model>("SELECT $MODEL_COLUMNS WHERE agent = ? ORDER BY position", [sql.text(a.id)])?
+        if list.len() == 0 { list.push(Model { agent: a.id.clone(), id: "", name: a.name.clone(), about: "Uses the model it is set to", efforts: "[]", effort: "", fast: "", older: false }) }
+        out.append_cloned(list)
+    }
+    out
+}
+
+/// What is known of a model, if its agent still offers it.
+pub fn model_named(agent: str, id: str) -> Option<Model> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Model>("SELECT $MODEL_COLUMNS WHERE agent = ? AND id = ?", [sql.text(agent), sql.text(id)])?
+}
+
+// ---- choosing ----
+
+/// Which agent and model work on a thread, and how. Whatever is empty is left to the agent, or to the
+/// server's settings.
+@derive(Eq, Show)
+pub struct Pick {
+    pub agent: str,
+    pub model: str = "",
+    pub effort: str = "",
+    pub fast: bool = false,
+    pub access: str = "",
+}
+
+/// What the server lets people choose from.
+pub struct Terms {
+    /// The usual one first.
+    pub agents: Vec<Agent>,
+    /// What threads start with.
+    pub access: Access = .Ask,
+    /// The most that anyone can give an agent.
+    pub limit: Access = .Full,
+}
+
+priv fn Access.rank(a: Access) -> i64 { match a { .Ask => 0, .Edits => 1, .Full => 2 } }
+pub fn Access.within(a: Access, limit: Access) -> Access { if a.rank() > limit.rank() { limit } else { a } }
+pub fn Access.word(a: Access) -> str { match a { .Ask => "ask", .Edits => "edits", .Full => "full" } }
+/// Nothing when `word` is none of `ask`, `edits` and `full`.
+pub fn access_of(word: str) -> Option<Access> {
+    if word == "ask" { .Some(.Ask) } else if word == "edits" { .Some(.Edits) } else if word == "full" { .Some(.Full) } else { .None }
+}
+
+/// Turns what somebody asked for into a [[Pick]], or says why it cannot be had. `agent` is who to use
+/// when no model was named, as older apps do.
+pub fn Terms.pick(t: Terms, run: muster.wire.Run, agent: str) -> Pick needs { sql.Db } fails { sql.Error, Refused } {
+    if t.agents.len() == 0 { fail Refused.Invalid { why: "This server has no agents set up." } }
+    if run.access.len() > 0 {
+        let .Some(wanted) = access_of(run.access) else { fail Refused.Invalid { why: "Permission is ask, edits or full." } }
+        if wanted.within(t.limit) != wanted { fail Refused.Invalid { why: "This server does not let agents do that much without asking." } }
+    }
+    if run.model.len() == 0 {
+        let who: str = if agent.len() == 0 { t.agents[0].id.clone() } else { agent.clone() }
+        if !t.agents.any({ a => a.id == who }) { fail Refused.Invalid { why: "That agent is not set up on this server." } }
+        return Pick { agent: who, access: run.access.clone() }
+    }
+    // Whatever the agent is set to use: what threads have that are older than this choice.
+    if run.model.ends_with("/") && run.effort.len() == 0 && !run.fast { return t.pick(muster.wire.Run { access: run.access.clone() }, run.model.replace("/", ""))? }
+    let .Some(m) = models_of(t.agents)?.find({ m => m.key() == run.model }) else { fail Refused.Invalid { why: "That model is not offered here any more. Choose another one." } }
+    if run.effort.len() > 0 && !m.levels().any({ e => e == run.effort }) { fail Refused.Invalid { why: "${m.name} does not have that level of reasoning." } }
+    if run.fast && m.fast.len() == 0 { fail Refused.Invalid { why: "${m.name} has no fast mode." } }
+    Pick { agent: m.agent.clone(), model: m.id.clone(), effort: run.effort.clone(), fast: run.fast, access: run.access.clone() }
+}
+
+/// What a member's next thread starts with: the model they chose last, if it can still be had.
+pub fn Terms.usual(t: Terms, member: i64) -> muster.wire.Run needs { sql.Db } fails { sql.Error } {
+    let last: str = sql"SELECT usual FROM members WHERE id = $member".scalar_opt<str>()? ?? ""
+    let run: muster.wire.Run = (try std.json.decode<muster.wire.Run>(last)).ok() ?? muster.wire.Run {}
+    let all: Vec<Model> = models_of(t.agents)?
+    let out: muster.wire.Run = muster.wire.Run { access: t.access.word() }
+    if all.len() == 0 { return out }
+    if all.find({ m => m.key() == run.model }) is .Some(m) {
+        out.model = run.model.clone()
+        out.effort = if m.levels().any({ e => e == run.effort }) { run.effort.clone() } else { m.effort.clone() }
+        out.fast = run.fast && m.fast.len() > 0
+    } else { out.model = all[0].key(); out.effort = all[0].effort.clone() }
+    out
+}
+
+/// Remembers a member's choice for their next thread. What an agent may do is chosen anew each time.
+pub fn remember_run(member: i64, run: muster.wire.Run) needs { sql.Db } fails { sql.Error } {
+    if run.model.len() == 0 { return }
+    let kept: str = std.json.encode(muster.wire.Run { access: "", ..run.clone() })
+    let _ = sql"UPDATE members SET usual = $kept WHERE id = $member".exec()?
+}
+
+/// Has something else work on a thread from its next turn on. An agent keeps its conversation until
+/// another one has really worked here.
+pub fn choose_run(member: i64, thread: i64, p: Pick) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let t: Thread = thread_for(.Member { id: member }, thread)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"UPDATE threads SET agent = ${p.agent}, model = ${p.model}, effort = ${p.effort}, fast = ${p.fast}, access = ${p.access} WHERE id = $thread")?
+        if p.agent != t.agent {
+            // Tasks and topics stay with the thread, whoever works in it. One agent has one thread for a topic.
+            let _ = tx.exec(sql"UPDATE tasks SET holder_agent = ${p.agent} WHERE holder_thread = $thread AND holder_agent = ${t.agent}")?
+            let _ = tx.exec(sql"UPDATE topic_threads SET agent = ${p.agent} WHERE thread_id = $thread AND topic_id NOT IN (SELECT topic_id FROM topic_threads WHERE agent = ${p.agent})")?
+        }
+        touch(tx)?
+    })?
+}
+
+/// Tells apart what threads were worked on with.
+pub fn Thread.stamp(t: Thread) -> str { "${t.agent}|${t.model}|${t.effort}|${if t.fast { "1" } else { "0" }}|${t.access}" }
+
+/// What works on a thread, for its log.
+pub fn run_words(t: Thread, agent: str, model: Option<Model>) -> str {
+    let parts: Vec<str> = [if model is .Some(m) { m.name.clone() } else if t.model.len() > 0 { t.model.clone() } else { agent.clone() }]
+    for p in [muster.wire.effort_name(t.effort), if t.fast { "Fast" } else { "" }, muster.wire.access_name(t.access)] { if p.len() > 0 { parts.push(p.clone()) } }
+    std.text.join(parts, " · ")
+}
+
+/// How much an agent may do in this turn without asking. Work that came from another agent, and not from
+/// a person, gets no more than the server gives by itself.
+pub fn reach(t: Thread, turn: Turn, office: Office) -> Access {
+    let given: Access = access_of(t.access) ?? office.access
+    (if turn.hops > 0 { given.within(office.access) } else { given }).within(office.limit)
+}

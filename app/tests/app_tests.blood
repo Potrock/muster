@@ -180,20 +180,103 @@ test "times, names and addresses read the way people write them" {
     assert muster.app.tidy_address("") == "http://127.0.0.1:4242"
 }
 
-test "new work goes to the agent chosen, until that agent is gone or someone else signs in" {
+/// A desk with models of two agents.
+fn stocked() -> muster.wire.Desk {
+    let d: muster.wire.Desk = desk([card(1, "resting", true)])
+    d.cards[0].agent = "claude"
+    d.cards[0].run = muster.wire.Run { model: "claude/opus", effort: "high" }
+    d.agents = [muster.wire.Agent { id: "claude", name: "Claude Code" }, muster.wire.Agent { id: "codex", name: "Codex" }]
+    d.models = [
+        muster.wire.Model { id: "claude/opus", agent: "claude", name: "Opus", efforts: ["low", "high", "max"] },
+        muster.wire.Model { id: "claude/old", agent: "claude", name: "Old Opus", older: true },
+        muster.wire.Model { id: "codex/sol", agent: "codex", name: "Sol", efforts: ["low", "high", "ultra"], effort: "low", fast: true },
+        muster.wire.Model { id: "codex/luna", agent: "codex", name: "Luna", efforts: ["medium", "high"], effort: "medium" },
+    ]
+    d.usual = muster.wire.Run { model: "claude/opus", access: "ask" }
+    d
+}
+
+test "new work starts with what was chosen, and the next one with the usual again" {
+    let s: muster.app.State = inbox([1])
+    let d: muster.wire.Desk = stocked()
+    tell(mut s, .Heard(.Fresh { desk: d.clone() }))
+    tell(mut s, .Go(.New))
+    assert s.run_here() == muster.wire.Run { model: "claude/opus" } && s.access_of(s.run_here()) == "ask"
+    tell(mut s, .ChooseModel("codex/sol"))
+    // The usual effort of one model makes way for that of the next. One that was chosen stays if it can.
+    assert s.run_here() == muster.wire.Run { model: "codex/sol", effort: "low" }
+    tell(mut s, .ChooseModel("codex/luna"))
+    assert s.run_here().effort == "medium"
+    tell(mut s, .ChooseEffort("high"))
+    tell(mut s, .ChooseModel("codex/sol"))
+    assert s.run_here().effort == "high"
+    tell(mut s, .ChooseFast(true))
+    tell(mut s, .ChooseAccess("edits"))
+    write(mut s, "Fix it")
+    s.jobs.clear()
+    tell(mut s, .Send)
+    assert s.jobs.len() == 1
+    let .Do { deed } = s.jobs[0].clone() else { assert false; return }
+    let .Open { ask } = deed else { assert false; return }
+    let run: muster.wire.Run = muster.wire.Run { model: "codex/sol", effort: "high", fast: true, access: "edits" }
+    assert ask == muster.wire.NewThread { project: 1, prompt: "Fix it", private: false, run: run.clone() }
+    assert s.run_here() == muster.wire.Run { model: "claude/opus" }
+    // Turned down: the words come back, and so does the choice.
+    tell(mut s, .Heard(.Refused { why: "No", deed: .Open { ask } }))
+    assert s.run_here() == run && s.draft.text() == "Fix it"
+    d.models.retain { m => m.agent == "claude" }
+    tell(mut s, .Heard(.Fresh { desk: d }))
+    assert s.run_here().model == "claude/opus"
+    tell(mut s, .SignOut)
+    assert s.run == muster.wire.Run {}
+}
+
+test "an open thread changes model at once, takes its agent along, and goes back when refused" {
+    let s: muster.app.State = inbox([1])
+    tell(mut s, .Heard(.Fresh { desk: stocked() }))
+    tell(mut s, .Open(1))
+    s.jobs.clear()
+    tell(mut s, .ChooseModel("codex/sol"))
+    assert s.desk.cards[0].agent == "codex" && s.desk.cards[0].run == muster.wire.Run { model: "codex/sol", effort: "high" }
+    assert s.jobs.len() == 1
+    let .Do { deed } = s.jobs[0].clone() else { assert false; return }
+    let .ChooseRun { thread, ask, .. } = deed else { assert false; return }
+    assert thread == 1 && ask.model == "codex/sol"
+    tell(mut s, .ChooseModel("codex/sol"))
+    assert s.jobs.len() == 1
+    tell(mut s, .Heard(.Refused { why: "No", deed }))
+    assert s.desk.cards[0].agent == "claude" && s.desk.cards[0].run.model == "claude/opus" && s.notice == "No"
+}
+
+fn names(s: muster.app.State) -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, list) in s.shelves() { for m in list { out.push(m.name.clone()) } }
+    out
+}
+
+test "the list of models leaves out older ones until they are wanted, and finds by name or agent" {
+    let s: muster.app.State = inbox([1])
+    tell(mut s, .Heard(.Fresh { desk: stocked() }))
+    assert names(s) == ["Opus", "Sol", "Luna"]
+    tell(mut s, .Fill(.ModelFind, "opus"))
+    assert names(s) == ["Opus", "Old Opus"]
+    tell(mut s, .Fill(.ModelFind, "codex"))
+    assert names(s) == ["Sol", "Luna"]
+    tell(mut s, .Fill(.ModelFind, ""))
+    tell(mut s, .OlderModels(true))
+    assert names(s).len() == 4
+    tell(mut s, .Choosing(.Model))
+    tell(mut s, .Escape)
+    assert s.choosing == .Nothing && s.page == .Inbox
+}
+
+test "a watch goes to the agent chosen, until that agent is gone or someone else signs in" {
     let s: muster.app.State = inbox([1])
     let d: muster.wire.Desk = desk([card(1, "resting", true)])
     d.agents = [muster.wire.Agent { id: "claude", name: "Claude Code" }, muster.wire.Agent { id: "codex", name: "Codex" }]
     tell(mut s, .Heard(.Fresh { desk: d.clone() }))
     tell(mut s, .ChooseAgent("codex"))
-    tell(mut s, .Go(.New))
-    write(mut s, "Fix it")
-    s.jobs.clear()
-    tell(mut s, .Send)
-    assert s.jobs.len() == 1
-    let .Do { deed } = s.jobs[0] else { assert false; return }
-    let .Open { ask } = deed else { assert false; return }
-    assert ask == muster.wire.NewThread { project: 1, prompt: "Fix it", private: false, agent: "codex" }
+    tell(mut s, .Go(.Board))
     tell(mut s, .Heard(.Fresh { desk: d.clone() }))
     assert s.agent == "codex"
     d.agents = [muster.wire.Agent { id: "claude", name: "Claude Code" }]

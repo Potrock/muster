@@ -7,7 +7,7 @@ pub fn needs_you(c: muster.wire.Card) -> bool { c.follows && !c.snoozed && (c.st
 /// Whether an agent is working on it right now, or about to.
 pub fn busy(c: muster.wire.Card) -> bool { c.status == "queued" || c.status == "running" }
 
-pub fn by_agent(kind: str) -> bool { kind != "message" && kind != "note" && kind != "nudge" && kind != "scheduled" && kind != "board" }
+pub fn by_agent(kind: str) -> bool { kind != "message" && kind != "note" && kind != "nudge" && kind != "scheduled" && kind != "board" && kind != "switched" }
 
 /// Whether this stays between the agent and the thread: a permission, or a question. The rest sends something out.
 pub fn at_home(e: muster.wire.Entry) -> bool { (e.kind == "request" || e.kind == "approved" || e.kind == "declined") && e.amount >= 1 }

@@ -51,6 +51,11 @@ pub service Api {
     @http.headers(pass: "Authorization")
     fn mark(id: i64, mark: str, pass: str) -> () fails { http.Answered }
 
+    /// Changes what works on a thread, from its next turn on.
+    @http.post(path: "/threads/{id}/run")
+    @http.headers(pass: "Authorization")
+    fn choose_run(id: i64, pass: str, ask: Run) -> () fails { http.Answered }
+
     @http.post(path: "/approvals/{id}")
     @http.headers(pass: "Authorization")
     fn decide(id: i64, pass: str, ask: Verdict) -> () fails { http.Answered }

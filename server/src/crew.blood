@@ -11,7 +11,9 @@ pub struct Office {
     pub agents: Vec<Agent>,
     /// The folder that holds each thread's own. An absolute path.
     pub work: str,
+    /// What agents may do in a thread where nobody chose, and the most anyone can choose.
     pub access: Access = .Ask,
+    pub limit: Access = .Full,
     /// The environment the programs get, as `NAME=value`.
     pub env: Vec<str>,
     /// Where Muster's own tools answer.
@@ -102,17 +104,18 @@ priv fn unheard(thread: i64, after: i64) -> Vec<Event> needs { sql.Db } fails { 
 
 /// The thread so far, for an agent that has lost its own memory of it.
 priv fn recap(thread: i64, upto: i64) -> str needs { sql.Db } fails { sql.Error } {
-    let out: str = "[Muster] Your earlier conversation in this thread is gone. This is what the thread's log says about it.\n"
+    let out: str = "[Muster] You do not remember this thread: another agent worked on it before you, or your earlier conversation is gone. This is what its log says.\n"
     for e in thread_events(thread, 80)? {
         // The agent is told these next, in full.
         if e.id > upto && (e.kind == "message" || e.kind == "note" || e.kind == "nudge" || e.kind == "scheduled" || e.kind == "board") { continue }
-        let who: str = if e.who.len() > 0 { e.who.clone() } else if by_you(e.kind) { "You" } else { "Muster" }
+        if e.kind == "switched" { continue }
+        let who: str = if e.who.len() > 0 { e.who.clone() } else if by_agent(e.kind) { "The agent" } else { "Muster" }
         out.push("\n[${utc_stamp(e.at_ms)} UTC] $who, ${e.kind}: ${clip(e.body, 1_500)}${if e.kind == "approved" && e.amount == 2 { " (${e.detail})" } else { "" }}")
     }
     out
 }
 
-priv fn by_you(kind: str) -> bool { kind == "reply" || kind == "finish" || kind == "command" || kind == "edit" || kind == "lookup" || kind == "request" }
+priv fn by_agent(kind: str) -> bool { kind == "reply" || kind == "finish" || kind == "command" || kind == "edit" || kind == "lookup" || kind == "request" }
 
 /// What a person was asked, from the call that asked it.
 priv fn asked_text(input: str) -> str {
@@ -241,6 +244,10 @@ priv struct Shift {
     turn: Turn,
     brief: Brief,
     talk: Talk,
+    /// The agent at work, and what to log about a change of model once it has begun.
+    agent: str,
+    ran: str,
+    changed: str,
     began: bool = false,
     /// What it said last. It becomes the report if nothing else follows.
     said: str = "",
@@ -306,15 +313,16 @@ priv fn Shift.stay_awake(mut s: Shift, at: i64) needs { Hands } {
 }
 
 /// The agent has taken up what it was told.
-priv fn Shift.take_up(mut s: Shift, session: str) needs { sql.Db } fails { sql.Error } {
+priv fn Shift.take_up(mut s: Shift, session: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     s.began = true
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        let _ = tx.exec(sql"UPDATE threads SET session = $session, absorbed_event = max(absorbed_event, ${s.brief.upto}) WHERE id = ${s.turn.thread_id}")?
+        let _ = tx.exec(sql"UPDATE threads SET session = $session, session_agent = ${s.agent}, ran = ${s.ran}, absorbed_event = max(absorbed_event, ${s.brief.upto}) WHERE id = ${s.turn.thread_id}")?
         let _ = tx.exec(sql"UPDATE turns SET steps = steps + 1 WHERE id = ${s.turn.id}")?
         for id in s.brief.told {
             // A yes stays on file until the agent asks again and gets it.
             let _ = tx.exec(sql"UPDATE calls SET output = CASE WHEN state = 'ready' THEN 'told' ELSE output END, settled = (state = 'done') WHERE id = $id")?
         }
+        if s.changed.len() > 0 { let _ = record(tx, Note { thread: s.turn.thread_id, kind: "switched", body: s.changed.clone() })? }
     })?
 }
 
@@ -548,7 +556,10 @@ priv fn run_shift(turn_id: i64, agent: Agent, office: Office) -> Next
     }
     let calls: Vec<Call> = unsettled(turn.id)?
     if calls.any({ c => c.state == "held" }) { return park(turn)? }
-    let session: str = sql"SELECT session FROM threads WHERE id = ${t.id}".scalar<str>()?
+    // Another agent's conversation is of no use to this one.
+    let session: str = sql"SELECT CASE WHEN session_agent IN ('', ${agent.id}) THEN session ELSE '' END FROM threads WHERE id = ${t.id}".scalar<str>()?
+    let ran: str = sql"SELECT ran FROM threads WHERE id = ${t.id}".scalar<str>()?
+    let model: Option<Model> = if t.model.len() > 0 { model_named(agent.id, t.model)? } else { .None }
     let b: Brief = brief(turn, session, calls)?
     let news: bool = b.told.len() > 0 || unheard(t.id, 0)?.any({ e => e.id == b.upto && e.kind != "note" }) && b.upto > sql"SELECT absorbed_event FROM threads WHERE id = ${t.id}".scalar<i64>()?
     // It had already reported when Muster stopped.
@@ -566,7 +577,10 @@ priv fn run_shift(turn_id: i64, agent: Agent, office: Office) -> Next
         rules,
         prompt: b.prompt.clone(),
         session: session.clone(),
-        access: office.access,
+        access: reach(t, turn, office),
+        model: t.model.clone(),
+        effort: t.effort.clone(),
+        fast: if t.fast { match model { .Some(m) => m.fast.clone(), .None => "" } } else { "" },
         tools_url: office.tools_url.clone(),
         tools_key: key.clone(),
         login: office.login.clone(),
@@ -586,7 +600,7 @@ priv fn run_shift(turn_id: i64, agent: Agent, office: Office) -> Next
         std.sys.IoError { kind, .. } => { fail_turn(turn, "${agent.name} could not be started: $kind.")?; return .Yield },
     }
     let at: i64 = now_ms()
-    let s: Shift = Shift { turn: turn.clone(), passed: b.upto, brief: b, talk: Talk.new(move start), started_ms: at, place: post.place.clone() }
+    let s: Shift = Shift { turn: turn.clone(), passed: b.upto, brief: b, talk: Talk.new(move start), started_ms: at, place: post.place.clone(), agent: agent.id.clone(), ran: t.stamp(), changed: if ran.len() > 0 && ran != t.stamp() { run_words(t, agent.name, model) } else { "" } }
     let pid: str = "${child.pid()}"
     let finish: Finish = try {
         let mark: str = "$pid ${started(pid)}"
@@ -639,12 +653,14 @@ priv fn run_shift(turn_id: i64, agent: Agent, office: Office) -> Next
 
 /// Works on a claimed turn with whichever agent its thread belongs to.
 pub fn attend(turn: Turn, office: Office) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, Outside, Hands } fails { sql.Error, std.os.Errno } {
-    let id: str = thread_by_id(turn.thread_id)?.agent
-    let .Some(agent) = office.agents.find({ a => a.id == id }) else {
-        let name: str = "The agent this thread belongs to"
-        for a in known_agents() { if a.id == id { name = a.name.clone() } }
-        fail_turn(turn, "$name is not set up on Muster's server.")?
-        return
+    loop {
+        let id: str = thread_by_id(turn.thread_id)?.agent
+        let .Some(agent) = office.agents.find({ a => a.id == id }) else {
+            let name: str = "The agent this thread belongs to"
+            for a in known_agents() { if a.id == id { name = a.name.clone() } }
+            fail_turn(turn, "$name is not set up on Muster's server.")?
+            return
+        }
+        if !(run_shift(turn.id, agent, office)? is .Continue) { return }
     }
-    while run_shift(turn.id, agent, office)? is .Continue {}
 }

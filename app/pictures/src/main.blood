@@ -30,6 +30,39 @@ What I checked:
 - Refunds still go through the normal path
 """
 
+/// The models two agents listed on the day this was written.
+fn models() -> Vec<muster.wire.Model> {
+    [
+        muster.wire.Model { id: "claude/opus", agent: "claude", name: "Opus 5.6", about: "For complex work and everyday tasks", efforts: ["low", "medium", "high", "xhigh", "max"], effort: "", fast: false, older: false },
+        muster.wire.Model { id: "claude/fable", agent: "claude", name: "Fable 5.2", about: "For your toughest challenges", efforts: ["low", "medium", "high", "xhigh", "max"], effort: "", fast: true, older: false },
+        muster.wire.Model { id: "claude/sonnet", agent: "claude", name: "Sonnet 5.6", about: "Most efficient for simpler tasks", efforts: ["low", "medium", "high", "xhigh", "max"], effort: "", fast: false, older: false },
+        muster.wire.Model { id: "claude/haiku", agent: "claude", name: "Haiku 5.5", about: "Fastest for quick answers", efforts: ["low", "medium", "high", "xhigh", "max"], effort: "", fast: false, older: false },
+        muster.wire.Model { id: "claude/claude-opus-5-5", agent: "claude", name: "Opus 5.5", about: "For complex work and everyday tasks", efforts: ["low", "medium", "high", "xhigh", "max"], effort: "", fast: true, older: true },
+        muster.wire.Model { id: "claude/claude-sonnet-5-5", agent: "claude", name: "Sonnet 5.5", about: "Most efficient for simpler tasks", efforts: ["low", "medium", "high", "xhigh", "max"], effort: "", fast: false, older: true },
+        muster.wire.Model { id: "claude/claude-fable-5-1", agent: "claude", name: "Fable 5.1", about: "For your toughest challenges", efforts: ["low", "medium", "high", "xhigh", "max"], effort: "", fast: false, older: true },
+        muster.wire.Model { id: "claude/claude-haiku-4-5-20251001", agent: "claude", name: "Haiku 4.5", about: "Fastest for quick answers", efforts: [], effort: "", fast: false, older: true },
+        muster.wire.Model { id: "claude/claude-sonnet-5", agent: "claude", name: "Sonnet 5", about: "Most efficient for simpler tasks", efforts: ["low", "medium", "high", "xhigh", "max"], effort: "", fast: false, older: true },
+        muster.wire.Model { id: "claude/claude-opus-5", agent: "claude", name: "Opus 5", about: "For complex work and everyday tasks", efforts: ["low", "medium", "high", "xhigh", "max"], effort: "", fast: true, older: true },
+        muster.wire.Model { id: "claude/claude-fable-5", agent: "claude", name: "Fable 5", about: "For your toughest challenges", efforts: ["low", "medium", "high", "xhigh", "max"], effort: "", fast: false, older: true },
+        muster.wire.Model { id: "claude/claude-opus-4-8", agent: "claude", name: "Opus 4.8", about: "For complex work and everyday tasks", efforts: ["low", "medium", "high", "xhigh", "max"], effort: "", fast: true, older: true },
+        muster.wire.Model { id: "claude/claude-opus-4-7", agent: "claude", name: "Opus 4.7", about: "For complex work and everyday tasks", efforts: ["low", "medium", "high", "xhigh", "max"], effort: "", fast: false, older: true },
+        muster.wire.Model { id: "claude/claude-opus-4-6", agent: "claude", name: "Opus 4.6", about: "For complex work and everyday tasks", efforts: ["low", "medium", "high", "max"], effort: "", fast: false, older: true },
+        muster.wire.Model { id: "codex/gpt-6.3-astra", agent: "codex", name: "GPT-6.3-Astra", about: "Our most capable and intuitive model.", efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"], effort: "low", fast: true, older: false },
+        muster.wire.Model { id: "codex/gpt-6.2-sol", agent: "codex", name: "GPT-6.2-Sol", about: "Fast, go-to model for coding and everyday work.", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], effort: "low", fast: true, older: false },
+        muster.wire.Model { id: "codex/gpt-6.2-astra", agent: "codex", name: "GPT-6.2-Astra", about: "Previous generation model for complex coding and professional work.", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], effort: "low", fast: true, older: false },
+        muster.wire.Model { id: "codex/gpt-6.1-terra", agent: "codex", name: "GPT-6.1 Terra", about: "Efficient model that excels at visual understanding and computer use.", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], effort: "low", fast: true, older: false },
+        muster.wire.Model { id: "codex/gpt-6.1-sol", agent: "codex", name: "GPT-6.1-Sol", about: "Previous generation model for coding and everyday work.", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], effort: "low", fast: true, older: false },
+        muster.wire.Model { id: "codex/gpt-6-astra", agent: "codex", name: "GPT-6-Astra", about: "Previous generation model for complex coding and professional work.", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], effort: "low", fast: true, older: false },
+        muster.wire.Model { id: "codex/gpt-6-sol", agent: "codex", name: "GPT-6-Sol", about: "Legacy model for coding and everyday work.", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], effort: "medium", fast: true, older: false },
+        muster.wire.Model { id: "codex/gpt-6-luna", agent: "codex", name: "GPT-6-Luna", about: "Fast and affordable model for easier tasks.", efforts: ["low", "medium", "high", "xhigh", "max"], effort: "medium", fast: true, older: false },
+        muster.wire.Model { id: "codex/gpt-5.6-sol", agent: "codex", name: "GPT-5.6-Sol", about: "Legacy model for coding and everyday work.", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], effort: "low", fast: true, older: true },
+        muster.wire.Model { id: "codex/gpt-5.6-terra", agent: "codex", name: "GPT-5.6-Terra", about: "Legacy balanced model for agentic coding.", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], effort: "medium", fast: true, older: true },
+        muster.wire.Model { id: "codex/gpt-5.6-luna", agent: "codex", name: "GPT-5.6-Luna", about: "Legacy fast model for simpler tasks.", efforts: ["low", "medium", "high", "xhigh", "max"], effort: "medium", fast: true, older: true },
+        muster.wire.Model { id: "codex/gpt-5.5", agent: "codex", name: "GPT-5.5", about: "Legacy coding model.", efforts: ["low", "medium", "high", "xhigh"], effort: "medium", fast: true, older: true },
+        muster.wire.Model { id: "antigravity/", agent: "antigravity", name: "Antigravity", about: "Uses the model it is set to" },
+    ]
+}
+
 fn desk() -> muster.wire.Desk {
     let steps: Vec<muster.wire.Step> = [step(1, "Open a pull request with the guard and a regression test", true), step(2, "Draft the refund email for the 31 customers", false), step(3, "Check whether subscriptions have the same gap", false)]
     muster.wire.Desk {
@@ -59,6 +92,8 @@ fn desk() -> muster.wire.Desk {
         ],
         thread: [],
         agents: [muster.wire.Agent { id: "claude", name: "Claude Code" }, muster.wire.Agent { id: "codex", name: "Codex" }, muster.wire.Agent { id: "antigravity", name: "Antigravity" }],
+        models: models(),
+        usual: muster.wire.Run { model: "claude/opus", effort: "medium", access: "ask" },
     }
 }
 
@@ -123,6 +158,7 @@ fn working() -> muster.wire.Thread {
         id: 4, turn: 7, steps: [], approvals: [], since_ms: NOW - 72_000, doing: "python verify.py --sample 5000",
         entries: [
             event(21, "message", "Mira Okafor", "Move the search index to the new cluster without downtime.", "", 0, 2),
+            event(26, "switched", "", "GPT-6.3-Astra · High · Fast", "", 0, 2),
             event(22, "reply", "Agent", "I’ll copy the index first, then compare a sample before switching reads over.", "", 0, 2),
             event(23, "command", "Agent", "python copy_index.py --to search-b", "copied 1,204,331 documents\nlag: 0", 0, 1),
             event(24, "command", "Agent", "python verify.py --sample 500", "3 of 500 differ: stale price", 1, 1),
@@ -175,7 +211,9 @@ fn open_topic() -> muster.wire.OpenTopic {
 }
 
 fn scene(name: str, dark: bool) -> muster.app.State {
-    let s: muster.app.State = muster.app.State { dark, starting: false, page: .Inbox, desk: desk(), now_ms: NOW, picked: 1, writing_to: 1, into: 2, address: "https://muster.example.com" }
+    let desk: muster.wire.Desk = desk()
+    for i in 0..desk.cards.len() { desk.cards[i].run = if desk.cards[i].id == 4 { muster.wire.Run { model: "codex/gpt-6.3-astra", effort: "high", fast: true } } else { muster.wire.Run { model: "claude/opus", effort: "medium" } } }
+    let s: muster.app.State = muster.app.State { dark, starting: false, page: .Inbox, desk, now_ms: NOW, picked: 1, writing_to: 1, into: 2, address: "https://muster.example.com" }
     if name == "approval" { s.picked = 2; s.writing_to = 2 }
     if name == "thread" || name == "unfolded" { s.page = .Thread; s.open = 1; s.thread = .Some(talk()) }
     if name == "unfolded" { s.unfolded = [5] }
@@ -184,11 +222,12 @@ fn scene(name: str, dark: bool) -> muster.app.State {
         s.page = .Thread; s.open = 4; s.writing_to = 4; s.thread = .Some(if name == "asking" { asking() } else { wondering() })
         for i in 0..s.desk.cards.len() { if s.desk.cards[i].id == 4 { s.desk.cards[i].status = "waiting"; s.desk.cards[i].agent = "codex"; s.desk.cards[i].title = "Require a currency on every order" } }
     }
-    if name == "new" {
+    if name == "new" || name == "models" || name == "permission" {
         s.page = .New
         s.draft = muster.app.Draft.new("Compare what customers search for with what we stock, and list the twenty biggest gaps.\n\nUse the last 90 days, and leave out anything we already have on order.")
         s.draft.focused = true
-        s.agent = "claude"
+        if name == "models" { s.choosing = .Model; s.run = muster.wire.Run { model: "claude/fable", effort: "high", fast: true } }
+        if name == "permission" { s.choosing = .Access }
     }
     if name == "search" {
         s.page = .Search; s.find = "index"; s.found_for = "index"
@@ -227,6 +266,7 @@ fn scene(name: str, dark: bool) -> muster.app.State {
             event(64, "posted", "Agent", "Asked a person about “Move saved cards to the new vault”", "Should I copy them too?", 41, 6),
         ] })
     }
+    if name == "changing" { s.page = .Thread; s.open = 4; s.writing_to = 4; s.thread = .Some(working()); s.choosing = .Model; s.shelf = "codex" }
     if name == "schedules" { s.page = .Schedules }
     if name == "clear" { for i in 0..s.desk.cards.len() { s.desk.cards[i].unread = false; if s.desk.cards[i].status == "waiting" { s.desk.cards[i].status = "resting" } } }
     if name == "sign-in" { s.page = .SignIn }
@@ -237,7 +277,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let folder: str = std.sys.Env.arg(0) ?? "."
         let only: str = std.sys.Env.arg(1) ?? ""
-        for name in ["inbox", "approval", "thread", "unfolded", "working", "asking", "wondering", "new", "search", "schedules", "clear", "sign-in", "board", "channel", "topic", "tasks", "inbox-board", "told"] {
+        for name in ["inbox", "approval", "thread", "unfolded", "working", "asking", "wondering", "new", "search", "schedules", "clear", "sign-in", "board", "channel", "topic", "tasks", "inbox-board", "told", "models", "permission", "changing"] {
             if only.len() > 0 && only != name { continue }
             for dark in [false, true] { shoot(scene(name, dark), "$folder/$name-${if dark { "dark" } else { "light" }}.png") }
         }

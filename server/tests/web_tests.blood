@@ -24,7 +24,7 @@ fn refusal(e: http.ClientError) -> (u16, str) {
 }
 
 test "a thread opened over the API shows up on its owner's desk with everything in it" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.App, http.Call.Loopback } {
         let c: Crew = crew()?
         let ana: str = pass_for("ana")?
         let made: muster.wire.Made = api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Tidy the footer" })?
@@ -43,7 +43,7 @@ test "a thread opened over the API shows up on its owner's desk with everything 
 }
 
 test "a private thread is missing for everyone else, in every call" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.App, http.Call.Loopback } {
         let c: Crew = crew()?
         let ana: str = pass_for("ana")?
         let ben: str = pass_for("ben")?
@@ -60,7 +60,7 @@ test "a private thread is missing for everyone else, in every call" {
 }
 
 test "calls without a good session are turned away, and signing out ends one" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.App, http.Call.Loopback } {
         let _ = crew()?
         let ana: str = pass_for("ana")?
         let wrong: u16 = try { let _ = api().sign_in(muster.wire.SignIn { key: "nope" })?; 200 } catch { e => refusal(e).0 }
@@ -76,7 +76,7 @@ test "calls without a good session are turned away, and signing out ends one" {
 }
 
 test "a refusal says why in words the app can show" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.App, http.Call.Loopback } {
         let c: Crew = crew()?
         let ana: str = pass_for("ana")?
         let (code, why): (u16, str) = try { let _ = api().add_project(ana, muster.wire.NewProject { slug: "Not Good", name: "x" })?; (200, "") } catch { e => refusal(e) }
@@ -91,7 +91,7 @@ test "a refusal says why in words the app can show" {
 }
 
 test "the board works over the API: a task is handed out, asked about, answered and finished" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front([known("claude"), known("codex")]), muster.wire.Api.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude"), known("codex")] }), muster.wire.Api.App, http.Call.Loopback } {
         let c: Crew = crew()?
         muster.enlist([known("claude"), known("codex")])?
         let ana: str = pass_for("ana")?
@@ -134,5 +134,30 @@ test "the board works over the API: a task is handed out, asked about, answered 
         assert try { api().edit_post(talk, ben, muster.wire.Words { body: "Mine now" })?; false } catch { e => refusal(e).0 >= 400 }
         assert try { let _ = api().board("Bearer nothing", "", 0, false)?; false } catch { e => refusal(e).0 == 401 }
         assert try { let _ = api().add_topic("", muster.wire.NewTopic { channel: "web", body: "Hi" })?; false } catch { e => refusal(e).0 == 401 }
+    }
+}
+
+test "a model is chosen for a thread and a schedule over the API, and changed later" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude"), known("codex")] }), muster.wire.Api.App, http.Call.Loopback } {
+        let c: Crew = crew()?
+        let _ = shelf()?
+        let ana: str = pass_for("ana")?
+        let first: muster.wire.Desk = api().desk(ana, 0)?
+        assert [m.id.clone() for m in first.models] == ["claude/opus", "claude/fable", "codex/sol"] && first.usual.model == "claude/opus" && first.access_limit == "full"
+        let run: muster.wire.Run = muster.wire.Run { model: "codex/sol", effort: "ultra", fast: true, access: "full" }
+        let id: i64 = api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Go", run: run.clone() })?.id
+        let _ = api().add_schedule(ana, muster.wire.NewSchedule { project: c.project, title: "Sweep", prompt: "Sweep", every_min: 60, first_ms: 9_000_000_000_000, run: run.clone() })?
+        let desk: muster.wire.Desk = api().desk(ana, id)?
+        assert desk.cards[0].run == run && desk.cards[0].agent == "codex" && desk.schedules[0].run == run
+        assert desk.usual == muster.wire.Run { access: "ask", ..run }
+        api().choose_run(id, ana, muster.wire.Run { model: "claude/fable", effort: "high" })?
+        let desk: muster.wire.Desk = api().desk(ana, id)?
+        assert desk.cards[0].agent == "claude" && desk.cards[0].run == muster.wire.Run { model: "claude/fable", effort: "high" }
+        // A thread from before there was a choice can be allowed more without choosing a model.
+        let old: i64 = api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Go", agent: "codex" })?.id
+        api().choose_run(old, ana, muster.wire.Run { model: "codex/", access: "edits" })?
+        assert api().desk(ana, 0)?.cards.any({ x => x.id == old && x.agent == "codex" && x.run == muster.wire.Run { model: "codex/", access: "edits" } })
+        let why: str = try { api().choose_run(id, ana, muster.wire.Run { model: "claude/none" })?; "" } catch { e => refusal(e).1 }
+        assert why.contains("Choose another one")
     }
 }

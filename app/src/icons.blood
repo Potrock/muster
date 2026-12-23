@@ -2,7 +2,7 @@
 namespace muster.app
 
 @derive(Copy, Eq)
-pub enum Glyph { Inbox, Search, Clock, Compose, Check, Pin, Snooze, Send, Stop, Retry, Lock, Terminal, Arrow, Chevron, Down, Plus, Close, Branch, Bolt, Warn, Out, Copy, Note, Board, Tasks, Hash, Bell, More, Back }
+pub enum Glyph { Inbox, Search, Clock, Compose, Check, Pin, Snooze, Send, Stop, Retry, Lock, Terminal, Arrow, Chevron, Down, Plus, Close, Branch, Bolt, Warn, Out, Copy, Note, Board, Tasks, Hash, Bell, More, Back, Shield }
 
 pub fn icon(mut v: ui.View<Msg>, key: str, glyph: Glyph, size: f32, ink: ui.Color) {
     let k: f32 = size / 24.0
@@ -66,6 +66,7 @@ pub fn icon(mut v: ui.View<Msg>, key: str, glyph: Glyph, size: f32, ink: ui.Colo
                 c.arc(at(k, 12.0, 10.5), 5.2 * k, 3.14159, 6.28318, pen)
                 path(mut c, k, pen, [(10.5, 20.3), (13.5, 20.3)], [])
             },
+            .Shield => path(mut c, k, pen, [(12.0, 3.5), (19.0, 6.2), (19.0, 11.5), (17.0, 16.5), (12.0, 20.5), (7.0, 16.5), (5.0, 11.5), (5.0, 6.2), (12.0, 3.5)], []),
             .More => for x in [5.0f32, 12.0, 19.0] { c.arc(at(k, x, 12.0), 0.9 * k, 0.0, 6.28318, pen) },
             .Back => path(mut c, k, pen, [(19.0, 12.0), (5.0, 12.0)], [(11.0, 6.0), (5.0, 12.0), (11.0, 18.0)]),
             .Note => path(mut c, k, pen, [(5.0, 5.0), (19.0, 5.0), (19.0, 16.0), (12.0, 16.0), (8.0, 20.0), (8.0, 16.0), (5.0, 16.0), (5.0, 5.0)], []),

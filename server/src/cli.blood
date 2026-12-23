@@ -56,6 +56,11 @@ pub struct Start {
     /// The conversation to go on with, or empty for a new one.
     pub session: str = "",
     pub access: Access = .Ask,
+    /// The agent's own name for the model and for how hard to think. It decides itself when they are empty.
+    pub model: str = "",
+    pub effort: str = "",
+    /// What it calls answering faster, when that is wanted.
+    pub fast: str = "",
     /// Where Muster's own tools answer, and the key they want.
     pub tools_url: str = "",
     pub tools_key: str = "",
@@ -233,6 +238,11 @@ pub fn Start.args(s: Start) -> Vec<str> {
             }
             for a in ["--allowedTools", allowed, "--mcp-config", "{\"mcpServers\":{$servers}}"] { args.push(a.clone()) }
             if s.session.len() > 0 { args.push("--resume"); args.push(s.session.clone()) }
+            if s.model.len() > 0 {
+                // Whoever chose the model also chose this, whatever the program is set to.
+                for a in ["--model", s.model.clone(), "--settings", "{\"fastMode\":${s.fast.len() > 0}}"] { args.push(a.clone()) }
+            }
+            if s.effort.len() > 0 { args.push("--effort"); args.push(s.effort.clone()) }
             args
         },
     }
@@ -515,11 +525,21 @@ priv fn Talk.codex_open(mut t: Talk) {
     // The sandbox is a machine of its own, so there is nothing to fence in there, only things to ask about.
     if t.start.away is .Helper { .. } { sandbox = "danger-full-access"; if t.start.access is .Edits { policy = "untrusted" } }
     let place: str = t.codex_place()
-    let tools: str = "{\"mcp_servers\":{\"muster\":{\"url\":${q(t.start.tools_url)},\"bearer_token_env_var\":${q(TOOLS_KEY)},\"default_tools_approval_mode\":\"approve\"}}}"
-    let common: str = "\"cwd\":${q(t.start.folder)},\"approvalPolicy\":\"$policy\",\"sandbox\":\"$sandbox\",\"developerInstructions\":${q(t.start.rules)},\"config\":$tools"
+    // A conversation is held at the effort it was opened with, so that belongs here as well as in the turn.
+    let effort: str = if t.start.effort.len() > 0 { ",\"model_reasoning_effort\":${q(t.start.effort)}" } else { "" }
+    let model: str = if t.start.model.len() > 0 { "\"model\":${q(t.start.model)}," } else { "" }
+    let tools: str = "{\"mcp_servers\":{\"muster\":{\"url\":${q(t.start.tools_url)},\"bearer_token_env_var\":${q(TOOLS_KEY)},\"default_tools_approval_mode\":\"approve\"}}$effort}"
+    let common: str = "$model\"cwd\":${q(t.start.folder)},\"approvalPolicy\":\"$policy\",\"sandbox\":\"$sandbox\",\"developerInstructions\":${q(t.start.rules)},\"config\":$tools"
     let session: str = t.start.session.clone()
     if session.len() == 0 { t.request(2, "thread/start", "{$common$place}") }
     else { t.request(2, "thread/resume", "{\"threadId\":${q(session)},\"excludeTurns\":true,$common}") }
+}
+
+/// What this turn is worked on with. Codex would otherwise go on with what the conversation had before.
+priv fn Talk.codex_run(t: Talk) -> str {
+    if t.start.model.len() == 0 { return "" }
+    let effort: str = if t.start.effort.len() > 0 { ",\"effort\":${q(t.start.effort)}" } else { "" }
+    ",\"model\":${q(t.start.model)}$effort,\"serviceTier\":${if t.start.fast.len() > 0 { q(t.start.fast) } else { "null" }}"
 }
 
 /// The command as the agent wrote it, without the shell Codex wraps around it.
@@ -581,7 +601,7 @@ priv fn Talk.hear_codex(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>)
         } else if number == 11 { t.codex_open()
         } else if number == 2 {
             t.session = result.field("thread")?.field("id")?.as_str()?
-            t.request(3, "turn/start", "{\"threadId\":${q(t.session)},\"input\":[{\"type\":\"text\",\"text\":${q(t.start.prompt)}}]${t.codex_place()}}")
+            t.request(3, "turn/start", "{\"threadId\":${q(t.session)},\"input\":[{\"type\":\"text\",\"text\":${q(t.start.prompt)}}]${t.codex_run()}${t.codex_place()}}")
         } else if number == 3 { t.turn = result.field("turn")?.field("id")?.as_str()? }
         else if number == 20 && t.unread > 0 { t.unread -= 1; words.push(.Took) }
         return
@@ -686,6 +706,18 @@ priv fn Talk.acp_open(mut t: Talk) {
 
 priv fn Talk.prompt(mut t: Talk, words: str) {
     t.request(t.newest, "session/prompt", "{\"sessionId\":${q(t.session)},\"prompt\":[{\"type\":\"text\",\"text\":${q(words)}}]}")
+}
+
+/// Changes a setting of the conversation.
+priv fn Talk.turn_dial(mut t: Talk, id: i64, name: str, value: str) {
+    t.request(id, "session/set_config_option", "{\"sessionId\":${q(t.session)},\"configId\":${q(name)},\"value\":${q(value)}}")
+}
+
+/// Sends what the turn is about, once everything is set.
+priv fn Talk.acp_begin(mut t: Talk) {
+    t.prompted = true
+    // Without a place for standing instructions, they open the conversation.
+    t.prompt(if t.start.session.len() == 0 && !t.ruled { "${t.start.rules}\n\n${t.start.prompt}" } else { t.start.prompt.clone() })
 }
 
 /// Ends the paragraph that was arriving.
@@ -814,7 +846,7 @@ priv fn Talk.hear_acp(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>) f
 }
 
 priv fn Talk.acp_answered(mut t: Talk, number: i64, top: std.json.Cursor, mut words: Vec<Word>) fails { std.json.Bad } {
-    if number >= 3 && number != 4 && number != t.newest {
+    if number >= 3 && number != 4 && number != 5 && number != 6 && number != t.newest {
         // A later prompt has taken the turn over, and this one is answered to say so.
         t.settle_text(mut words)
         if t.unread > 0 { t.unread -= 1; words.push(.Took) }
@@ -860,10 +892,13 @@ priv fn Talk.acp_answered(mut t: Talk, number: i64, top: std.json.Cursor, mut wo
         t.session = if fresh { result.field("sessionId")?.as_str()? } else { t.start.session.clone() }
         // It takes up a turn that was cut off by itself, before it has Muster's tools.
         if !fresh { t.stop() }
-        t.prompted = true
-        // Without a place for standing instructions, they open the conversation.
-        t.prompt(if fresh && !t.ruled { "${t.start.rules}\n\n${t.start.prompt}" } else { t.start.prompt.clone() })
-    } else if number == t.newest {
+        if t.start.model.len() == 0 { t.acp_begin() } else { t.turn_dial(5, "model", t.start.model) }
+    } else if number == 5 {
+        // How hard it can think depends on the model, and so may what that setting is called.
+        let level: str = ""
+        if t.start.effort.len() > 0 && result.opt_field("configOptions")? is .Some(options) { if dial(options, "thought_level")? is .Some(d) { level = d.id.clone() } }
+        if level.len() == 0 { t.acp_begin() } else { t.turn_dial(6, level, t.start.effort) }
+    } else if number == 6 { t.acp_begin() } else if number == t.newest {
         t.begin(mut words)
         t.settle_text(mut words)
         while t.unread > 0 { t.unread -= 1; words.push(.Took) }

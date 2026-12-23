@@ -141,6 +141,11 @@ priv fn run_tool(desk: Desk, call: Call) -> Outcome
             prompt,
             private: desk.thread.audience == "owner",
             agent: desk.thread.agent.clone(),
+            model: desk.thread.model.clone(),
+            effort: desk.thread.effort.clone(),
+            fast: desk.thread.fast,
+            // What somebody allowed this thread is not for others. What they withheld is withheld there too.
+            access: if desk.thread.access == "ask" || desk.thread.access == "edits" { "ask" } else { "" },
             from_thread: here,
             hops: desk.hops + 1,
         })?

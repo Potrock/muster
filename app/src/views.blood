@@ -48,6 +48,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             shortcuts(mut v, s)
         }
         if s.snoozing != 0 { snooze_menu(mut v, l, s) }
+        if s.choosing != .Nothing { chooser_sheet(mut v, l, s) }
         if s.notice.len() > 0 && s.page != .SignIn { notice(mut v, l, s.notice) }
     }
 }
@@ -78,7 +79,7 @@ fn shortcuts(mut v: ui.View<Msg>, s: State) {
     v.key(letter("4"), cmd, .Go(.Board))
     v.key(letter("5"), cmd, .Go(.Tasks))
     v.key(.Escape, ui.Mods {}, .Escape)
-    if !s.keys_are_free() || s.snoozing != 0 { return }
+    if !s.keys_are_free() || s.snoozing != 0 || s.choosing != .Nothing { return }
     let none: ui.Mods = ui.Mods {}
     let thread: i64 = s.subject()
     v.key(letter("j"), none, .Move(1))
@@ -291,7 +292,8 @@ fn composer(mut v: ui.View<Msg>, l: Look, s: State, key: str, hint: str, w: f32,
 }
 
 /// Who hears a message: the agent, or only the people in the thread.
-fn audience(mut v: ui.View<Msg>, l: Look, s: State) {
+fn audience(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    if s.to_agent { run_tools(mut v, l, s, w < 600.0) }
     pill(mut v, l, "agent", "Agent", .Bolt, s.to_agent, .ToAgent(true))
     pill(mut v, l, "note", "Team note", .Note, !s.to_agent, .ToAgent(false))
 }

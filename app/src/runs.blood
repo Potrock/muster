@@ -1,0 +1,254 @@
+/// Choosing what works on a thread: a model, how hard it thinks, how fast it answers, and what it may do
+/// without asking. The agent is never chosen by itself, because it follows from the model.
+namespace muster.app
+
+/// What the sheet over the window is choosing.
+@derive(Copy, Eq, Show)
+pub enum Choice { Nothing, Model, Access }
+
+/// The search box in the sheet.
+pub fn model_find_id() -> ui.Id { ui.key("window").child("choosing").child("card").child("find") }
+
+/// The thread a choice is about, or 0 when it is about new work.
+pub fn State.run_thread(s: State) -> i64 { s.subject() }
+
+/// What works on the thread on screen, or would work on new work.
+pub fn State.run_here(s: State) -> muster.wire.Run {
+    if s.run_thread() != 0 { return if s.card(s.run_thread()) is .Some(c) { c.run.clone() } else { muster.wire.Run {} } }
+    // Nothing chosen yet, or the model was taken off the server since.
+    if s.run.model.len() == 0 || s.model(s.run.model) is .None { return muster.wire.Run { access: s.run.access.clone(), ..s.desk.usual.clone() } }
+    s.run.clone()
+}
+
+pub fn State.model(s: State, id: str) -> Option<muster.wire.Model> { s.desk.models.find({ m => m.id == id }) }
+
+/// What a thread is worked on with, in as few words as will do.
+pub fn State.model_name(s: State, run: muster.wire.Run, agent: str) -> str {
+    if s.model(run.model) is .Some(m) { return m.name.clone() }
+    let pair = run.model.split_once("/") catch { _ => return s.agent_name(agent) }
+    // An older thread, or a model that is gone from the list.
+    if pair.after.len() > 0 { pair.after.clone() } else { s.agent_name(pair.before) }
+}
+
+/// What it may do, with the server's own setting filled in.
+pub fn State.access_of(s: State, run: muster.wire.Run) -> str { if run.access.len() > 0 { run.access.clone() } else { s.desk.usual.access.clone() } }
+
+/// The same run with another model. What was chosen stays as far as that model has it, and a model's
+/// usual effort makes way for the usual one of the next.
+pub fn with_model(run: muster.wire.Run, from: Option<muster.wire.Model>, to: muster.wire.Model) -> muster.wire.Run {
+    let usual: bool = run.effort.len() == 0 || (from is .Some(m) && m.effort == run.effort)
+    let kept: bool = !usual && to.efforts.any({ e => e == run.effort })
+    muster.wire.Run { model: to.id.clone(), effort: if kept { run.effort.clone() } else { to.effort.clone() }, fast: run.fast && to.fast, access: run.access.clone() }
+}
+
+/// Takes `run` for whatever is on screen: the open thread from its next turn on, or the work about to start.
+fn State.choose(mut s: State, move run: muster.wire.Run) {
+    let thread: i64 = s.run_thread()
+    if thread == 0 { s.run = run; return }
+    let was: muster.wire.Run = s.run_here()
+    if was == run { return }
+    s.set_run(thread, run)
+    s.do(.ChooseRun { thread, ask: run, was })
+}
+
+/// Shows a choice right away. The server's next answer says the same.
+fn State.set_run(mut s: State, thread: i64, run: muster.wire.Run) {
+    for i in 0..s.desk.cards.len() {
+        if s.desk.cards[i].id != thread { continue }
+        s.desk.cards[i].run = run.clone()
+        let pair = run.model.split_once("/") catch { _ => return }
+        s.desk.cards[i].agent = pair.before.clone()
+    }
+}
+
+/// The models that match what is being looked for, by agent, the one in use when the sheet opened first.
+/// Older ones only when asked for, or in use.
+pub fn State.shelves(s: State) -> Vec<(str, Vec<muster.wire.Model>)> {
+    let wanted: str = std.text.ascii_lower_str(s.model_find.trim())
+    let out: Vec<(str, Vec<muster.wire.Model>)> = []
+    let agents: Vec<muster.wire.Agent> = [a.clone() for a in s.desk.agents if a.id == s.shelf]
+    for a in s.desk.agents { if a.id != s.shelf { agents.push(a.clone()) } }
+    let now: str = s.run_here().model
+    for a in agents {
+        let list: Vec<muster.wire.Model> = []
+        let whole: bool = std.text.ascii_lower_str(a.name).contains(wanted)
+        for m in s.desk.models {
+            if m.agent != a.id { continue }
+            let hit: bool = whole || std.text.ascii_lower_str(m.name).contains(wanted) || std.text.ascii_lower_str(m.id).contains(wanted)
+            if hit && (!m.older || s.older_models || m.id == now || wanted.len() > 0) { list.push(m.clone()) }
+        }
+        if list.len() > 0 { out.push((a.name.clone(), list)) }
+    }
+    out
+}
+
+// ---- on the composer ----
+
+/// The two things to choose, for the row under what is being written. `tight` leaves out what can be.
+fn run_tools(mut v: ui.View<Msg>, l: Look, s: State, tight: bool) {
+    if s.desk.models.len() == 0 { return }
+    let run: muster.wire.Run = s.run_here()
+    let agent: str = if s.card(s.run_thread()) is .Some(c) { c.agent.clone() } else { "" }
+    v.row("model", ui.Box { w: .Hug, h: pt(26.0), align: .Center, gap: 6.0, style: v.style(chooser(l, s.choosing == .Model)) }) { mut v =>
+        v.on_click(.Choosing(.Model))
+        if run.fast { icon(mut v, "fast", .Bolt, 12.0, l.accent) }
+        words(mut v, "t", s.model_name(run, agent), 12.5, MEDIUM, l.text)
+        if run.effort.len() > 0 { words(mut v, "e", muster.wire.effort_name(run.effort), 12.5, REGULAR, l.soft) }
+        icon(mut v, "g", .Down, 11.0, l.faint)
+    }
+    v.describe(0, "Model and reasoning")
+    let access: str = s.access_of(run)
+    if access.len() > 0 {
+        v.row("access", ui.Box { w: .Hug, h: pt(26.0), align: .Center, gap: 6.0, style: v.style(chooser(l, s.choosing == .Access)) }) { mut v =>
+            v.on_click(.Choosing(.Access))
+            icon(mut v, "s", .Shield, 13.0, if access == "full" { l.amber } else { l.soft })
+            if !tight { words(mut v, "t", muster.wire.access_name(access), 12.5, MEDIUM, l.text) }
+            icon(mut v, "g", .Down, 11.0, l.faint)
+        }
+        v.describe(0, "Permission")
+    }
+    v.rect("bar", ui.Box { w: pt(1.0), h: pt(14.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
+}
+
+fn chooser(l: Look, on: bool) -> ui.Style {
+    ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(l.line), pad: ui.Insets { left: 11.0, right: 9.0 }, bg: .Some(l.tint(if on { 0.08 } else { 0.0 })), hover_bg: .Some(l.tint(0.05)) }
+}
+
+// ---- the sheet ----
+
+const SHEET_W: f32 = 640.0
+const LEVELS_W: f32 = 212.0
+
+/// Floats over the window while something is being chosen.
+fn chooser_sheet(mut v: ui.View<Msg>, l: Look, s: State) {
+    let room: f32 = v.vp().h
+    let tall: f32 = if room < 620.0 { room - 180.0 } else { 440.0 }
+    let whole: f32 = if s.choosing == .Model { tall + 62.0 } else { 236.0 }
+    let veil: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, if l.dark { 0.4 } else { 0.12 })), fade_enter: true })
+    v.col("choosing", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: SIDE_W, top: std.f32.floor((room - whole) * 0.42) }, style: veil }) { mut v =>
+        v.on_click(.Choosing(.Nothing))
+        // While this is up, only what is inside it hears the keyboard.
+        v.key(.Escape, ui.Mods {}, .Escape)
+        if s.choosing == .Model { model_sheet(mut v, l, s, tall) } else { access_sheet(mut v, l, s) }
+    }
+}
+
+fn model_sheet(mut v: ui.View<Msg>, l: Look, s: State, tall: f32) {
+    let run: muster.wire.Run = s.run_here()
+    let list_w: f32 = SHEET_W - LEVELS_W - 1.0
+    let card: ui.StyleId = v.style(ui.Style { blocks_input: true, clip_children: true, bg: .Some(l.dense()), ..l.sheet(20.0) })
+    v.col("card", ui.Box { w: pt(SHEET_W), style: card }) { mut v =>
+        v.on_click(.Again)
+        v.field("find", "Find a model", s.model_find, ui.FieldSpec { h: pt(50.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 0.0, pressed_border: .None, pad: ui.Insets.xy(20.0, 14.0), ..field_style(l, 15.0, 50.0, s.model_find.len() == 0) }) }) { move t => .Fill(.ModelFind, move t) }
+        v.on_key(.Enter, ui.Mods {}, .TakeModel)
+        v.rect("rule", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
+        v.row("both", ui.Box { h: pt(tall) }) { mut v =>
+            v.scroll("models", ui.Box { w: pt(list_w), h: .Fill }) { mut v =>
+                v.col("in", ui.Box { w: pt(list_w), gap: 12.0, pad: ui.Insets.all(10.0) }) { mut v =>
+                    let shelves: Vec<(str, Vec<muster.wire.Model>)> = s.shelves()
+                    if shelves.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v => words(mut v, "t", "No model by that name.", 13.0, REGULAR, l.faint) } }
+                    for (agent, models) in shelves {
+                        v.col("g$agent", ui.Box { gap: 1.0 }) { mut v =>
+                            v.row("head", ui.Box { h: pt(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => words(mut v, "t", agent, 12.0, MEDIUM, l.faint) }
+                            for m in models { model_row(mut v, l, m, m.id == run.model, list_w - 20.0) }
+                        }
+                    }
+                    if s.model_find.trim().len() == 0 && s.desk.models.any({ m => m.older }) {
+                        v.row("older", ui.Box { h: pt(30.0), align: .Center, gap: 7.0, style: v.style(row_style(l, false)) }) { mut v =>
+                            v.on_click(.OlderModels(!s.older_models))
+                            icon(mut v, "g", if s.older_models { .Down } else { .Chevron }, 12.0, l.faint)
+                            words(mut v, "t", if s.older_models { "Hide older models" } else { "Older models" }, 12.5, MEDIUM, l.soft)
+                        }
+                        v.describe(if s.older_models { ui.EXPANDED } else { 0 }, "")
+                    }
+                }
+            }
+            v.rect("split", ui.Box { w: pt(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(l.line) }) })
+            v.col("how", ui.Box { w: pt(LEVELS_W), h: .Fill, gap: 1.0, pad: ui.Insets.all(10.0) }) { mut v => levels(mut v, l, s, run) }
+        }
+    }
+}
+
+fn row_style(l: Look, on: bool) -> ui.Style {
+    ui.Style { radius: 11.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 0.0), bg: if on { .Some(l.accent_wash) } else { .None }, hover_bg: .Some(if on { l.accent_wash } else { l.tint(0.05) }) }
+}
+
+fn model_row(mut v: ui.View<Msg>, l: Look, m: muster.wire.Model, on: bool, w: f32) {
+    v.row("m${m.id}", ui.Box { h: pt(if m.about.len() > 0 { 46.0 } else { 34.0 }), align: .Center, gap: 8.0, style: v.style(row_style(l, on)) }) { mut v =>
+        v.on_click(.ChooseModel(m.id.clone()))
+        v.col("what", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+            line(mut v, "t", m.name, 13.5, MEDIUM, l.text, w - 60.0)
+            if m.about.len() > 0 { line(mut v, "a", m.about, 12.0, REGULAR, l.faint, w - 60.0) }
+        }
+        v.space()
+        if on { icon(mut v, "g", .Check, 14.0, l.accent) }
+    }
+    v.describe(if on { ui.SELECTED } else { 0 }, "")
+}
+
+/// How hard and how fast the chosen model works.
+fn levels(mut v: ui.View<Msg>, l: Look, s: State, run: muster.wire.Run) {
+    let .Some(m) = s.model(run.model) else {
+        plain(mut v, l, "none", "Choose a model to set how hard it thinks.", 12.5, 18.0, l.faint, LEVELS_W - 20.0)
+        return
+    }
+    v.row("head", ui.Box { h: pt(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => words(mut v, "t", "Reasoning", 12.0, MEDIUM, l.faint) }
+    if m.efforts.len() == 0 { v.row("fixed", ui.Box { pad: ui.Insets.xy(10.0, 4.0) }) { mut v => plain(mut v, l, "t", "This model decides by itself.", 12.5, 18.0, l.soft, LEVELS_W - 40.0) } }
+    // Some agents do not say what they use when nobody chooses.
+    if m.efforts.len() > 0 && m.effort.len() == 0 { level_row(mut v, l, "", "Automatic", false, run.effort.len() == 0) }
+    for e in m.efforts { level_row(mut v, l, e, muster.wire.effort_name(e), e == m.effort, e == run.effort) }
+    if m.fast {
+        v.rect("rule", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
+        v.row("fast", ui.Box { h: pt(52.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.col("t", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                words(mut v, "t", "Fast", 13.5, MEDIUM, l.text)
+                words(mut v, "a", "Quicker, uses more", 12.0, REGULAR, l.faint)
+            }
+            v.space()
+            toggle(mut v, l, "on", run.fast, "Fast", .ChooseFast(!run.fast))
+        }
+    }
+    v.space()
+    let working: bool = s.card(s.run_thread()) is .Some(c) && (busy(c) || c.status == "waiting")
+    if working { v.row("when", ui.Box { pad: ui.Insets.xy(10.0, 4.0) }) { mut v => plain(mut v, l, "t", "Changes take effect with its next turn.", 12.0, 17.0, l.faint, LEVELS_W - 40.0) } }
+}
+
+fn level_row(mut v: ui.View<Msg>, l: Look, effort: str, name: str, usual: bool, on: bool) {
+    v.row("l$name", ui.Box { h: pt(32.0), align: .Center, gap: 8.0, style: v.style(row_style(l, on)) }) { mut v =>
+        v.on_click(.ChooseEffort(effort.clone()))
+        words(mut v, "t", name, 13.5, MEDIUM, l.text)
+        if usual { words(mut v, "u", "Default", 12.0, REGULAR, l.faint) }
+        v.space()
+        if on { icon(mut v, "g", .Check, 14.0, l.accent) }
+    }
+    v.describe(if on { ui.SELECTED } else { 0 }, "")
+}
+
+const GRANTS: [(str, str); 3] = [
+    ("ask", "Commands and changes to files wait for a yes"),
+    ("edits", "Changes files in its folder, asks about the rest"),
+    ("full", "Does everything without asking"),
+]
+
+fn access_sheet(mut v: ui.View<Msg>, l: Look, s: State) {
+    let now: str = s.access_of(s.run_here())
+    let card: ui.StyleId = v.style(ui.Style { blocks_input: true, pad: ui.Insets.all(8.0), bg: .Some(l.dense()), ..l.sheet(20.0) })
+    v.col("card", ui.Box { w: pt(360.0), gap: 1.0, style: card }) { mut v =>
+        v.on_click(.Again)
+        v.row("head", ui.Box { h: pt(34.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => words(mut v, "t", "Permission", 15.0, SEMIBOLD, l.text) }
+        for (grant, about) in GRANTS {
+            v.row("a$grant", ui.Box { h: pt(50.0), align: .Center, gap: 8.0, style: v.style(row_style(l, grant == now)) }) { mut v =>
+                v.on_click(.ChooseAccess(grant.clone()))
+                v.col("what", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                    words(mut v, "t", muster.wire.access_name(grant), 13.5, MEDIUM, l.text)
+                    words(mut v, "a", about, 12.0, REGULAR, l.faint)
+                }
+                v.space()
+                if grant == now { icon(mut v, "g", .Check, 14.0, l.accent) }
+            }
+            v.describe(if grant == now { ui.SELECTED } else { 0 }, "")
+            // This server does not let anyone go further.
+            if grant == s.desk.access_limit { break }
+        }
+    }
+}

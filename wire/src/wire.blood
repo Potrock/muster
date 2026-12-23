@@ -34,6 +34,7 @@ pub struct Card {
     pub snoozed: bool,
     /// The id of the [[Agent]] it belongs to.
     pub agent: str = "",
+    pub run: Run = Run {},
 }
 
 /// A numbered suggestion at the end of an agent's turn.
@@ -105,6 +106,7 @@ pub struct Schedule {
     pub next_ms: i64,
     pub enabled: bool,
     pub agent: str = "",
+    pub run: Run = Run {},
 }
 
 /// Someone a thread can be given to.
@@ -112,6 +114,53 @@ pub struct Schedule {
 pub struct Agent {
     pub id: str,
     pub name: str,
+}
+
+/// A model to work with. Which agent does the work follows from it.
+@derive(Eq, Show, std.Json)
+pub struct Model {
+    /// The agent and the agent's own name for the model, like `codex/gpt-6-sol`.
+    pub id: str,
+    /// The id of the [[Agent]] that runs it.
+    pub agent: str,
+    pub name: str,
+    pub about: str = "",
+    /// How hard it can be asked to think, from least to most. Empty when that is not up to anyone.
+    pub efforts: Vec<str> = [],
+    /// Which of them it uses unless told otherwise, or empty when its agent does not say.
+    pub effort: str = "",
+    /// Whether it can answer faster at a higher price.
+    pub fast: bool = false,
+    /// Whether a newer one has taken its place.
+    pub older: bool = false,
+}
+
+/// What works on a thread, and how.
+@derive(Eq, Show, std.Json)
+pub struct Run {
+    /// The id of a [[Model]]. After the slash it is empty when the agent uses whatever it is set to.
+    pub model: str = "",
+    /// Empty leaves it to the model.
+    pub effort: str = "",
+    pub fast: bool = false,
+    /// What it may do without asking: `ask` for little more than reading, `edits` for changes in the
+    /// thread's folder, `full` for everything. Empty means what the server allows when nobody chose,
+    /// which is in the `usual` of [[Desk]].
+    pub access: str = "",
+}
+
+/// `xhigh` is `Extra high`.
+pub fn effort_name(effort: str) -> str {
+    if effort == "xhigh" { return "Extra high" }
+    if effort.len() == 0 { return "" }
+    let words: str = effort.replace("_", " ")
+    let end: u64 = words.floor_char_boundary(1)
+    if end == 0 { return words }
+    "${std.text.ascii_upper_str(words[0..end].clone())}${words[end..].clone()}"
+}
+
+pub fn access_name(access: str) -> str {
+    if access == "full" { "Full access" } else if access == "edits" { "Edits go ahead" } else if access == "ask" { "Asks first" } else { "" }
 }
 
 // ---- the board ----
@@ -243,6 +292,12 @@ pub struct Desk {
     pub channels: Vec<Channel> = [],
     /// What waits on the board for this member.
     pub board: Vec<BoardItem> = [],
+    /// What threads can be worked on with, by agent, the usual model of each first.
+    pub models: Vec<Model> = [],
+    /// What this member's next thread starts with, unless they choose something else.
+    pub usual: Run = Run {},
+    /// The most an agent can be allowed here, as in [[Run]].
+    pub access_limit: str = "full",
 }
 
 @derive(Eq, Show, std.Json)
@@ -274,8 +329,9 @@ pub struct NewThread {
     pub project: i64,
     pub prompt: str,
     pub private: bool = false,
-    /// The id of an [[Agent]]. The usual one when empty.
+    /// The id of an [[Agent]], when `run` names no model. The usual one when empty.
     pub agent: str = "",
+    pub run: Run = Run {},
 }
 
 /// The answer to anything that makes something new.
@@ -314,6 +370,7 @@ pub struct NewSchedule {
     pub every_min: i64,
     pub first_ms: i64 = 0,
     pub agent: str = "",
+    pub run: Run = Run {},
 }
 
 @derive(Eq, Show, std.Json)

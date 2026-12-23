@@ -143,7 +143,10 @@ pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     if sandboxes is .Some(_) { agents = sandboxed(agents)? }
     if agents.len() == 0 { fail .Invalid { why: "There is no agent to work with. Install Claude Code, Codex or Antigravity on this machine, and sign in to it.${if sandboxes is .Some(_) { " Antigravity cannot work in a sandbox." } else { "" }}" } }
     let access: str = setting("MUSTER_AGENT_ACCESS", "ask")
-    if !["ask", "edits", "full"].any({ a => a == access }) { fail .Invalid { why: "MUSTER_AGENT_ACCESS is ask, edits or full." } }
+    let limit: str = setting("MUSTER_AGENT_ACCESS_LIMIT", "full")
+    let .Some(start_with) = access_of(access) else { fail .Invalid { why: "MUSTER_AGENT_ACCESS is ask, edits or full." } }
+    let .Some(at_most) = access_of(limit) else { fail .Invalid { why: "MUSTER_AGENT_ACCESS_LIMIT is ask, edits or full." } }
+    if start_with.within(at_most) != start_with { fail .Invalid { why: "MUSTER_AGENT_ACCESS is more than MUSTER_AGENT_ACCESS_LIMIT allows." } }
     let list: str = setting("MUSTER_CONNECTORS", "")
     let connectors: Vec<Connector> = if list.len() == 0 { [] } else {
         let text: str = std.sys.Fs.read_text(list) catch { _ => fail Refused.Invalid { why: "Could not read the connector file $list." } }
@@ -153,7 +156,8 @@ pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         office: Office {
             agents,
             work: "$data/work",
-            access: if access == "full" { .Full } else if access == "edits" { .Edits } else { .Ask },
+            access: start_with,
+            limit: at_most,
             env,
             tools_url: "http://127.0.0.1:$port$TOOLS_PATH",
             profile: "$data/antigravity",
@@ -266,13 +270,47 @@ priv fn worker(s: Settings, number: i64) needs { std.sys.Clock, std.sys.Random, 
     }
 }
 
+/// How long what an agent said of its models is good for, and how soon to ask again when it said nothing.
+const FRESH_MS: i64 = 3_600_000
+const AGAIN_MS: i64 = 120_000
+
+/// Keeps the list of models up to date until the process ends.
+priv fn keep_models(s: Settings) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let due: Vec<i64> = [0 for _ in s.office.agents]
+    let silent: Vec<bool> = [false for _ in s.office.agents]
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        for i in 0..due.len() {
+            if now_ms() < due[i] { continue }
+            let agent: Agent = s.office.agents[i]
+            let models: Vec<Model> = ask_models(agent, s.office)
+            if std.tasks.scope_cancelled() { break }
+            due[i] = now_ms() + (if models.len() > 0 { FRESH_MS } else { AGAIN_MS })
+            if models.len() == 0 {
+                // Often nobody has signed in yet. Once is enough to say so.
+                if !silent[i] { log_event("warn", "an agent did not say which models it has", [("agent", agent.id.clone())]) }
+                silent[i] = true
+                continue
+            }
+            silent[i] = false
+            try {
+                provide { sql.sqlite.Open("${s.data}/muster.db", .{}) } {
+                    settle_disk()?
+                    if stock(agent.id, models)? { log_event("info", "models", [("agent", agent.id.clone()), ("count", "${models.len()}")]) }
+                }
+            } catch { _ => due[i] = now_ms() + 1_000 }
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
 /// Serves until it is asked to stop, which is true, or until the port or the database cannot be used.
 priv fn serve(s: Settings, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Host } {
     let options: http.ServeOptions = serve_options()
     if s.everywhere { options.addr = http.ANY_ADDR }
     loop {
         try {
-            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Catalogue(s.connectors.clone()), Front(s.office.agents.clone()), muster.wire.Api.App, WithTools } {
+            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Catalogue(s.connectors.clone()), Front(Terms { agents: s.office.agents.clone(), access: s.office.access, limit: s.office.limit }), muster.wire.Api.App, WithTools } {
                 settle_disk()?
                 let listener: std.os.Fd = http.listen_on(options.addr, s.port)?
                 defer { std.sys.Net.close(move listener) ?? () }
@@ -368,6 +406,7 @@ pub fn main() -> u8 {
                 for number in 0..WORKERS {
                     crew.push_linear(fork { provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: s.private_network, allow_private_ips: s.private_network }) } { worker(s, number) } })
                 }
+                crew.push_linear(fork { provide { std.sys.Host } { keep_models(s) } })
                 let asked: bool = serve(s, signals)
                 Vec.drain_with(move crew) { move t => std.tasks.Task.cancel(move t) }
                 if asked {

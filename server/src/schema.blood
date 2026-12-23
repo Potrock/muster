@@ -284,6 +284,33 @@ CREATE TABLE sandboxes (
 );
 """
 
+const SCHEMA_6: str = """
+ALTER TABLE threads ADD COLUMN model TEXT NOT NULL DEFAULT '';
+ALTER TABLE threads ADD COLUMN effort TEXT NOT NULL DEFAULT '';
+ALTER TABLE threads ADD COLUMN fast INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE threads ADD COLUMN access TEXT NOT NULL DEFAULT '';
+ALTER TABLE threads ADD COLUMN session_agent TEXT NOT NULL DEFAULT '';
+ALTER TABLE threads ADD COLUMN ran TEXT NOT NULL DEFAULT '';
+ALTER TABLE automations ADD COLUMN model TEXT NOT NULL DEFAULT '';
+ALTER TABLE automations ADD COLUMN effort TEXT NOT NULL DEFAULT '';
+ALTER TABLE automations ADD COLUMN fast INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE automations ADD COLUMN access TEXT NOT NULL DEFAULT '';
+ALTER TABLE members ADD COLUMN usual TEXT NOT NULL DEFAULT '';
+CREATE TABLE models (
+    agent TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    about TEXT NOT NULL DEFAULT '',
+    efforts TEXT NOT NULL DEFAULT '[]',
+    effort TEXT NOT NULL DEFAULT '',
+    fast TEXT NOT NULL DEFAULT '',
+    older INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (agent, id)
+);
+UPDATE threads SET session_agent = agent, ran = agent || '|||0|';
+"""
+
 @derive(sql.Row, Eq, Show)
 pub struct Id { pub id: i64 }
 
@@ -315,6 +342,10 @@ pub struct Thread {
     pub last_turn: i64,
     pub updated_ms: i64,
     pub agent: str,
+    pub model: str,
+    pub effort: str,
+    pub fast: bool,
+    pub access: str,
 }
 
 /// One roster line: a thread plus what the member reading it has done with it.
@@ -333,6 +364,10 @@ pub struct Card {
     pub pinned: bool,
     pub snoozed: bool,
     pub agent: str,
+    pub model: str,
+    pub effort: str,
+    pub fast: bool,
+    pub access: str,
 }
 
 @derive(sql.Row, Eq, Show)
@@ -422,6 +457,10 @@ pub struct Automation {
     pub next_ms: i64,
     pub last_thread: i64,
     pub agent: str,
+    pub model: str,
+    pub effort: str,
+    pub fast: bool,
+    pub access: str,
 }
 
 /// Makes the event logs append-only for every writer. `sql.migrate` refuses trigger bodies, so this
@@ -435,6 +474,6 @@ CREATE TRIGGER IF NOT EXISTS board_events_no_delete BEFORE DELETE ON board_event
 
 /// Brings the open database up to the current schema.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate([sql.Migration { version: 1, name: "first", up: SCHEMA_1 }, sql.Migration { version: 2, name: "agents", up: SCHEMA_2 }, sql.Migration { version: 3, name: "choices", up: SCHEMA_3 }, sql.Migration { version: 4, name: "board", up: SCHEMA_4 }, sql.Migration { version: 5, name: "sandboxes", up: SCHEMA_5 }])?
+    let _ = sql.migrate([sql.Migration { version: 1, name: "first", up: SCHEMA_1 }, sql.Migration { version: 2, name: "agents", up: SCHEMA_2 }, sql.Migration { version: 3, name: "choices", up: SCHEMA_3 }, sql.Migration { version: 4, name: "board", up: SCHEMA_4 }, sql.Migration { version: 5, name: "sandboxes", up: SCHEMA_5 }, sql.Migration { version: 6, name: "models", up: SCHEMA_6 }])?
     sql.exec_script(GUARDS)?
 }
