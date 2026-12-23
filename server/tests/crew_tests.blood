@@ -206,3 +206,73 @@ test "Muster's tools answer only the turn that is running, and never send anythi
         }
     }
 }
+
+/// Antigravity, as far as signing in, one question and resuming go. Its login is a file in its own folder.
+const PLAYED_AGY: str = r#"#!/bin/sh
+echo "$@" >> "$HOME/args"
+answer() { echo '{"jsonrpc":"2.0","id":'"$1"',"result":'"$2"'}'; }
+say() { echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"'"$1"'"}}}}'; }
+read -r line; answer 1 '{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}},"agentInfo":{"name":"antigravity-acp","version":"1.5.30"}}'
+read -r line
+if [ ! -f "$GEMINI_HOME/token" ]; then echo "Open the following link to authenticate the ACP server: https://example.com" >&2; exec sleep 20; fi
+answer 4 '{}'
+read -r line; answer 2 '{"sessionId":"g1"}'
+case "$line" in *session/resume*) read -r line; echo "$line" >> "$HOME/cancels";; esac
+read -r line; echo "$line" >> "$HOME/prompts"
+case "$line" in
+*"teammate chose"*) say "Went on.";;
+*)
+  echo '{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"g1","toolCall":{"toolCallId":"interaction_1","title":"Which label?"},"options":[{"optionId":"1","name":"Verified","kind":"allow_once"},{"optionId":"2","name":"Needs review","kind":"allow_once"}]}}'
+  say "One moment."
+  read -r line; echo "$line" >> "$HOME/answers"; say "Thanks.";;
+esac
+answer 3 '{"stopReason":"end_turn"}'
+cat > /dev/null
+"#
+
+fn agy_office(root: str, patience_ms: i64) -> muster.Office {
+    let o: muster.Office = office(root, patience_ms)
+    o.agents = [muster.built_in(), muster.Agent { id: "antigravity", name: "Antigravity", program: "$root/agy", tongue: .Acp, sign_in: "muster agent sign-in antigravity" }]
+    o.profile = "$root/antigravity"
+    o
+}
+
+fn shell(script: str, root: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    for a in ["-c", script.clone(), "sh", root.clone()] { std.sys.arg(mut cmd, a) }
+    let _ = std.sys.run_bytes(cmd, 100)?
+}
+
+test "Antigravity: signed out is said at once, and a question's answer reaches it even after it was let go" {
+    provide { std.sys.Host, sql.sqlite.Memory, Script([]), EchoHands, News } {
+        std.test.with_temp_dir("muster-crew") { root =>
+            let c: Crew = crew()?
+            let bytes: [u8] = PLAYED_AGY
+            std.sys.Fs.write("$root/agy", bytes.to_vec())?
+            shell("chmod 755 \"$$1/agy\"", root)?
+            let t: i64 = muster.open_thread(muster.Opening { project: c.project, owner: c.ana, title: "", prompt: "Label it", agent: "antigravity" })?
+            assert attend_next(agy_office(root, 0))?
+            assert status_of(c.ana, t)? == "failed"
+            assert last_event(t)?.body.contains("muster agent sign-in antigravity")
+
+            shell("touch \"$$1/antigravity/token\"", root)?
+            muster.say(c.ana, t, "Try again", true)?
+            assert attend_next(agy_office(root, 0))?
+            assert status_of(c.ana, t)? == "waiting"
+            let asked: Vec<muster.Approval> = muster.open_approvals(t)?
+            assert asked.len() == 1 && asked[0].title == "Which label?" && asked[0].offers() == ["Verified", "Needs review"]
+            // A plain yes says nothing here, and neither does an answer that is not on offer.
+            for choice in [-1i64, 2] {
+                let taken: Option<()> = try muster.decide(c.ana, asked[0].id, true, "", choice)
+                assert taken is .None
+            }
+            muster.decide(c.ana, asked[0].id, true, "", 1)?
+            assert last_event(t)?.detail == "Needs review"
+            assert attend_next(agy_office(root, 60_000))?
+            assert std.sys.Fs.read_text("$root/prompts")?.contains("A teammate chose: Needs review")
+            assert std.sys.Fs.read_text("$root/cancels")?.contains("session/cancel")
+            assert !std.sys.Fs.exists("$root/answers")?
+            assert status_of(c.ana, t)? == "resting" && last_event(t)?.body == "Went on."
+        }?
+    }
+}

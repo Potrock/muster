@@ -248,11 +248,13 @@ fn work_step(mut v: ui.View<Msg>, l: Look, e: muster.wire.Entry, w: f32) {
     }
     if at_home(e) {
         let yes: bool = e.kind == "approved"
+        let question: bool = e.amount == 2
         v.row("e${e.id}", ui.Box { w: pt(w), align: .Center, gap: 9.0 }) { mut v =>
             icon(mut v, "g", if yes { .Check } else { .Close }, 13.0, if yes { l.green } else { l.red })
-            let said: str = "${e.who} ${if yes { "allowed" } else { "declined" }}: ${e.body}"
+            let said: str = if question { if yes { "${e.who} chose: ${e.detail}" } else { "${e.who} skipped the question" } } else { "${e.who} ${if yes { "allowed" } else { "declined" }}: ${e.body}" }
             let used: f32 = v.measure_text(said, ui.Font.sized(13.0, REGULAR))
             words(mut v, "t", elide(mut v, said, ui.Font.sized(13.0, REGULAR), w - 40.0), 13.0, REGULAR, l.soft)
+            if question && w - used > 120.0 { line(mut v, "q", e.body, 13.0, REGULAR, l.faint, w - used - 40.0) }
             // A command that ran is right below, with what came of it.
             if !yes && e.body == COMMAND && w - used > 120.0 { line(mut v, "d", e.detail, 12.0, MONO, l.faint, w - used - 60.0) }
         }

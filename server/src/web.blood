@@ -49,7 +49,7 @@ priv fn steps_wire(t: Thread) -> Vec<muster.wire.Step> needs { sql.Db } fails { 
 }
 
 priv fn approvals_wire(thread: i64) -> Vec<muster.wire.Approval> needs { sql.Db } fails { sql.Error } {
-    [muster.wire.Approval { id: a.id, title: a.title.clone(), detail: a.detail.clone(), permission: a.permission } for a in open_approvals(thread)?]
+    [muster.wire.Approval { id: a.id, title: a.title.clone(), detail: a.detail.clone(), permission: a.permission, choices: a.offers() } for a in open_approvals(thread)?]
 }
 
 priv fn card_wire(c: Card) -> muster.wire.Card {
@@ -192,7 +192,7 @@ priv fn carry_out(me: i64, deed: Deed, agents: [Agent]) -> i64 needs { sql.Db, s
         .Say { thread, ask } => say(me, thread, ask.body, ask.to_agent)?,
         .Step { thread, ask } => take_step(me, thread, ask.turn, ask.position)?,
         .Snooze { thread, minutes } => snooze(me, thread, minutes)?,
-        .Decide { approval, ask } => decide(me, approval, ask.approve, ask.reason)?,
+        .Decide { approval, ask } => decide(me, approval, ask.approve, ask.reason, ask.choice)?,
         .Mark { thread, mark } => {
             if mark == "read" { mark_read(me, thread)? }
             else if mark == "unread" { mark_unread(me, thread)? }

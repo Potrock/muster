@@ -140,6 +140,12 @@ ALTER TABLE turns ADD COLUMN child TEXT NOT NULL DEFAULT '';
 CREATE INDEX turns_by_tools ON turns(tools_hash) WHERE tools_hash != '';
 """
 
+/// Questions with answers to choose from.
+const SCHEMA_3: str = """
+ALTER TABLE approvals ADD COLUMN choices TEXT NOT NULL DEFAULT '';
+ALTER TABLE approvals ADD COLUMN choice INTEGER NOT NULL DEFAULT -1;
+"""
+
 @derive(sql.Row, Eq, Show)
 pub struct Id { pub id: i64 }
 
@@ -256,7 +262,12 @@ pub struct Approval {
     pub detail: str,
     /// Whether this lets the agent do something, rather than sends something out.
     pub permission: bool,
+    /// The answers to choose from, as a JSON list, or empty when it takes a yes or a no.
+    pub choices: str,
 }
+
+/// The answers an approval offers.
+pub fn Approval.offers(a: Approval) -> Vec<str> { if a.choices.len() == 0 { [] } else { (try std.json.decode<Vec<str>>(a.choices)).ok() ?? [] } }
 
 @derive(sql.Row, Eq, Show)
 pub struct NextStep {
@@ -291,6 +302,6 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELE
 
 /// Brings the open database up to the current schema.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate([sql.Migration { version: 1, name: "first", up: SCHEMA_1 }, sql.Migration { version: 2, name: "agents", up: SCHEMA_2 }])?
+    let _ = sql.migrate([sql.Migration { version: 1, name: "first", up: SCHEMA_1 }, sql.Migration { version: 2, name: "agents", up: SCHEMA_2 }, sql.Migration { version: 3, name: "choices", up: SCHEMA_3 }])?
     sql.exec_script(GUARDS)?
 }

@@ -40,19 +40,24 @@ has more than one, you choose the agent when you start a thread or a schedule.
 | --- | --- | --- | --- |
 | Claude Code | `claude` | `claude auth login` | JSON messages over standard input and output |
 | Codex | `codex` | `codex login` | `codex app-server` |
-| Antigravity | `agy` | `agy acp --login` | `agy acp`, the Agent Client Protocol |
+| Antigravity 1.5.1 or later | `agy` | `muster agent sign-in antigravity` | `agy acp`, the Agent Client Protocol |
 | Muster's own | none | `ANTHROPIC_API_KEY` | The Claude API |
 
-Install and sign in to them as the user the server runs as. Muster never sees those logins; each
-program uses its own. Start the server again after installing one.
+Install and sign in to them as the user the server runs as. Start the server again after installing one.
+Claude Code and Codex use the login they already have on that machine. Antigravity gets a folder of its
+own, `antigravity` in the data folder, so its login, settings and conversations stay apart from the ones
+in your terminal and editor. Sign in with the same `MUSTER_DATA` as the server. To use a Gemini API key
+instead of a Google account, set `GEMINI_API_KEY` and name it in `MUSTER_AGENT_ENV`.
 
 - **Permission.** When an agent wants to run a command or change a file, the question shows up in the
   inbox with the whole command or change. `MUSTER_AGENT_ACCESS` lets it do more without asking. What
   the program's own settings allow, and what it considers harmless, is not asked about.
 - **Waiting.** A question can wait for days. After 15 minutes, or sooner when other threads need the
   room, Muster closes the program and resumes the conversation once somebody answers.
-- **While it works.** Claude Code and Codex hear a message you send mid-turn. Antigravity hears it as
-  soon as it finishes what it is doing.
+- **Questions.** When Antigravity offers a choice of answers, they show up as buttons. The other two are
+  asked to leave their questions as next steps.
+- **While it works.** Agents hear a message you send mid-turn. Antigravity does so once any question it
+  has open is answered. Commands Antigravity leaves running end with its turn.
 - **Muster's tools.** Each agent can search the log, message or open threads, ask to use a connector
   and leave next steps.
 - **Your code.** `muster project folder web /path/to/repository` gives every new thread of that project

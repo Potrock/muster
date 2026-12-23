@@ -29,6 +29,8 @@ pub enum Msg {
     Step(i64),
     Mark(i64, str),
     Decide(i64, bool),
+    /// Which of an approval's answers, counted from 0.
+    Choose(i64, i64),
     SnoozeMenu(i64),
     Snooze(i64, i64),
     ToAgent(bool),
@@ -393,7 +395,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.do(.Mark { thread, mark: mark.clone() })
             if mark == "unread" && s.page == .Thread { cmds.send(.Go(.Inbox)) }
         },
-        .Decide(approval, approve) => s.do(.Decide { approval, approve }),
+        .Decide(approval, approve) => s.do(.Decide { approval, approve, choice: -1 }),
+        .Choose(approval, choice) => s.do(.Decide { approval, approve: true, choice }),
         .SnoozeMenu(thread) => s.snoozing = if s.snoozing == thread { 0 } else { thread },
         .Snooze(thread, minutes) => {
             s.snoozing = 0

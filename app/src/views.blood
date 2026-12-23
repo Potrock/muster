@@ -304,8 +304,27 @@ fn step_list(mut v: ui.View<Msg>, l: Look, steps: [muster.wire.Step], w: f32) {
 /// What a server calls a request to run a shell command.
 pub const COMMAND: str = "Run a command"
 
+/// Something an agent wants to know, with the answers it offers.
+fn question_card(mut v: ui.View<Msg>, l: Look, a: muster.wire.Approval, w: f32) {
+    let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.amber_wash), border_w: 1.0, border: .Some(l.amber.with_alpha(0.3)), radius: 13.0, corners: .Squircle, pad: ui.Insets.all(16.0) })
+    v.col("a${a.id}", ui.Box { w: pt(w), gap: 12.0, style: card }) { mut v =>
+        plain(mut v, l, "t", a.title, 14.5, 21.0, l.text, w - 32.0)
+        v.col("c", ui.Box { w: pt(w - 32.0), gap: 6.0 }) { mut v =>
+            for i in 0..a.choices.len() {
+                let style: ui.Style = ui.Style { radius: 10.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), bg: .Some(l.raised), hover_bg: .Some(l.sunken), pressed_bg: .Some(l.tint(0.1)), pad: ui.Insets.xy(13.0, 10.0) }
+                v.col("c$i", ui.Box { w: pt(w - 32.0), style: v.style(style) }) { mut v =>
+                    v.on_click(.Choose(a.id, i.to_i64()))
+                    plain(mut v, l, "t", a.choices[i], 14.0, 20.0, l.text, w - 60.0)
+                }
+            }
+        }
+        v.row("do", ui.Box {}) { mut v => push_button(mut v, l, "no", "Skip", "", .Plain, .Decide(a.id, false)) }
+    }
+}
+
 /// Something an agent will not do until somebody says so.
 fn approval_card(mut v: ui.View<Msg>, l: Look, a: muster.wire.Approval, w: f32) {
+    if a.choices.len() > 0 { question_card(mut v, l, a, w); return }
     let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.amber_wash), border_w: 1.0, border: .Some(l.amber.with_alpha(0.3)), radius: 13.0, corners: .Squircle, pad: ui.Insets.all(16.0) })
     v.col("a${a.id}", ui.Box { w: pt(w), gap: 12.0, style: card }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 9.0 }) { mut v =>

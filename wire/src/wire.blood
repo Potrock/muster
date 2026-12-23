@@ -53,6 +53,8 @@ pub struct Approval {
     pub detail: str,
     /// Whether the agent wants to do something on its own machine, rather than send something out.
     pub permission: bool = false,
+    /// The answers to choose from, when it is a question. Then `permission` is true and `detail` says nothing new.
+    pub choices: Vec<str> = [],
 }
 
 /// A thread that needs this member, with enough to answer it from the inbox.
@@ -185,6 +187,8 @@ pub struct Snooze { pub minutes: i64 }
 pub struct Verdict {
     pub approve: bool,
     pub reason: str = "",
+    /// Which of the approval's `choices`, counted from 0. Needed to approve one that has them.
+    pub choice: i64 = -1,
 }
 
 @derive(Eq, Show, std.Json)

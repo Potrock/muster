@@ -9,8 +9,8 @@ pub fn busy(c: muster.wire.Card) -> bool { c.status == "queued" || c.status == "
 
 pub fn by_agent(kind: str) -> bool { kind != "message" && kind != "note" && kind != "nudge" && kind != "scheduled" }
 
-/// Whether this is about something an agent does on its own machine, not something it sends out.
-pub fn at_home(e: muster.wire.Entry) -> bool { (e.kind == "request" || e.kind == "approved" || e.kind == "declined") && e.amount == 1 }
+/// Whether this stays between the agent and the thread: a permission, or a question. The rest sends something out.
+pub fn at_home(e: muster.wire.Entry) -> bool { (e.kind == "request" || e.kind == "approved" || e.kind == "declined") && e.amount >= 1 }
 
 /// Whether an event is one of the steps that fold away when a turn ends.
 pub fn is_step(e: muster.wire.Entry) -> bool { by_agent(e.kind) && (at_home(e) || !reaches_out(e.kind)) }

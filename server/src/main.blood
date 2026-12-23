@@ -9,6 +9,7 @@ Muster: a shared inbox for people and agents.
   muster member rekey HANDLE           replace a lost or leaked key
   muster project add SLUG NAME         add a project
   muster project folder SLUG PATH      give its agents working copies of a git repository
+  muster agent sign-in antigravity     sign Antigravity in to Google, for this server only
 
 Settings come from the environment; README.md lists them.
 """
@@ -37,8 +38,8 @@ priv fn setting(name: str, fallback: str) -> str needs { std.sys.Env } {
 
 /// What command-line agents may see of the server's environment. Keys are left out, because a key would
 /// be charged instead of the account the program is signed in to.
-const PASSED_ON: [str; 26] = ["HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "SSH_AUTH_SOCK",
-    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME",
+const PASSED_ON: [str; 25] = ["HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "SSH_AUTH_SOCK",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "CODEX_CA_CERTIFICATE", "__CF_USER_TEXT_ENCODING"]
 
 /// The environment for command-line agents, with whatever `MUSTER_AGENT_ENV` adds by name.
@@ -90,11 +91,15 @@ priv fn installed_agents(env: [str]) -> Vec<Agent> needs { std.sys.Env, std.sys.
     out
 }
 
+/// The data folder by its full path, which commands and containers need.
+priv fn data_folder() -> str needs { std.sys.Env } {
+    let data: str = setting("MUSTER_DATA", "data")
+    if data.starts_with("/") { data } else { "${setting("PWD", ".")}/$data" }
+}
+
 /// Reads the settings, and refuses any it cannot make sense of instead of guessing.
 pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Refused } {
-    let data: str = setting("MUSTER_DATA", "data")
-    // Commands and containers need the folder's full path.
-    if !data.starts_with("/") { data = "${setting("PWD", ".")}/$data" }
+    let data: str = data_folder()
     let port: u64 = std.num.parse_u64(setting("MUSTER_PORT", "4242")) catch { _ => 0 }
     if port == 0 || port > 65_535 { fail .Invalid { why: "MUSTER_PORT must be a port number." } }
     let bind: str = setting("MUSTER_BIND", "local")
@@ -127,6 +132,8 @@ pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Proc
             access: if access == "full" { .Full } else if access == "edits" { .Edits } else { .Ask },
             env,
             tools_url: "http://127.0.0.1:$port$TOOLS_PATH",
+            profile: "$data/antigravity",
+            login: antigravity_login(env),
         },
         data,
         port: port.to_u16(),
@@ -137,6 +144,34 @@ pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         connectors,
         private_network,
     }
+}
+
+/// A Gemini key that was passed on is there to be used. Otherwise it is the Google account.
+priv fn antigravity_login(env: [str]) -> str { if env.any({ v => v.starts_with("GEMINI_API_KEY=") }) { GEMINI_KEY.clone() } else { GOOGLE.clone() } }
+
+priv fn raw(word: str) -> std.bytes.Bytes { let b: [u8] = word; std.bytes.Bytes.from_vec(b.to_vec()) }
+
+/// Lets the person at this terminal sign Antigravity in, in the folder the server uses it with.
+priv fn sign_in_agent(id: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    let .Some(agent) = known_agents().find({ a => a.id == id }) else { fail .Missing }
+    if !(agent.tongue is .Acp) { fail .Invalid { why: "Sign in to ${agent.name} with: ${agent.sign_in}" } }
+    let env: Vec<str> = crew_environment()?
+    if antigravity_login(env) == GEMINI_KEY { fail .Invalid { why: "Antigravity uses GEMINI_API_KEY here, because MUSTER_AGENT_ENV passes it on. There is nothing to sign in to." } }
+    let profile: str = "${data_folder()}/antigravity"
+    make_profile(profile)?
+    let argv: Vec<std.bytes.Bytes> = Vec.new()
+    for word in ["/bin/sh", "-c", "command -v \"$$1\" > /dev/null || { echo \"$$1 is not installed.\" >&2; exit 1; }; exec \"$$@\"", "sh", agent.program.clone()] { argv.push(raw(word)) }
+    for word in antigravity_args(profile) { argv.push(raw(word)) }
+    argv.push(raw("--login"))
+    let pairs: Vec<(str, str)> = []
+    for v in antigravity_env(env, profile, GOOGLE) { let p = v.split_once("=") catch { _ => continue }; pairs.push((p.before.clone(), p.after.clone())) }
+    let cmd: std.sys.RawCommand = std.sys.RawCommand.new(move argv)
+    cmd.cwd = profile
+    cmd.env = .Some(std.sys.EnvMap.from(pairs) catch { _ => fail Refused.Invalid { why: "A variable passed on to Antigravity is not valid text." } })
+    let end: std.sys.Exit = std.sys.run_raw_inherit(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    if end is .Code { code } { if code == 0 { std.sys.Stdio.eprintln("Antigravity is signed in for this server."); return 0 } }
+    std.sys.Stdio.eprintln("Antigravity did not finish signing in.")
+    1
 }
 
 /// Waits for the disk on every commit, so a step that was reported done stays done.
@@ -271,6 +306,7 @@ pub fn main() -> u8 {
         let data: str = setting("MUSTER_DATA", "data")
         try {
             std.sys.Fs.make_dir_all(data)?
+            if args.len() == 3 && args[0] == "agent" && args[1] == "sign-in" { return sign_in_agent(args[2])? }
             if !serving {
                 provide { sql.sqlite.Open("$data/muster.db", .{}) } {
                     migrate()?

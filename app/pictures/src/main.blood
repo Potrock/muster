@@ -62,6 +62,24 @@ fn desk() -> muster.wire.Desk {
     }
 }
 
+/// A thread where a coding agent wants to know something.
+fn wondering() -> muster.wire.Thread {
+    let asked: str = "Forty old orders have no currency and no country. What should they get?"
+    muster.wire.Thread {
+        id: 4, turn: 8, steps: [], since_ms: 0, doing: "",
+        approvals: [muster.wire.Approval { id: 8, title: asked.clone(), detail: asked.clone(), permission: true, choices: ["Euro, like every order before 2023", "The currency of the customer’s last order, and leave the order out of the migration when there is none, so that somebody can look at it by hand", "Leave them empty"] }],
+        entries: [
+            event(31, "message", "Mira Okafor", "Give every order a currency, and make it required.", "", 0, 6),
+            event(32, "request", "Agent", "Should the change also cover quotes?", "", 2, 5),
+            event(33, "approved", "Mira Okafor", "Should the change also cover quotes?", "Orders only", 2, 5),
+            event(34, "request", "Agent", "Which release is this for?", "", 2, 4),
+            event(35, "declined", "Mira Okafor", "Which release is this for?", "", 2, 4),
+            event(36, "reply", "Agent", "Most rows can be filled in from the country. A few cannot.", "", 0, 2),
+            event(37, "request", "Agent", asked, asked, 2, 1),
+        ],
+    }
+}
+
 /// A thread where a coding agent wants to run something.
 fn asking() -> muster.wire.Thread {
     let asked: str = "python migrate.py --table orders --column currency --default EUR --batch 5000 --dry-run=false && python verify.py --table orders --column currency --report out/currency.csv"
@@ -119,8 +137,8 @@ fn scene(name: str, dark: bool) -> muster.app.State {
     if name == "thread" || name == "unfolded" { s.page = .Thread; s.open = 1; s.thread = .Some(talk()) }
     if name == "unfolded" { s.unfolded = [5] }
     if name == "working" { s.page = .Thread; s.open = 4; s.writing_to = 4; s.thread = .Some(working()) }
-    if name == "asking" {
-        s.page = .Thread; s.open = 4; s.writing_to = 4; s.thread = .Some(asking())
+    if name == "asking" || name == "wondering" {
+        s.page = .Thread; s.open = 4; s.writing_to = 4; s.thread = .Some(if name == "asking" { asking() } else { wondering() })
         for i in 0..s.desk.cards.len() { if s.desk.cards[i].id == 4 { s.desk.cards[i].status = "waiting"; s.desk.cards[i].agent = "codex"; s.desk.cards[i].title = "Require a currency on every order" } }
     }
     if name == "new" {
@@ -146,7 +164,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let folder: str = std.sys.Env.arg(0) ?? "."
         let only: str = std.sys.Env.arg(1) ?? ""
-        for name in ["inbox", "approval", "thread", "unfolded", "working", "asking", "new", "search", "schedules", "clear", "sign-in"] {
+        for name in ["inbox", "approval", "thread", "unfolded", "working", "asking", "wondering", "new", "search", "schedules", "clear", "sign-in"] {
             if only.len() > 0 && only != name { continue }
             for dark in [false, true] { shoot(scene(name, dark), "$folder/$name-${if dark { "dark" } else { "light" }}.png") }
         }

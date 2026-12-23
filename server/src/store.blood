@@ -440,28 +440,35 @@ pub fn running_call(thread: i64) -> Option<Call> needs { sql.Db } fails { sql.Er
 // ---- approvals ----
 
 pub fn open_approvals(thread: i64) -> Vec<Approval> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT a.id, a.call_id, a.thread_id, a.title, a.detail, (c.tool = 'permission') AS permission FROM approvals a JOIN calls c ON c.id = a.call_id WHERE a.thread_id = $thread AND a.state = 'open' ORDER BY a.id".query_as<Approval>()?
+    sql"SELECT a.id, a.call_id, a.thread_id, a.title, a.detail, (c.tool = 'permission') AS permission, a.choices FROM approvals a JOIN calls c ON c.id = a.call_id WHERE a.thread_id = $thread AND a.state = 'open' ORDER BY a.id".query_as<Approval>()?
 }
 
 /// Records one member's decision. The first decision wins; a second gets `TooLate`.
-pub fn decide(member: i64, approval: i64, approve: bool, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
-    let .Some(a) = sql"SELECT a.id, a.call_id, a.thread_id, a.title, a.detail, (c.tool = 'permission') AS permission FROM approvals a JOIN calls c ON c.id = a.call_id WHERE a.id = $approval".query_opt<Approval>()? else { fail .Missing }
+pub fn decide(member: i64, approval: i64, approve: bool, reason: str, choice: i64 = -1) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let .Some(a) = sql"SELECT a.id, a.call_id, a.thread_id, a.title, a.detail, (c.tool = 'permission') AS permission, a.choices FROM approvals a JOIN calls c ON c.id = a.call_id WHERE a.id = $approval".query_opt<Approval>()? else { fail .Missing }
     let _ = thread_for(.Member { id: member }, a.thread_id)?
     let why: str = clip(reason.trim(), 2_000)
+    let offers: Vec<str> = a.offers()
+    let asks: bool = offers.len() > 0
+    let picked: i64 = if asks && approve { choice } else { -1 }
+    if asks && approve && (picked < 0 || picked >= offers.len().to_i64()) { fail .Invalid { why: "Choose one of the answers." } }
     // The log says what was allowed, not only that something was.
-    let said: str = if a.permission && why.len() == 0 && a.detail != a.title { one_line(a.detail, 300) } else { why.clone() }
+    let said: str = if picked >= 0 { offers[picked.to_u64()].clone() } else if asks { why.clone() } else if a.permission && why.len() == 0 && a.detail != a.title { one_line(a.detail, 300) } else { why.clone() }
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let at: i64 = now_ms()
         let state: str = if approve { "approved" } else { "declined" }
-        let changed: i64 = tx.exec(sql"UPDATE approvals SET state = $state, decided_by = $member, decided_ms = $at WHERE id = $approval AND state = 'open'")?
+        let changed: i64 = tx.exec(sql"UPDATE approvals SET state = $state, choice = $picked, decided_by = $member, decided_ms = $at WHERE id = $approval AND state = 'open'")?
         if changed == 0 { fail Refused.TooLate }
-        if approve {
+        if picked >= 0 {
+            let answer: str = "A teammate chose: $said"
+            let _ = tx.exec(sql"UPDATE calls SET state = 'done', approved = 1, output = $answer WHERE id = ${a.call_id} AND state = 'held'")?
+        } else if approve {
             let _ = tx.exec(sql"UPDATE calls SET state = 'ready', approved = 1 WHERE id = ${a.call_id} AND state = 'held'")?
         } else {
-            let answer: str = if why.len() == 0 { "A teammate declined this. Do not try it again unless they ask for it." } else { "A teammate declined this and said: $why" }
+            let answer: str = if asks { "A teammate skipped this question. Use your own judgement." } else if why.len() == 0 { "A teammate declined this. Do not try it again unless they ask for it." } else { "A teammate declined this and said: $why" }
             let _ = tx.exec(sql"UPDATE calls SET state = 'done', failed = 1, output = $answer WHERE id = ${a.call_id} AND state = 'held'")?
         }
-        let _ = record(tx, Note { thread: a.thread_id, kind: state, body: a.title, detail: said, member, amount: if a.permission { 1 } else { 0 } })?
+        let _ = record(tx, Note { thread: a.thread_id, kind: state, body: a.title, detail: said, member, amount: if asks { 2 } else if a.permission { 1 } else { 0 } })?
         mark_seen(tx, a.thread_id, member)?
         let still_open: i64 = tx.scalar<i64>(sql"SELECT count(*) FROM approvals WHERE thread_id = ${a.thread_id} AND state = 'open'")?
         if still_open == 0 {

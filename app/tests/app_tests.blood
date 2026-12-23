@@ -215,3 +215,14 @@ test "what an agent was allowed to do folds away with its work, what it sent out
     e.amount = 1
     assert !muster.app.is_step(e)
 }
+
+test "choosing an answer sends which one, and the log reads as an answer, not as something sent out" {
+    let s: muster.app.State = inbox([1])
+    s.jobs.clear()
+    tell(mut s, .Choose(7, 1))
+    let .Do { deed } = s.jobs[0] else { assert false; return }
+    let .Decide { approval, approve, choice } = deed else { assert false; return }
+    assert approval == 7 && approve && choice == 1
+    let chosen: muster.wire.Entry = muster.wire.Entry { id: 1, kind: "approved", who: "Mira", body: "Which label?", detail: "Verified", amount: 2, at_ms: 0 }
+    assert muster.app.at_home(chosen) && muster.app.is_step(chosen)
+}

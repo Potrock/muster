@@ -35,7 +35,7 @@ pub fn known_agents() -> Vec<Agent> {
     [
         Agent { id: "claude", name: "Claude Code", program: "claude", tongue: .Claude, sign_in: "claude auth login" },
         Agent { id: "codex", name: "Codex", program: "codex", tongue: .Codex, sign_in: "codex login" },
-        Agent { id: "antigravity", name: "Antigravity", program: "agy", tongue: .Acp, sign_in: "agy acp --login" },
+        Agent { id: "antigravity", name: "Antigravity", program: "agy", tongue: .Acp, sign_in: "muster agent sign-in antigravity" },
     ]
 }
 
@@ -62,15 +62,20 @@ pub struct Start {
     /// Where Muster's own tools answer, and the key they want.
     pub tools_url: str = "",
     pub tools_key: str = "",
+    /// Antigravity only: how it signs in, and the folder it keeps its login and conversations in.
+    pub login: str = GOOGLE,
+    pub profile: str = "",
 }
 
-/// Something the agent will not do without a yes.
+/// Something the agent will not do without a yes, or wants to know.
 @derive(Eq, Show)
 pub struct Question {
     /// The id to answer to, as JSON.
     pub key: str,
     pub title: str,
     pub detail: str,
+    /// The answers to choose from. Empty when it wants a yes or a no.
+    pub choices: Vec<str> = [],
 }
 
 /// What one line meant.
@@ -96,6 +101,10 @@ priv struct Errand {
     tool: str,
     title: str,
     detail: str,
+    /// Whether it runs a shell command.
+    shell: bool = false,
+    /// The tool of Muster's it reaches through Antigravity's go-between, if it does.
+    shared: str = "",
 }
 
 /// A question nobody has answered yet.
@@ -104,12 +113,14 @@ priv struct Pending {
     /// The whole reply for each answer, as JSON.
     yes: str,
     no: str,
+    /// The whole reply for each choice.
+    picks: Vec<str> = [],
     /// The command or change it is about.
     about: str,
 }
 
 /// A shell command can carry any title, so one with a command in it is never Muster's own.
-priv fn Errand.is_ours(e: Errand) -> bool { e.tool != "execute" && is_ours(e.title) }
+priv fn Errand.is_ours(e: Errand) -> bool { !e.shell && (is_ours(e.title) || SHARED_TOOLS.any({ t => t == e.shared })) }
 
 /// One conversation with a command-line agent.
 pub struct Talk {
@@ -122,7 +133,13 @@ pub struct Talk {
     priv began: bool = false,
     /// Set once the prompt itself has gone out.
     priv prompted: bool = false,
-    priv tried_sign_in: bool = false,
+    /// Antigravity: its version when it gave one, how to open the conversation, whether the rules went
+    /// with that, whether it is at work on the prompt, and the newest prompt.
+    priv version: Option<(i64, i64, i64)> = .None,
+    priv opening: str = "",
+    priv ruled: bool = false,
+    priv at_work: bool = false,
+    priv newest: i64 = 3,
     priv errands: Vec<Errand> = [],
     priv open: Vec<Pending> = [],
     /// What people said yes to, and what they said no to.
@@ -140,11 +157,39 @@ priv fn q(s: str) -> str { std.json.encode(s) }
 pub const TOOLS_KEY: str = "MUSTER_TOOLS_KEY"
 const CLAUDE_HEADERS: str = r#"{"Authorization":"Bearer ${MUSTER_TOOLS_KEY}"}"#
 
+/// The ways Antigravity can sign in that Muster knows of.
+pub const GOOGLE: str = "oauth-personal"
+pub const GEMINI_KEY: str = "gemini-api-key"
+
+/// Antigravity with a folder of its own, so that signing in and working look in the same place, and
+/// neither touches what its terminal and editor use.
+pub fn antigravity_args(profile: str) -> Vec<str> { ["acp", "--gemini-dir", profile.clone(), "--app-data-dir", "antigravity-acp"] }
+
+/// The environment that goes with [[antigravity_args]].
+pub fn antigravity_env(env: [str], profile: str, login: str) -> Vec<str> {
+    let ours: Vec<str> = [
+        "GEMINI_HOME=$profile", "AGY_ACP_FORCE_FILE_STORAGE=1", "PYTHONUNBUFFERED=1",
+        // It opens this instead of a browser on the server, which nobody would see.
+        "BROWSER=/bin/sh -c 'echo \"$SIGN_IN_LINK\" >&2' %s",
+    ]
+    if login == GOOGLE {
+        ours.push("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
+        // Older versions keep the login in a file only when they believe they are used from afar.
+        ours.push("SSH_CONNECTION=127.0.0.1 0 127.0.0.1 0")
+    }
+    let out: Vec<str> = []
+    for v in env { if !ours.any({ o => o.starts_with("${name_of(v)}=") }) { out.push(v.clone()) } }
+    out.append_cloned(ours)
+    out
+}
+
+priv fn name_of(setting: str) -> str { (setting.split_once("=") catch { _ => return setting.clone() }).before.clone() }
+
 /// The arguments the agent's program is started with.
 pub fn Start.args(s: Start) -> Vec<str> {
     match s.tongue {
         .Codex => ["app-server"],
-        .Acp => ["acp"],
+        .Acp => antigravity_args(s.profile),
         .Claude => {
             let mode: str = match s.access { .Ask => "default", .Edits => "acceptEdits", .Full => "bypassPermissions" }
             let args: Vec<str> = [
@@ -207,7 +252,13 @@ pub fn Talk.steer(mut t: Talk, words: str) -> bool {
             let (session, turn): (str, str) = (q(t.session), q(t.turn))
             t.request(20, "turn/steer", "{\"threadId\":$session,\"expectedTurnId\":$turn,\"input\":[{\"type\":\"text\",\"text\":${q(words)}}]}")
         },
-        .Acp => return false,
+        .Acp => {
+            // From 1.5.0 on, another prompt joins the turn under way; before, it waits in line. The first
+            // prompt has to be in its hands, and nothing may be waiting for an answer.
+            if !t.at_work || t.open.len() > 0 || !t.at_least(1, 5, 0) { return false }
+            t.newest = if t.newest < 100 { 100 } else { t.newest + 1 }
+            t.prompt(words)
+        },
     }
     t.unread += 1
     true
@@ -237,6 +288,19 @@ pub fn Talk.answer(mut t: Talk, key: str, yes: bool, why: str) {
     } else { t.respond(key, reply) }
 }
 
+/// Answers a [[Question]] that came with choices.
+pub fn Talk.choose(mut t: Talk, key: str, choice: i64) {
+    let at: u64 = 0
+    while at < t.open.len() && t.open[at].key != key { at += 1 }
+    let .Some(o) = (try t.open.remove(at)).ok() else { return }
+    t.respond(key, if choice >= 0 && choice < o.picks.len().to_i64() { o.picks[choice.to_u64()].clone() } else { o.no.clone() })
+}
+
+/// What a line on the program's error stream means. Only a call to sign in means anything.
+pub fn Talk.overhear(t: Talk, line: str) -> Vec<Word> {
+    if t.start.tongue is .Acp && line.starts_with(SIGN_IN_LINK) { [.Ended { trouble: "It is not signed in." }] } else { [] }
+}
+
 /// Antigravity prints this and waits for someone at a browser, which a server does not have.
 const SIGN_IN_LINK: str = "Open the following link to authenticate"
 
@@ -244,7 +308,7 @@ const SIGN_IN_LINK: str = "Open the following link to authenticate"
 /// nothing: these programs add new messages all the time.
 pub fn Talk.hear(mut t: Talk, line: str) -> Vec<Word> {
     let words: Vec<Word> = []
-    if t.start.tongue is .Acp && line.starts_with(SIGN_IN_LINK) { words.push(.Ended { trouble: "It is not signed in." }) }
+    words.append_cloned(t.overhear(line))
     if !line.trim().starts_with("{") { return words }
     try {
         let top: std.json.Cursor = std.json.Cursor.new(line)
@@ -264,12 +328,12 @@ priv fn Talk.begin(mut t: Talk, mut words: Vec<Word>) {
 }
 
 priv fn Talk.errand(t: Talk, key: str) -> Option<Errand> {
-    for e in t.errands { if e.key == key { return .Some(Errand { key: e.key.clone(), tool: e.tool.clone(), title: e.title.clone(), detail: e.detail.clone() }) } }
+    for e in t.errands { if e.key == key { return .Some(Errand { key: e.key.clone(), tool: e.tool.clone(), title: e.title.clone(), detail: e.detail.clone(), shell: e.shell, shared: e.shared.clone() }) } }
     .None
 }
 
 /// Whether people said no to this. The log has their answer, so what comes of it needs no line of its own.
-priv fn Talk.was_refused(t: Talk, about: str) -> bool { t.refused.any({ a => a == about }) }
+priv fn Talk.was_refused(t: Talk, about: str) -> bool { about.len() > 0 && t.refused.any({ a => a == about }) }
 
 /// The text `c` holds as JSON.
 priv fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.bytes.to_str(c.raw()?) ?? "null" }
@@ -541,10 +605,42 @@ priv fn Talk.codex_asked(mut t: Talk, id: str, method: str, p: std.json.Cursor, 
 
 // ---- the Agent Client Protocol ----
 
-priv fn Talk.acp_open(mut t: Talk, method: str) {
+/// Whether the agent said it is this version or a newer one.
+priv fn Talk.at_least(t: Talk, major: i64, minor: i64, patch: i64) -> bool {
+    let .Some((a, b, c)) = t.version else { return false }
+    if a != major { a > major } else if b != minor { b > minor } else { c >= patch }
+}
+
+/// `1.5.30`, `v1.5.30` or `agy_acp_server_1.5.30`, and whatever follows.
+pub fn parse_version(text: str) -> Option<(i64, i64, i64)> {
+    let rest: str = text.trim().clone()
+    for lead in ["agy_acp_server_", "v"] { if rest.starts_with(lead) { rest = rest[lead.len()..].clone() } }
+    let parts: Vec<i64> = []
+    for p in rest.split(".") {
+        let digits: u64 = 0
+        while digits < p.len() && p.byte(digits) >= '0' && p.byte(digits) <= '9' { digits += 1 }
+        let .Some(n) = (try std.text.parse_i64(p[0..digits])).ok() else { return .None }
+        parts.push(n)
+        if parts.len() == 3 { return .Some((parts[0], parts[1], parts[2])) }
+        if digits < p.len() { return .None }
+    }
+    .None
+}
+
+/// Opens the conversation, new or old, with Muster's tools in it.
+priv fn Talk.acp_open(mut t: Talk) {
     let servers: str = "[{\"type\":\"http\",\"name\":\"muster\",\"url\":${q(t.start.tools_url)},\"headers\":[{\"name\":\"Authorization\",\"value\":${q("Bearer ${t.start.tools_key}")}}]}]"
-    let which: str = if method == "session/new" { "" } else { "\"sessionId\":${q(t.start.session)}," }
-    t.request(2, method, "{$which\"cwd\":${q(t.start.folder)},\"mcpServers\":$servers,\"_meta\":{\"antigravity\":{\"eagerMcpServers\":[\"muster\"]}}}")
+    let which: str = if t.start.session.len() == 0 { "" } else { "\"sessionId\":${q(t.start.session)}," }
+    let extra: Vec<str> = []
+    if t.ruled { extra.push("\"systemPrompt\":{\"append\":${q(t.start.rules)}}") }
+    // Without this, it reaches Muster's tools only through a go-between.
+    if t.at_least(1, 5, 26) { extra.push("\"eagerMcpServers\":[\"muster\"]") }
+    let meta: str = if extra.len() == 0 { "" } else { ",\"_meta\":{\"antigravity\":{${std.text.join(extra, ",")}}}" }
+    t.request(2, t.opening, "{$which\"cwd\":${q(t.start.folder)},\"mcpServers\":$servers$meta}")
+}
+
+priv fn Talk.prompt(mut t: Talk, words: str) {
+    t.request(t.newest, "session/prompt", "{\"sessionId\":${q(t.session)},\"prompt\":[{\"type\":\"text\",\"text\":${q(words)}}]}")
 }
 
 /// Ends the paragraph that was arriving.
@@ -568,6 +664,23 @@ priv fn Talk.acp_content(t: Talk, call: std.json.Cursor) -> (str, str) fails { s
     (text, diff)
 }
 
+/// The first of `keys` that holds some text.
+priv fn first_text(c: std.json.Cursor, keys: [str]) -> str fails { std.json.Bad } {
+    for k in keys {
+        if c.opt_field(k)? is .Some(v) { if v.kind()? is .Str { let text: str = v.as_str()?; if text.trim().len() > 0 { return text } } }
+    }
+    ""
+}
+
+/// The name of a built-in tool, from a title such as `Run view_file?`. Empty for a title meant for people.
+priv fn bare_tool(title: str) -> str {
+    let name: str = title.trim().clone()
+    for lead in ["Running ", "Run "] { if name.starts_with(lead) { name = name[lead.len()..].clone() } }
+    if name.ends_with("?") { name = name[0..name.len() - 1].clone() }
+    for i in 0..name.len() { let b: u8 = name.byte(i); if b != '_' && !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') { return "" } }
+    name
+}
+
 /// What a tool call wants to do: its kind, a title, and the detail a person needs to judge it.
 priv fn Talk.acp_errand(t: Talk, call: std.json.Cursor, move before: Option<Errand>) -> Errand fails { std.json.Bad } {
     let e: Errand = before ?? Errand { key: call.str_or("toolCallId", "")?, tool: "other", title: "Use a tool", detail: "" }
@@ -575,14 +688,35 @@ priv fn Talk.acp_errand(t: Talk, call: std.json.Cursor, move before: Option<Erra
     if call.opt_str("title")? is .Some(name) { if name.len() > 0 { e.title = one_line(name.replace("${t.start.folder}/", ""), 200) } }
     let (_, diff): (str, str) = t.acp_content(call)?
     if diff.len() > 0 { e.detail = diff }
+    let path: str = ""
     if call.opt_field("rawInput")? is .Some(input) {
         if input.kind()? is .Object {
-            let command: str = input.opt_str("command")? ?? (input.opt_str("CommandLine")? ?? "")
+            let command: str = first_text(input, ["CommandLine", "command_line", "commandLine", "command"])?
+            if command.len() > 0 { e.shell = true }
+            if input.str_or("ServerName", "")? == "muster" && e.title.trim() == "MCP Tool ${input.str_or("ToolName", "")?}" { e.shared = input.str_or("ToolName", "")? }
+            path = first_text(input, ["TargetFile", "target_file", "AbsolutePath", "absolute_path", "Path", "File", "DirectoryPath"])?
             if e.tool == "execute" && command.len() > 0 { e.detail = command }
-            else if e.detail.len() == 0 && e.tool != "read" && e.tool != "search" { let raw: str = raw_text(input)?; if raw != "{}" { e.detail = raw } }
+            else if e.detail.len() == 0 && e.tool == "edit" {
+                e.detail = "${marked(first_text(input, ["TargetContent", "target_content"])?, "- ")}${marked(first_text(input, ["ReplacementContent", "replacement_content", "CodeContent", "code_content"])?, "+ ")}"
+            }
+            if e.detail.len() == 0 && e.tool != "read" && e.tool != "search" { let raw: str = raw_text(input)?; if raw != "{}" { e.detail = raw } }
         }
     }
+    let tool: str = bare_tool(e.title)
+    if tool.len() > 0 && !is_ours(e.title) {
+        let verb: str = if e.tool == "edit" { "Edit" } else if e.tool == "read" { "Read" } else if e.tool == "delete" { "Delete" } else if e.tool == "move" { "Move" } else { "" }
+        if e.shell { e.title = "Run a command" }
+        else if verb.len() > 0 && path.len() > 0 { e.title = one_line("$verb ${t.near(path)}", 200) }
+        else if path.len() == 0 && call.opt_field("rawInput")? is .None {}
+        else { e.title = "Use ${tool.replace("_", " ")}" }
+    }
     e
+}
+
+/// Whether a tool call belongs to a helper that Antigravity started. Its own conversation holds those.
+priv fn Talk.by_helper(t: Talk, call: str) -> bool {
+    let whose: str = (call.split_once(":") catch { _ => return false }).before.clone()
+    whose.len() == 36 && whose.split("-").len() == 5 && std.text.ascii_lower_str(whose) != std.text.ascii_lower_str(t.session)
 }
 
 priv fn Talk.hear_acp(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>) fails { std.json.Bad } {
@@ -604,10 +738,12 @@ priv fn Talk.hear_acp(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>) f
     t.begin(mut words)
     let u: std.json.Cursor = top.field("params")?.field("update")?
     let kind: str = u.str_or("sessionUpdate", "")?
+    if ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"].any({ k => k == kind }) { t.at_work = true }
     if kind == "agent_message_chunk" { t.partial.push(u.field("content")?.str_or("text", "")?) }
     else if kind == "tool_call" || kind == "tool_call_update" {
-        t.settle_text(mut words)
         let key: str = u.str_or("toolCallId", "")?
+        if t.by_helper(key) { return }
+        t.settle_text(mut words)
         let e: Errand = t.acp_errand(u, t.errand(key))?
         let status: str = u.str_or("status", "")?
         t.errands.retain { o => o.key != key }
@@ -619,26 +755,33 @@ priv fn Talk.hear_acp(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>) f
         words.push(.Doing { what: "" })
         if e.is_ours() || (status == "failed" && t.was_refused(e.detail)) { return }
         let (text, _): (str, str) = t.acp_content(u)?
-        if text.len() == 0 && u.opt_field("rawOutput")? is .Some(r) { text = if r.kind()? is .Str { r.as_str()? } else { "" } }
-        if e.tool == "execute" { words.push(.Ran { command: if e.detail.len() > 0 { e.detail.clone() } else { e.title.clone() }, output: text, exit: if status == "failed" { 1 } else { 0 } }) }
+        let exit: i64 = if status == "failed" { 1 } else { 0 }
+        if u.opt_field("rawOutput")? is .Some(r) {
+            if r.kind()? is .Object {
+                if text.len() == 0 { text = first_text(r, ["combinedOutput", "combined_output"])? }
+                exit = r.i64_or("exitCode", r.i64_or("exit_code", exit)?)?
+            } else if text.len() == 0 && r.kind()? is .Str { text = r.as_str()? }
+        }
+        if e.tool == "execute" { words.push(.Ran { command: if e.detail.len() > 0 { e.detail.clone() } else { e.title.clone() }, output: text, exit }) }
         else if status == "completed" && (e.tool == "edit" || e.tool == "delete" || e.tool == "move") { words.push(.Changed { what: e.title.clone(), diff: e.detail.clone() }) }
         else { words.push(.Did { what: if status == "failed" { "${e.title}: did not work" } else { e.title.clone() } }) }
     }
 }
 
 priv fn Talk.acp_answered(mut t: Talk, number: i64, top: std.json.Cursor, mut words: Vec<Word>) fails { std.json.Bad } {
-    if top.opt_field("error")? is .Some(e) {
-        if number == 2 && e.i64_or("code", 0)? == -32000 && !t.tried_sign_in {
-            // The agent may hold a sign-in that it only opens when told to.
-            t.tried_sign_in = true
-            t.request(4, "authenticate", "{\"methodId\":\"oauth-personal\"}")
-            return
-        }
+    if number >= 3 && number != 4 && number != t.newest {
+        // A later prompt has taken the turn over, and this one is answered to say so.
         t.settle_text(mut words)
-        let signed_out: bool = number == 4 || e.i64_or("code", 0)? == -32000
+        if t.unread > 0 { t.unread -= 1; words.push(.Took) }
+        return
+    }
+    if top.opt_field("error")? is .Some(e) {
+        t.settle_text(mut words)
+        let why: str = error_text(e)?
+        let signed_out: bool = e.i64_or("code", 0)? == -32000 || (number == 4 && why.starts_with("No browser is available here"))
         // These programs word it in many ways, and a new conversation shows whether something else is wrong.
         let lost: bool = number == 2 && t.start.session.len() > 0
-        words.push(.Ended { trouble: if signed_out { "It is not signed in." } else if lost { "It cannot go on with an earlier conversation." } else { error_text(e)? } })
+        words.push(.Ended { trouble: if signed_out { "It is not signed in." } else if lost { "It cannot go on with an earlier conversation." } else { why } })
         return
     }
     let result: std.json.Cursor = top.field("result")?
@@ -648,31 +791,68 @@ priv fn Talk.acp_answered(mut t: Talk, number: i64, top: std.json.Cursor, mut wo
         if result.opt_field("agentCapabilities")? is .Some(can) {
             loads = can.bool_or("loadSession", false)?
             if can.opt_field("sessionCapabilities")? is .Some(more) { resumes = more.opt_field("resume")? is .Some(_) }
+            if can.opt_field("_meta")? is .Some(meta) {
+                if meta.opt_field("antigravity")? is .Some(own) {
+                    if own.opt_field("systemPrompt")? is .Some(rules) { t.ruled = rules.bool_or("append", false)? }
+                }
+            }
         }
-        if t.start.session.len() == 0 { t.acp_open("session/new") }
-        else if resumes { t.acp_open("session/resume") }
-        else if loads { t.acp_open("session/load") }
-        else { words.push(.Ended { trouble: "It cannot go on with an earlier conversation." }) }
-    } else if number == 4 { t.acp_open(if t.start.session.len() == 0 { "session/new" } else { "session/resume" }) }
+        if result.opt_field("agentInfo")? is .Some(info) {
+            let given: str = info.str_or("version", "")?
+            t.version = parse_version(given)
+            if t.version is .Some(_) && !t.at_least(1, 5, 1) {
+                words.push(.Ended { trouble: "Version ${one_line(given, 40)} only works with certain editors. Update it to 1.5.1 or later." })
+                return
+            }
+        }
+        t.opening = if t.start.session.len() == 0 { "session/new" } else if resumes { "session/resume" } else if loads { "session/load" } else { "" }
+        if t.opening.len() == 0 { words.push(.Ended { trouble: "It cannot go on with an earlier conversation." }); return }
+        // The way it signs in also decides which login it uses, so this comes first every time.
+        t.request(4, "authenticate", "{\"methodId\":${q(t.start.login)}}")
+    } else if number == 4 { t.acp_open() }
     else if number == 2 {
         let fresh: bool = t.start.session.len() == 0
         t.session = if fresh { result.field("sessionId")?.as_str()? } else { t.start.session.clone() }
-        // This protocol has no place for standing instructions, so they open the conversation.
-        let words_in: str = if fresh { "${t.start.rules}\n\n${t.start.prompt}" } else { t.start.prompt.clone() }
+        // It takes up a turn that was cut off by itself, before it has Muster's tools.
+        if !fresh { t.stop() }
         t.prompted = true
-        t.request(3, "session/prompt", "{\"sessionId\":${q(t.session)},\"prompt\":[{\"type\":\"text\",\"text\":${q(words_in)}}]}")
-    } else if number == 3 {
+        // Without a place for standing instructions, they open the conversation.
+        t.prompt(if fresh && !t.ruled { "${t.start.rules}\n\n${t.start.prompt}" } else { t.start.prompt.clone() })
+    } else if number == t.newest {
         t.begin(mut words)
         t.settle_text(mut words)
+        while t.unread > 0 { t.unread -= 1; words.push(.Took) }
         let why: str = result.str_or("stopReason", "end_turn")?
         words.push(.Ended { trouble: if why == "refusal" { "The model declined to continue with this." } else if why == "max_tokens" || why == "max_turn_requests" { "It reached its limit before it was done." } else { "" } })
     }
 }
 
+/// A question of the agent's own. It comes as a permission in which every answer is a yes.
+priv fn Talk.acp_wonders(mut t: Talk, id: str, p: std.json.Cursor, mut words: Vec<Word>) fails { std.json.Bad } {
+    let picks: Vec<str> = []
+    let choices: Vec<str> = []
+    let options: std.json.Cursor = p.field("options")?
+    while options.next_elem()? is .Some(o) {
+        let value: str = raw_text(o.field("optionId")?)?
+        let name: str = one_line(o.str_or("name", "")?, 300)
+        picks.push("{\"outcome\":{\"outcome\":\"selected\",\"optionId\":$value}}")
+        choices.push(if name.len() > 0 { name } else { value })
+    }
+    let none: str = "{\"outcome\":{\"outcome\":\"cancelled\"}}"
+    if choices.len() == 0 { t.respond(id, none); return }
+    let title: str = p.field("toolCall")?.str_or("title", "")?.trim().clone()
+    t.open.push(Pending { key: id.clone(), yes: none.clone(), no: none, picks, about: "" })
+    words.push(.Asks { question: Question { key: id.clone(), title: if title.len() > 0 { clip(title, 2_000) } else { "Choose one" }, detail: "", choices } })
+}
+
 priv fn Talk.acp_asked(mut t: Talk, id: str, p: std.json.Cursor, mut words: Vec<Word>) fails { std.json.Bad } {
     t.settle_text(mut words)
     let call: std.json.Cursor = p.field("toolCall")?
+    if call.str_or("toolCallId", "")?.starts_with("interaction_") { t.acp_wonders(id, p, mut words)?; return }
     let e: Errand = t.acp_errand(call, t.errand(call.str_or("toolCallId", "")?))?
+    // What comes of it may be reported by id alone.
+    t.errands.retain { o => o.key != e.key }
+    t.errands.push(Errand { key: e.key.clone(), tool: e.tool.clone(), title: e.title.clone(), detail: e.detail.clone(), shell: e.shell, shared: e.shared.clone() })
     let cancelled: str = "{\"outcome\":{\"outcome\":\"cancelled\"}}"
     let yes: str = ""
     let no: str = cancelled.clone()
