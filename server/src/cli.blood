@@ -17,18 +17,15 @@ pub enum Tongue {
 /// Someone a thread can be given to.
 @derive(Eq, Show)
 pub struct Agent {
-    /// What threads store: `muster`, `claude`, `codex` or `antigravity`.
+    /// What threads store: `claude`, `codex` or `antigravity`.
     pub id: str,
     pub name: str,
-    /// The program to run, or empty for the agent built into Muster.
-    pub program: str = "",
-    pub tongue: Tongue = .Claude,
+    /// The program to run.
+    pub program: str,
+    pub tongue: Tongue,
     /// What to type on the server's machine to sign in.
     pub sign_in: str = "",
 }
-
-/// The agent that needs no program of its own.
-pub fn built_in() -> Agent { Agent { id: "muster", name: "Muster" } }
 
 /// The command-line agents Muster can drive.
 pub fn known_agents() -> Vec<Agent> {

@@ -22,9 +22,6 @@ pub struct Settings {
     pub data: str,
     pub port: u16,
     pub everywhere: bool,
-    pub rehearsal: bool,
-    pub claude: ClaudeOptions,
-    pub bench: Bench,
     pub connectors: Vec<Connector>,
     /// Lets connectors use `http://` and addresses that are not on the public internet.
     pub private_network: bool,
@@ -71,7 +68,7 @@ priv fn installed_agents(env: [str]) -> Vec<Agent> needs { std.sys.Env, std.sys.
     let wanted: str = setting("MUSTER_AGENTS", "")
     let names: Vec<str> = if wanted.len() == 0 { [] } else { [n.trim().clone() for n in wanted.split(",")] }
     for n in names {
-        if n != "none" && !known_agents().any({ a => a.id == n }) { fail .Invalid { why: "MUSTER_AGENTS lists claude, codex and antigravity, or is none." } }
+        if !known_agents().any({ a => a.id == n }) { fail .Invalid { why: "MUSTER_AGENTS lists claude, codex and antigravity." } }
     }
     let out: Vec<Agent> = []
     for a in known_agents() {
@@ -91,7 +88,7 @@ priv fn installed_agents(env: [str]) -> Vec<Agent> needs { std.sys.Env, std.sys.
     out
 }
 
-/// The data folder by its full path, which commands and containers need.
+/// The data folder by its full path, which the agents need.
 priv fn data_folder() -> str needs { std.sys.Env } {
     let data: str = setting("MUSTER_DATA", "data")
     if data.starts_with("/") { data } else { "${setting("PWD", ".")}/$data" }
@@ -104,21 +101,11 @@ pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     if port == 0 || port > 65_535 { fail .Invalid { why: "MUSTER_PORT must be a port number." } }
     let bind: str = setting("MUSTER_BIND", "local")
     if bind != "local" && bind != "all" { fail .Invalid { why: "MUSTER_BIND is local or all." } }
-    let model: str = setting("MUSTER_MODEL", "claude")
-    if model != "claude" && model != "rehearsal" { fail .Invalid { why: "MUSTER_MODEL is claude or rehearsal." } }
-    let rehearsal: bool = model == "rehearsal"
-    let key: str = setting("ANTHROPIC_API_KEY", "")
-    let agents: Vec<Agent> = if rehearsal || key.len() > 0 { [built_in()] } else { [] }
     let env: Vec<str> = crew_environment()?
-    agents.append_cloned(installed_agents(env)?)
-    if agents.len() == 0 { fail .Invalid { why: "There is no agent to work with. Install Claude Code, Codex or Antigravity, set ANTHROPIC_API_KEY, or set MUSTER_MODEL=rehearsal to look around without one." } }
+    let agents: Vec<Agent> = installed_agents(env)?
+    if agents.len() == 0 { fail .Invalid { why: "There is no agent to work with. Install Claude Code, Codex or Antigravity on this machine, and sign in to it." } }
     let access: str = setting("MUSTER_AGENT_ACCESS", "ask")
     if !["ask", "edits", "full"].any({ a => a == access }) { fail .Invalid { why: "MUSTER_AGENT_ACCESS is ask, edits or full." } }
-    let hands: str = setting("MUSTER_HANDS", if rehearsal { "local" } else { "docker" })
-    let bench: Bench = if hands == "off" { .Off }
-        else if hands == "local" { .Local }
-        else if hands == "docker" { .Container { image: setting("MUSTER_HANDS_IMAGE", "debian:stable-slim") } }
-        else { fail .Invalid { why: "MUSTER_HANDS is docker, local or off." } }
     let private_network: bool = setting("MUSTER_PRIVATE_NETWORK", "0") == "1"
     let list: str = setting("MUSTER_CONNECTORS", "")
     let connectors: Vec<Connector> = if list.len() == 0 { [] } else {
@@ -138,9 +125,6 @@ pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         data,
         port: port.to_u16(),
         everywhere: bind == "all",
-        rehearsal,
-        claude: ClaudeOptions { key, model: setting("MUSTER_MODEL_ID", "claude-opus-5-6"), effort: setting("MUSTER_EFFORT", "medium") },
-        bench,
         connectors,
         private_network,
     }
@@ -180,7 +164,7 @@ priv fn settle_disk() needs { sql.sqlite.Sqlite } fails { sql.Error } {
 }
 
 /// Works on one turn. A database failure puts the turn back, because nothing else would.
-priv fn work_safely(turn: Turn, office: Office) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, Model, Hands, Outside } {
+priv fn work_safely(turn: Turn, office: Office) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, Outside } {
     try { attend(turn, office)? } catch {
         std.os.Errno { .. } => put_back(turn, "no random bytes"),
         e => put_back(turn, "$e"),
@@ -203,7 +187,7 @@ priv fn pause_after(doing: str, error: str) needs { std.sys.Clock, std.sys.Stdio
 }
 
 /// Looks for work until the process ends. Worker 0 also opens the threads that schedules call for.
-priv fn work_forever(number: i64, office: Office) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, Model, Hands, Outside } {
+priv fn work_forever(number: i64, office: Office) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, Outside } {
     loop {
         if std.tasks.scope_cancelled() { break }
         if number == 0 {
@@ -229,13 +213,9 @@ priv fn worker(s: Settings, number: i64) needs { std.sys.Clock, std.sys.Random, 
     loop {
         if std.tasks.scope_cancelled() { break }
         try {
-            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Workbench(s.bench.clone(), "${s.data}/work"), Webhooks(s.connectors.clone()) } {
+            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Webhooks(s.connectors.clone()) } {
                 settle_disk()?
-                if s.rehearsal {
-                    provide { Rehearsal(1_200) } { work_forever(number, s.office) }
-                } else {
-                    provide { Claude(s.claude.clone()) } { work_forever(number, s.office) }
-                }
+                work_forever(number, s.office)
             }
         } catch {
             sql.Error.Busy => std.sys.Clock.sleep(std.time.millis(25 + 10 * number)),
@@ -319,6 +299,8 @@ pub fn main() -> u8 {
                 migrate()?
                 let strays: i64 = end_strays()?
                 if strays > 0 { log_event("info", "ended agents left from last time", [("count", "$strays")]) }
+                let moved: i64 = hand_over(s.office.agents[0].id)?
+                if moved > 0 { log_event("info", "gave the built-in agent's threads to another", [("count", "$moved"), ("agent", s.office.agents[0].id.clone())]) }
                 let resumed: i64 = recover()?
                 enlist(s.office.agents)?
                 if resumed > 0 { log_event("info", "resuming interrupted turns", [("count", "$resumed")]) }

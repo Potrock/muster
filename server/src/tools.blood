@@ -2,7 +2,6 @@
 namespace muster
 
 pub const TOOLS: str = r#"[
-{"name":"exec_command","description":"Run a shell command in this thread's own working folder and get its exit code and output. Files stay there between commands and between turns. There are no credentials in this environment.","input_schema":{"type":"object","properties":{"command":{"type":"string","description":"The command, run with /bin/sh -c."},"timeout_seconds":{"type":"integer","description":"How long it may take, 1 to 600. 60 when left out."}},"required":["command"],"additionalProperties":false}},
 {"name":"search_log","description":"Search everything people and agents have said and done across the organisation's threads. Returns the newest matching events with their thread ids. Matches a word or phrase exactly, ignoring case, so try short, distinctive terms.","input_schema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","description":"1 to 50. 15 when left out."}},"required":["query"],"additionalProperties":false}},
 {"name":"list_threads","description":"List recent threads with their ids, projects and status. Threads being worked on right now come first.","input_schema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"read_thread","description":"Read the latest events in another thread.","input_schema":{"type":"object","properties":{"thread_id":{"type":"integer"}},"required":["thread_id"],"additionalProperties":false}},
@@ -12,8 +11,11 @@ pub const TOOLS: str = r#"[
 {"name":"wrap_up","description":"End your turn. Give the outcome and two to four next steps for the person to choose from by number. Call it on its own, once, when the work is done or you need a decision.","input_schema":{"type":"object","properties":{"summary":{"type":"string","description":"What happened and what it means, in a few sentences, outcome first. Markdown is fine."},"next_steps":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string","description":"The choice, in at most ten words."},"prompt":{"type":"string","description":"The full instruction you will receive if they pick it."},"recommended":{"type":"boolean","description":"True for the one you would pick."}},"required":["label","prompt","recommended"],"additionalProperties":false}}},"required":["summary","next_steps"],"additionalProperties":false}}
 ]"#
 
-/// Everything the built-in agent can do.
+/// Everything Muster offers an agent.
 pub fn all_tools() -> str { "${TOOLS.trim()[0..TOOLS.trim().len() - 1]},${BOARD_TOOLS.trim()[1..]}" }
+
+/// The most a tool hands back; the rest is cut.
+pub const MAX_OUTPUT: u64 = 24_000
 
 /// How many times agents may wake or open one another before a person has to step in.
 pub const MAX_HOPS: i64 = 3
@@ -98,24 +100,11 @@ priv fn writable_thread(desk: Desk, id: i64) -> Thread needs { sql.Db } fails { 
 }
 
 priv fn run_tool(desk: Desk, call: Call) -> Outcome
-    needs { sql.Db, std.sys.Clock, Hands, Outside }
+    needs { sql.Db, std.sys.Clock, Outside }
     fails { sql.Error, Refused, std.json.Bad }
 {
     let input: std.json.Cursor = std.json.Cursor.new(call.input)
     let here: i64 = desk.thread.id
-    if call.tool == "exec_command" {
-        let command: str = input.field("command")?.as_str()?
-        let seconds: i64 = input.opt_i64("timeout_seconds")? ?? DEFAULT_SECONDS
-        let ran: Ran = Hands.run(here, command, seconds)
-        return Outcome {
-            ok: ran.exit == 0,
-            answer: "exit code ${ran.exit}\n${ran.output}",
-            kind: "command",
-            body: command,
-            detail: clip(ran.output, 8_000),
-            amount: ran.exit,
-        }
-    }
     if call.tool == "search_log" {
         let query: str = input.field("query")?.as_str()?
         let limit: i64 = std.num.clamp<i64>(input.opt_i64("limit")? ?? 15, 1, 50)
@@ -172,7 +161,7 @@ priv fn run_tool(desk: Desk, call: Call) -> Outcome
 
 /// Runs one tool call. Mistakes in what the model asked for come back as answers it can act on; only
 /// a database failure stops the turn.
-pub fn perform(desk: Desk, call: Call) -> Outcome needs { sql.Db, std.sys.Clock, Hands, Outside } fails { sql.Error } {
+pub fn perform(desk: Desk, call: Call) -> Outcome needs { sql.Db, std.sys.Clock, Outside } fails { sql.Error } {
     run_tool(desk, call) catch {
         Refused.SignedOut | Refused.Missing => turned_down("There is no such thread, or this thread may not read it.", "Looked for a thread that is not there"),
         Refused.TooLate => turned_down("That is no longer possible.", "Tried something that was no longer possible"),

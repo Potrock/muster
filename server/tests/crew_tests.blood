@@ -27,9 +27,11 @@ esac
 cat > /dev/null
 "#
 
+fn known(id: str) -> muster.Agent { muster.known_agents().find({ a => a.id == id }) ?? muster.known_agents()[0].clone() }
+
 fn office(root: str, patience_ms: i64) -> muster.Office {
     muster.Office {
-        agents: [muster.built_in(), muster.Agent { id: "claude", name: "Claude Code", program: "$root/played", tongue: .Claude, sign_in: "claude auth login" }],
+        agents: [muster.Agent { id: "claude", name: "Claude Code", program: "$root/played", tongue: .Claude, sign_in: "claude auth login" }],
         work: "$root/work",
         env: ["PATH=/usr/bin:/bin", "HOME=$root"],
         tools_url: "http://127.0.0.1:1/mcp",
@@ -51,7 +53,7 @@ fn asked_of_claude(c: Crew, prompt: str) -> i64 needs { sql.Db, std.sys.Clock } 
 }
 
 /// Works on the next turn. False when there was none.
-fn attend_next(o: muster.Office) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, muster.Model, muster.Hands, muster.Outside } fails { sql.Error, std.os.Errno } {
+fn attend_next(o: muster.Office) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, muster.Outside } fails { sql.Error, std.os.Errno } {
     let .Some(turn) = muster.claim_turn()? else { return false }
     muster.attend(turn, o)?
     true
@@ -65,7 +67,7 @@ fn last_event(thread: i64) -> muster.Event needs { sql.Db } fails { sql.Error } 
 fn status_of(member: i64, thread: i64) -> str needs { sql.Db } fails { sql.Error, muster.Refused } { muster.thread_for(.Member { id: member }, thread)?.status }
 
 test "a turn ends with what the agent said, and the next one goes on with the same conversation" {
-    provide { std.sys.Host, sql.sqlite.Memory, Script([]), EchoHands, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News } {
         std.test.with_temp_dir("muster-crew") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -83,7 +85,7 @@ test "a turn ends with what the agent said, and the next one goes on with the sa
 }
 
 test "a question outlasts the agent's patience, and a late yes still runs the command, once" {
-    provide { std.sys.Host, sql.sqlite.Memory, Script([]), EchoHands, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News } {
         std.test.with_temp_dir("muster-crew") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -106,7 +108,7 @@ test "a question outlasts the agent's patience, and a late yes still runs the co
 }
 
 test "a command that was declined never runs" {
-    provide { std.sys.Host, sql.sqlite.Memory, Script([]), EchoHands, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News } {
         std.test.with_temp_dir("muster-crew") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -121,7 +123,7 @@ test "a command that was declined never runs" {
 }
 
 test "when the agent has lost the conversation, it starts another and is told what happened" {
-    provide { std.sys.Host, sql.sqlite.Memory, Script([]), EchoHands, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News } {
         std.test.with_temp_dir("muster-crew") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -139,7 +141,7 @@ test "when the agent has lost the conversation, it starts another and is told wh
 }
 
 test "trouble says what to do about it: signing in, or what the program said last" {
-    provide { std.sys.Host, sql.sqlite.Memory, Script([]), EchoHands, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News } {
         std.test.with_temp_dir("muster-crew") { root =>
             let c: Crew = crew()?
             set_stage(root)?
@@ -150,16 +152,16 @@ test "trouble says what to do about it: signing in, or what the program said las
             assert last_event(a)?.kind == "trouble" && last_event(a)?.body.contains("claude auth login")
             assert last_event(b)?.kind == "trouble" && last_event(b)?.body.contains("out of memory")
             let gone: muster.Office = office(root, 60_000)
-            gone.agents = [muster.built_in()]
+            gone.agents = [known("codex")]
             muster.say(c.ana, a, "Try now", true)?
             assert attend_next(gone)?
-            assert last_event(a)?.kind == "trouble"
+            assert last_event(a)?.kind == "trouble" && last_event(a)?.body.contains("Claude Code is not set up")
         }?
     }
 }
 
 test "an agent left over from a server that died is ended, with everything it started" {
-    provide { std.sys.Host, sql.sqlite.Memory, Script([]), EchoHands, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News } {
         let c: Crew = crew()?
         let t: i64 = asked_of_claude(c, "HANG")?
         let .Some(turn) = muster.claim_turn()? else { assert false; return }
@@ -181,6 +183,31 @@ test "an agent left over from a server that died is ended, with everything it st
     }
 }
 
+test "what belonged to the agent Muster once had built in goes on with another, which is told the story" {
+    provide { std.sys.Host, sql.sqlite.Memory, News } {
+        std.test.with_temp_dir("muster-crew") { root =>
+            let c: Crew = crew()?
+            set_stage(root)?
+            let t: i64 = asked_of_claude(c, "Paint the shed green")?
+            assert attend_next(office(root, 60_000))?
+            muster.enlist([known("claude")])?
+            let topic: i64 = muster.post_topic(muster.Voice { member: c.ana }, muster.NewTopic { channel: "dev", body: "A job" })?
+            let _ = muster.watch_channel(c.ana, "dev", "claude", "Look")?
+            // As an older version left things: its own agent in every place, and one place taken twice.
+            for q in ["UPDATE threads SET agent = 'muster', session = ''", "UPDATE topic_threads SET agent = 'muster'", "INSERT INTO watches(path, agent, owner_id, prompt) VALUES('dev', 'muster', 1, 'Old')", "INSERT INTO watches(path, agent, owner_id, prompt) VALUES('ops', 'muster', 1, 'Old')"] { let _ = sql.exec(q, [])? }
+            let _ = sql"INSERT INTO topic_threads(topic_id, agent, thread_id) VALUES($topic, 'muster', $t)".exec()?
+            assert muster.hand_over("claude")? == 1 && muster.hand_over("claude")? == 0
+            assert thread_on(topic)? == t && muster.watches()?.len() == 2 && muster.watches()?.all({ w => w.agent == "claude" })
+            std.sys.Fs.remove("$root/prompts")?
+            muster.say(c.ana, t, "What colour was it?", true)?
+            assert attend_next(office(root, 60_000))?
+            assert last_event(t)?.kind == "finish"
+            let told: str = std.sys.Fs.read_text("$root/prompts")?
+            assert told.contains("What colour was it?") && told.contains("Paint the shed green")
+        }?
+    }
+}
+
 /// Calls one of Muster's tools the way an agent does, and returns the whole answer.
 fn call_tool(key: str, tool: str, input: str) -> str needs { http.App } {
     let r: http.Response = http.call(.Post, "/mcp", "Authorization: Bearer $key\r\n", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$input}}")
@@ -188,7 +215,7 @@ fn call_tool(key: str, tool: str, input: str) -> str needs { http.App } {
 }
 
 test "Muster's tools answer only the turn that is running, and never send anything themselves" {
-    provide { std.sys.Host, sql.sqlite.Memory, Script([]), EchoHands, muster.Front([muster.built_in()]), muster.wire.Api.App, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, News } {
         provide { muster.WithTools } {
             let c: Crew = crew()?
             let t: i64 = asked_of_claude(c, "Post it")?
@@ -196,7 +223,7 @@ test "Muster's tools answer only the turn that is running, and never send anythi
             assert !call_tool("", "search_log", "{\"query\":\"Post\"}").contains("Post it")
             let key: str = muster.open_tools(turn.id)?
             assert call_tool(key, "search_log", "{\"query\":\"Post\"}").contains("Post it")
-            assert call_tool(key, "run_command", "{\"command\":\"ls\"}").contains("There is no tool called")
+            assert call_tool(key, "exec_command", "{\"command\":\"ls\"}").contains("There is no tool called")
             assert call_tool(key, "use_connector", "{\"connector\":\"news\",\"title\":\"Hi\",\"body\":\"Hello\"}").contains("Nothing has been sent yet")
             assert muster.open_approvals(t)?.len() == 1 && !muster.open_approvals(t)?[0].permission
             assert !kinds(t)?.contains("sent")
@@ -214,7 +241,7 @@ fn from_outside(key: str, name: str, method: str, params: str) -> str needs { ht
 }
 
 test "an agent outside Muster uses the board with a member's access key, and nothing else" {
-    provide { std.sys.Host, sql.sqlite.Memory, Script([]), EchoHands, muster.Front([muster.built_in()]), muster.wire.Api.App, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, muster.Front([known("claude")]), muster.wire.Api.App, News } {
         provide { muster.WithTools } {
             let c: Crew = crew()?
             let hidden: i64 = asked_of_claude(c, "A thread of ours")?
@@ -257,7 +284,7 @@ cat > /dev/null
 
 fn agy_office(root: str, patience_ms: i64) -> muster.Office {
     let o: muster.Office = office(root, patience_ms)
-    o.agents = [muster.built_in(), muster.Agent { id: "antigravity", name: "Antigravity", program: "$root/agy", tongue: .Acp, sign_in: "muster agent sign-in antigravity" }]
+    o.agents = [muster.Agent { id: "antigravity", name: "Antigravity", program: "$root/agy", tongue: .Acp, sign_in: "muster agent sign-in antigravity" }]
     o.profile = "$root/antigravity"
     o
 }
@@ -269,7 +296,7 @@ fn shell(script: str, root: str) needs { std.sys.Process } fails { std.sys.IoErr
 }
 
 test "Antigravity: signed out is said at once, and a question's answer reaches it even after it was let go" {
-    provide { std.sys.Host, sql.sqlite.Memory, Script([]), EchoHands, News } {
+    provide { std.sys.Host, sql.sqlite.Memory, News } {
         std.test.with_temp_dir("muster-crew") { root =>
             let c: Crew = crew()?
             let bytes: [u8] = PLAYED_AGY

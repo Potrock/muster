@@ -355,17 +355,10 @@ pub struct Turn {
     pub thread_id: i64,
     pub state: str,
     pub hops: i64,
-    pub attempt: i64,
     pub steps: i64,
     pub stop_requested: bool,
     pub claimed_ms: i64,
     pub worked_ms: i64,
-}
-
-@derive(sql.Row, Eq, Show)
-pub struct Entry {
-    pub role: str,
-    pub content: str,
 }
 
 @derive(sql.Row, Eq, Show)

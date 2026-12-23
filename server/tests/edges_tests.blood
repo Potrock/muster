@@ -1,54 +1,7 @@
-/// The edges of the server: what is sent to the model and to connectors, and what a command can see.
+/// The edge of the server: what is sent to connectors.
 namespace muster.tests
 
-const HEAD: str = "\"system\":\"Be brief.\",\"tools\":[]"
-
-fn key_options() -> muster.ClaudeOptions { muster.ClaudeOptions { key: "sk-test" } }
-
-fn hello() -> Vec<muster.Entry> { [muster.Entry { role: "user", content: "[{\"type\":\"text\",\"text\":\"Hi\"}]" }] }
-
 fn json_of(r: http.ClientRequest) -> str { match r.body { .Json { data } => data.clone(), _ => "" } }
-
-/// Asks once and says how it went.
-fn asking() -> str needs { muster.Model } {
-    try { "said ${muster.Model.reply(HEAD, hello())?.text}" } catch {
-        muster.ModelError.Busy { why } => "busy: $why",
-        muster.ModelError.Broken { why } => "broken: $why",
-    }
-}
-
-test "a question to the model carries the key in a header only, and its answer is kept byte for byte" {
-    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
-        let content: str = "[ {\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"s==\"}, {\"type\":\"text\",\"text\":\"Hello\"}, {\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"run_command\",\"input\":{\"command\": \"ls\"}} ]"
-        http.ClientStubCtrl.on_post("/v1/messages", 200, "{\"stop_reason\":\"tool_use\",\"content\":$content}")
-        provide { muster.Claude(key_options()) } {
-            let r: muster.Reply = muster.Model.reply(HEAD, hello())?
-            assert r.content == content
-            assert r.text == "Hello"
-            assert r.stop == "tool_use"
-            assert r.asks == [muster.Ask { key: "c1", tool: "run_command", input: "{\"command\": \"ls\"}" }]
-        }
-        let sent: http.ClientRequest = http.ClientStubCtrl.requests()[0].clone()
-        assert sent.headers.get("x-api-key") == .Some("sk-test")
-        let body: str = json_of(sent)
-        assert !body.contains("sk-test")
-        assert body.contains(HEAD)
-        assert body.contains("\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}]")
-    }
-}
-
-test "an overloaded model is worth another try, a refused request is not" {
-    provide { http.Client.Stub(http.ClientStubConfig.empty()), muster.Claude(key_options()) } {
-        http.ClientStubCtrl.on_post("/v1/messages", 529, "{\"error\":{\"message\":\"Overloaded\"}}")
-        assert asking() == "busy: The model answered 529: Overloaded"
-        http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.on_post("/v1/messages", 401, "{\"error\":{\"message\":\"invalid x-api-key\"}}")
-        assert asking() == "broken: The model answered 401: invalid x-api-key"
-        http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.on_post("/v1/messages", 200, "<html>")
-        assert asking() == "broken: The model's reply could not be read."
-    }
-}
 
 test "a connector gets its own token and a key to spot repeats, and is tried once" {
     let list: Vec<muster.Connector> = [muster.Connector { name: "news", about: "The channel", url: "https://hooks.example.test/in", token: "t0k" }]
@@ -68,26 +21,5 @@ test "a connector gets its own token and a key to spot repeats, and is tried onc
         assert http.ClientStubCtrl.request_count() == 2
         assert !muster.Outside.send("other", "Launch", "x", "muster-9").ok
         assert http.ClientStubCtrl.request_count() == 2
-    }
-}
-
-test "commands keep their files, see none of the server's environment, and are cut off in time" {
-    provide { std.sys.Host } {
-        let root: str = "/tmp/muster-hands-${std.sys.Clock.wall().ns}"
-        defer std.sys.Fs.remove_tree(root) ?? ()
-        provide { muster.Workbench(.Local, root.clone()) } {
-            assert muster.Hands.run(1, "echo kept > note; exit 3", 10) == muster.Ran { exit: 3, output: "" }
-            assert muster.Hands.run(1, "cat note", 10).output == "kept\n"
-            assert muster.Hands.run(2, "cat note", 10).exit != 0
-            let seen: str = muster.Hands.run(1, "env | cut -d= -f1 | sort | tr '\\n' ' '", 10).output
-            assert seen == "HOME LANG PATH PWD TERM "
-            let slow: muster.Ran = muster.Hands.run(1, "sleep 30", 1)
-            assert slow.exit == -1
-            assert slow.output.starts_with("Stopped after 1 seconds")
-            assert muster.Hands.run(1, "yes | head -c 60000", 10).output.len() < 25_000
-        }
-        provide { muster.Workbench(.Off, root.clone()) } {
-            assert muster.Hands.run(1, "echo hi", 10).exit == -1
-        }
     }
 }

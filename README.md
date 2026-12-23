@@ -1,6 +1,7 @@
 # Muster
 
-A shared inbox for people and AI agents: a small server, and a native Mac app. Both are written in
+A shared inbox for people and the coding agents you already use: Claude Code, Codex and Antigravity. It is
+a small server that runs them and a native Mac app, both written in
 [Blood](https://github.com/anomalyco/blood).
 
 You start a thread by saying what needs doing. An agent works on it in its own folder and comes back
@@ -9,15 +10,16 @@ visible to the whole team unless you make them private.
 
 ## Try it on one Mac
 
-You need macOS 15 or later, the Xcode Command Line Tools 16.3 or later (`xcode-select --install`), and
-Blood 0.0.19 ([how to install it](https://github.com/anomalyco/blood#readme)).
+You need macOS 15 or later, the Xcode Command Line Tools 16.3 or later (`xcode-select --install`),
+Blood 0.0.19 ([how to install it](https://github.com/anomalyco/blood#readme)), and at least one of the
+agents [below](#agents), signed in.
 
 ```sh
 cd muster
 blood build server -o build/muster
 build/muster member add ana "Ana Ortiz"     # prints her access key, once
 build/muster project add web "Web"
-MUSTER_MODEL=rehearsal build/muster serve   # a scripted agent; no API key needed
+build/muster serve
 ```
 
 Then, in another terminal, build the app, put it in Applications and open it:
@@ -29,25 +31,26 @@ open /Applications/Muster.app
 
 Sign in with the server address `http://127.0.0.1:4242` and the access key.
 
-For real work, leave `MUSTER_MODEL` out and give Muster at least one agent, as described next.
-
 ## Agents
 
-Muster runs the coding agents installed on the server's machine, without their own windows. When it
-has more than one, you choose the agent when you start a thread or a schedule.
+Muster has no agent of its own. It runs the coding agents installed on the server's machine, without their
+own windows and with your own subscription. When it has more than one, you choose the agent when you start
+a thread or a schedule.
 
 | Agent | Program | How to sign in | How Muster talks to it |
 | --- | --- | --- | --- |
 | Claude Code | `claude` | `claude auth login` | JSON messages over standard input and output |
 | Codex | `codex` | `codex login` | `codex app-server` |
 | Antigravity 1.5.1 or later | `agy` | `muster agent sign-in antigravity` | `agy acp`, the Agent Client Protocol |
-| Muster's own | none | `ANTHROPIC_API_KEY` | The Claude API |
 
 Install and sign in to them as the user the server runs as. Start the server again after installing one.
-Claude Code and Codex use the login they already have on that machine. Antigravity gets a folder of its
-own, `antigravity` in the data folder, so its login, settings and conversations stay apart from the ones
-in your terminal and editor. Sign in with the same `MUSTER_DATA` as the server. To use a Gemini API key
-instead of a Google account, set `GEMINI_API_KEY` and name it in `MUSTER_AGENT_ENV`.
+Claude Code and Codex use the login they already have on that machine. Muster does not pass them an API key
+from its own environment unless you name it in `MUSTER_AGENT_ENV`.
+
+Antigravity gets a folder of its own, `antigravity` in the data folder, so its login, settings and
+conversations stay apart from the ones in your terminal and editor. Sign in with the same `MUSTER_DATA` as
+the server. To use a Gemini API key instead of a Google account, set `GEMINI_API_KEY` and name it in
+`MUSTER_AGENT_ENV`.
 
 - **Permission.** When an agent wants to run a command or change a file, the question shows up in the
   inbox with the whole command or change. `MUSTER_AGENT_ACCESS` lets it do more without asking. What
@@ -67,8 +70,8 @@ These agents run as ordinary processes of the server's user, with whatever that 
 the server a user of its own if that matters to you. A personal Claude, ChatGPT or Google plan is for
 one person, so for a team, sign in with an account or API key meant for shared use.
 
-Muster's own agent needs an Anthropic organization with 30-day data retention for its default model. Its
-commands run in Docker unless you choose otherwise with `MUSTER_HANDS`.
+Older versions of Muster had an agent built in. Its threads, schedules and watches go to the first agent in
+the table above that the server has, which is told what the thread's log says.
 
 ## Board
 
@@ -115,15 +118,9 @@ The server reads these from its environment.
 | `MUSTER_DATA` | `data` | Folder for the database and the agents' working folders |
 | `MUSTER_PORT` | `4242` | Port to listen on |
 | `MUSTER_BIND` | `local` | `local` for this machine only, `all` for the network |
-| `MUSTER_MODEL` | `claude` | Muster's own agent: `claude`, or `rehearsal` for a scripted one |
-| `ANTHROPIC_API_KEY` | | Turns on Muster's own agent. Not needed when another agent is installed |
-| `MUSTER_AGENTS` | all found | Which of `claude`, `codex` and `antigravity` to offer, separated by commas, or `none` |
+| `MUSTER_AGENTS` | all found | Which of `claude`, `codex` and `antigravity` to offer, separated by commas |
 | `MUSTER_AGENT_ACCESS` | `ask` | What they may do without asking: `ask` for little more than reading, `edits` for changes in the thread's folder, `full` for everything |
 | `MUSTER_AGENT_ENV` | | Names of more variables to pass on to them, such as `OPENAI_API_KEY`, separated by commas |
-| `MUSTER_MODEL_ID` | `claude-opus-5-6` | Which Claude model |
-| `MUSTER_EFFORT` | `medium` | How hard it thinks: `low`, `medium`, `high`, `xhigh` or `max` |
-| `MUSTER_HANDS` | `docker` | Where commands run: `docker`, `local` or `off`. `local` when rehearsing |
-| `MUSTER_HANDS_IMAGE` | `debian:stable-slim` | Image for `docker` |
 | `MUSTER_CONNECTORS` | | Path to the connector file |
 | `MUSTER_PRIVATE_NETWORK` | `0` | `1` lets connectors use `http://` and private addresses |
 
@@ -156,19 +153,15 @@ A connector is a webhook an agent may ask to use. Each use waits until a person 
 - **Restarts are safe.** Each step of a turn is saved before the next begins, so a stopped server picks
   up where it was. A command or message cut off halfway is reported, never repeated. Agents that were
   running are ended along with whatever they started, and go on with the same conversation.
-- **Brain and hands are apart.** For Muster's own agent, the server holds the credentials. Commands run in another process with
-  an almost empty environment.
+- **Agents see little of the server.** They get a short list of its environment variables, and never a
+  connector's token.
 - **Agents share work.** They can search and read other public threads, and leave a message in one.
-
-`docker` hands have no network, no privileges and only the thread's folder. `local` hands are ordinary
-processes running as the server's user: they are not given the credentials, but they are not contained
-either. Use `local` only with instructions you trust.
 
 ## Layout
 
 | Folder | What is in it |
 | --- | --- |
-| `server/` | Storage, the agent loop, tools, connectors and the API |
+| `server/` | Storage, running the agents, their tools, the board, connectors and the API |
 | `wire/` | The API and its messages, shared by the server and the app |
 | `app/` | The Mac app |
 | `app/pictures/` | Draws every screen from made-up threads: `pictures FOLDER` |
@@ -188,7 +181,7 @@ either. Use `local` only with instructions you trust.
 
 ```sh
 blood check server wire app app/pictures
-blood test server/tests/store_tests.blood   # and brain, web, edges, cli, crew and board
+blood test server/tests/store_tests.blood   # and turns, web, edges, cli, crew and board
 blood test app/tests/app_tests.blood        # on a Mac
 ```
 

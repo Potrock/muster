@@ -30,7 +30,7 @@ fn taking(member: i64, thread: i64, turn: i64, position: i64) -> str needs { sql
 }
 
 pub fn opened(c: Crew, title: str, private: bool) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error, muster.Refused } {
-    muster.open_thread(muster.Opening { project: c.project, owner: c.ana, title: title.clone(), prompt: "Start on $title", private })?
+    muster.open_thread(muster.Opening { project: c.project, owner: c.ana, title: title.clone(), prompt: "Start on $title", private, agent: "claude" })?
 }
 
 test "an access key signs in once hashed, and a new key ends old sessions" {
@@ -165,7 +165,7 @@ test "a missed schedule runs once, and a busy one waits its turn" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         let c = crew()?
         let long_ago = muster.now_ms() - 10 * 24 * 3_600_000
-        let _ = muster.add_automation(c.ana, c.project, "Morning sweep", "Check the queue", 60, long_ago, "muster")?
+        let _ = muster.add_automation(c.ana, c.project, "Morning sweep", "Check the queue", 60, long_ago, "claude")?
         assert muster.start_due_automations()? == 1
         assert muster.start_due_automations()? == 0
         let a = muster.automations()?[0]
@@ -177,7 +177,7 @@ test "a missed schedule runs once, and a busy one waits its turn" {
         let _ = sql.exec("UPDATE threads SET status = 'resting'", [])?
         muster.run_automation_soon(a.id)?
         assert muster.start_due_automations()? == 1
-        let refused8: Option<i64> = try muster.add_automation(c.ana, c.project, "Too often", "x", 1, 0, "muster")
+        let refused8: Option<i64> = try muster.add_automation(c.ana, c.project, "Too often", "x", 1, 0, "claude")
         assert refused8 is .None
     }
 }

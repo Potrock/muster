@@ -291,7 +291,7 @@ pub struct Opening {
     pub title: str,
     pub prompt: str,
     pub private: bool = false,
-    pub agent: str = "muster",
+    pub agent: str,
     /// Set when an agent opened it: the thread it came from.
     pub from_thread: i64 = 0,
     pub hops: i64 = 0,
@@ -413,7 +413,7 @@ pub fn set_pinned(member: i64, thread: i64, pinned: bool) needs { sql.Db } fails
 pub fn request_stop(member: i64, thread: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
     let _ = thread_for(.Member { id: member }, thread)?
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        let .Some(turn) = tx.query_opt<Turn>(sql"SELECT id, thread_id, state, hops, attempt, steps, stop_requested, claimed_ms, worked_ms FROM turns WHERE thread_id = $thread AND state IN ('queued', 'running', 'waiting')")? else { fail Refused.TooLate }
+        let .Some(turn) = tx.query_opt<Turn>(sql"SELECT id, thread_id, state, hops, steps, stop_requested, claimed_ms, worked_ms FROM turns WHERE thread_id = $thread AND state IN ('queued', 'running', 'waiting')")? else { fail Refused.TooLate }
         let _ = tx.exec(sql"UPDATE turns SET stop_requested = 1, not_before_ms = 0 WHERE id = ${turn.id}")?
         if turn.state == "waiting" {
             let at: i64 = now_ms()
@@ -426,7 +426,7 @@ pub fn request_stop(member: i64, thread: i64) needs { sql.Db, std.sys.Clock } fa
     })?
 }
 
-/// Tries again after a failure, from exactly where the transcript left off.
+/// Tries again after a failure, from where it left off.
 pub fn retry(member: i64, thread: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
     let t: Thread = thread_for(.Member { id: member }, thread)?
     if t.status != "failed" { fail .TooLate }
@@ -438,7 +438,7 @@ pub fn retry(member: i64, thread: i64) needs { sql.Db, std.sys.Clock } fails { s
 }
 
 pub fn active_turn(thread: i64) -> Option<Turn> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, thread_id, state, hops, attempt, steps, stop_requested, claimed_ms, worked_ms FROM turns WHERE thread_id = $thread AND state IN ('queued', 'running', 'waiting')".query_opt<Turn>()?
+    sql"SELECT id, thread_id, state, hops, steps, stop_requested, claimed_ms, worked_ms FROM turns WHERE thread_id = $thread AND state IN ('queued', 'running', 'waiting')".query_opt<Turn>()?
 }
 
 /// The command running right now in a thread, for the page to show.

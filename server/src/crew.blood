@@ -40,7 +40,7 @@ const MAX_DETAIL: u64 = 12_000
 const CUT_OFF: str = "[Muster] Muster restarted while you were working, so your last step may have finished, partly finished or not started. Check where things stand, then go on."
 const GO_ON: str = "[Muster] Go on from where you stopped."
 
-/// The rules for an agent that brings its own tools.
+/// What an agent is told before anything else.
 pub fn crew_rules(t: Thread, offered: [(str, str)]) -> str {
     let audience: str = if t.audience == "owner" {
         "This thread is private to ${t.owner}. You can read their private threads as well as everyone's, but you cannot write into threads others can see."
@@ -273,7 +273,7 @@ priv fn Shift.take_up(mut s: Shift, session: str) needs { sql.Db } fails { sql.E
     s.began = true
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let _ = tx.exec(sql"UPDATE threads SET session = $session, absorbed_event = max(absorbed_event, ${s.brief.upto}) WHERE id = ${s.turn.thread_id}")?
-        let _ = tx.exec(sql"UPDATE turns SET steps = steps + 1, attempt = 0 WHERE id = ${s.turn.id}")?
+        let _ = tx.exec(sql"UPDATE turns SET steps = steps + 1 WHERE id = ${s.turn.id}")?
         for id in s.brief.told {
             // A yes stays on file until the agent asks again and gets it.
             let _ = tx.exec(sql"UPDATE calls SET output = CASE WHEN state = 'ready' THEN 'told' ELSE output END, settled = (state = 'done') WHERE id = $id")?
@@ -444,6 +444,26 @@ priv fn see_out(move child: std.sys.IoChild, wait_ns: u64) needs { std.sys.Proce
     child.abort()
 }
 
+/// The agent older versions of Muster had built in.
+const BUILT_IN: str = "muster"
+
+/// Gives what belonged to the agent Muster once had built in to `heir`, and returns how many threads
+/// that was. With no conversation to go on with, `heir` is told what the thread's log says.
+pub fn hand_over(heir: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let _ = tx.exec(sql"UPDATE automations SET agent = $heir WHERE agent = $BUILT_IN")?
+        let _ = tx.exec(sql"UPDATE tasks SET for_agent = $heir WHERE for_agent = $BUILT_IN")?
+        let _ = tx.exec(sql"UPDATE tasks SET holder_agent = $heir WHERE holder_agent = $BUILT_IN AND holder_thread > 0")?
+        let _ = tx.exec(sql"UPDATE timed_posts SET agent = $heir WHERE agent = $BUILT_IN")?
+        // One agent has one thread for a topic and one watch on a channel.
+        let _ = tx.exec(sql"DELETE FROM topic_threads WHERE agent = $BUILT_IN AND topic_id IN (SELECT topic_id FROM topic_threads WHERE agent = $heir)")?
+        let _ = tx.exec(sql"UPDATE topic_threads SET agent = $heir WHERE agent = $BUILT_IN")?
+        let _ = tx.exec(sql"DELETE FROM watches WHERE agent = $BUILT_IN AND path IN (SELECT path FROM watches WHERE agent = $heir)")?
+        let _ = tx.exec(sql"UPDATE watches SET agent = $heir WHERE agent = $BUILT_IN")?
+        tx.exec(sql"UPDATE threads SET agent = $heir, session = '' WHERE agent = $BUILT_IN")?
+    })?
+}
+
 // ---- a turn ----
 
 /// Whether what went wrong is that nobody has signed in.
@@ -477,9 +497,9 @@ priv fn close_turn(turn: Turn, said: str) needs { sql.Db, std.sys.Clock } fails 
 
 /// Runs the program once for `turn`. `Continue` means that something is ready to be passed on already.
 priv fn run_shift(turn_id: i64, agent: Agent, office: Office) -> Next
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, Hands, Outside } fails { sql.Error, std.os.Errno }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, Outside } fails { sql.Error, std.os.Errno }
 {
-    let turn: Turn = sql"SELECT id, thread_id, state, hops, attempt, steps, stop_requested, claimed_ms, worked_ms FROM turns WHERE id = $turn_id".query_one<Turn>()?
+    let turn: Turn = sql"SELECT id, thread_id, state, hops, steps, stop_requested, claimed_ms, worked_ms FROM turns WHERE id = $turn_id".query_one<Turn>()?
     if turn.state != "running" { return .Yield }
     if turn.stop_requested { stop_turn(turn)?; return .Yield }
     let t: Thread = thread_by_id(turn.thread_id)?
@@ -564,7 +584,7 @@ priv fn run_shift(turn_id: i64, agent: Agent, office: Office) -> Next
 }
 
 /// Works on a claimed turn with whichever agent its thread belongs to.
-pub fn attend(turn: Turn, office: Office) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, Model, Hands, Outside } fails { sql.Error, std.os.Errno } {
+pub fn attend(turn: Turn, office: Office) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, Outside } fails { sql.Error, std.os.Errno } {
     let id: str = thread_by_id(turn.thread_id)?.agent
     let .Some(agent) = office.agents.find({ a => a.id == id }) else {
         let name: str = "The agent this thread belongs to"
@@ -572,6 +592,5 @@ pub fn attend(turn: Turn, office: Office) needs { sql.Db, std.sys.Clock, std.sys
         fail_turn(turn, "$name is not set up on Muster's server.")?
         return
     }
-    if agent.program.len() == 0 { return work(turn)? }
     while run_shift(turn.id, agent, office)? is .Continue {}
 }

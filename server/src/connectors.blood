@@ -1,5 +1,5 @@
 /// Connectors: the ways out of the building. An agent may ask to use one by name. A person approves
-/// each use, and only then does the brain send it, with a credential the agent never sees.
+/// each use, and only then does Muster send it, with a credential the agent never sees.
 namespace muster
 
 /// One configured way out. `about` is all an agent learns about it.

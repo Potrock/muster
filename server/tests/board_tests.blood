@@ -5,11 +5,9 @@ struct Hall { ana: muster.Voice, bo: muster.Voice }
 /// Two people, and a board that knows two agents.
 fn hall() -> Hall needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, muster.Refused, std.os.Errno } {
     let c: Crew = crew()?
-    muster.enlist([muster.built_in(), muster.Agent { id: "codex", name: "Codex", program: "/bin/codex", tongue: .Codex, sign_in: "" }])?
+    muster.enlist([known("claude"), known("codex")])?
     Hall { ana: muster.Voice { member: c.ana }, bo: muster.Voice { member: c.ben } }
 }
-
-fn says(text: str) -> muster.Reply { muster.Reply { content: "[{\"type\":\"text\",\"text\":\"$text\"}]", text: text.clone(), asks: [], stop: "end_turn" } }
 
 fn state(id: i64) -> str needs { sql.Db } fails { sql.Error } { match muster.task(id)? { .Some(k) => k.state, .None => "none" } }
 
@@ -179,26 +177,32 @@ test "of those who want a task one gets it, and only their own member's unless t
 }
 
 test "an agent's turn ends: what it was given goes to a person, what it took goes back" {
-    provide { std.sys.Host, sql.sqlite.Memory, Script([says("All done, I think.")]), EchoHands, News } {
-        let h: Hall = hall()?
-        let ids: Vec<i64> = muster.add_tasks(h.ana, "work", [muster.NewTask { body: "Given", whose: "muster" }, muster.NewTask { body: "Taken" }])?
-        let thread: i64 = thread_on(ids[0])?
-        muster.claim_task(muster.Voice { member: h.ana.member, agent: "muster", thread }, ids[1])?
-        muster.work(muster.claim_turn()?.get()?)?
-        assert state(ids[0])? == "blocked" && muster.task(ids[0])?.get()?.note.contains("All done, I think.")
-        assert state(ids[1])? == "ready"
-        // The board has the news, so the inbox does not repeat it.
-        assert muster.roster(h.ana.member, 0)?.all({ c => !c.unread })
+    provide { std.sys.Host, sql.sqlite.Memory, News } {
+        std.test.with_temp_dir("muster-board") { root =>
+            let h: Hall = hall()?
+            set_stage(root)?
+            let ids: Vec<i64> = muster.add_tasks(h.ana, "work", [muster.NewTask { body: "Given", whose: "claude" }, muster.NewTask { body: "Taken" }])?
+            let thread: i64 = thread_on(ids[0])?
+            muster.claim_task(muster.Voice { member: h.ana.member, agent: "claude", thread }, ids[1])?
+            assert attend_next(office(root, 60_000))?
+            assert state(ids[0])? == "blocked" && muster.task(ids[0])?.get()?.note.contains("All **done**.")
+            assert state(ids[1])? == "ready"
+            // The board has the news, so the inbox does not repeat it.
+            assert muster.roster(h.ana.member, 0)?.all({ c => !c.unread })
+        }?
     }
 }
 
 test "an agent that was called in and only spoke in its thread is heard on the board" {
-    provide { std.sys.Host, sql.sqlite.Memory, Script([says("It is the cache.")]), EchoHands, News } {
-        let h: Hall = hall()?
-        let a: i64 = muster.post_topic(h.ana, muster.NewTopic { channel: "dev", body: "@muster why is CI slow?" })?
-        muster.work(muster.claim_turn()?.get()?)?
-        let list: Vec<muster.Post> = muster.posts(a, 9)?
-        assert list.len() == 2 && list[1].body == "It is the cache." && list[1].agent == "muster" && list[1].thread_id == thread_on(a)?
+    provide { std.sys.Host, sql.sqlite.Memory, News } {
+        std.test.with_temp_dir("muster-board") { root =>
+            let h: Hall = hall()?
+            set_stage(root)?
+            let a: i64 = muster.post_topic(h.ana, muster.NewTopic { channel: "dev", body: "@claude why is CI slow?" })?
+            assert attend_next(office(root, 60_000))?
+            let list: Vec<muster.Post> = muster.posts(a, 9)?
+            assert list.len() == 2 && list[1].body == "All **done**." && list[1].agent == "claude" && list[1].thread_id == thread_on(a)?
+        }?
     }
 }
 

@@ -183,7 +183,7 @@ test "times, names and addresses read the way people write them" {
 test "new work goes to the agent chosen, until that agent is gone or someone else signs in" {
     let s: muster.app.State = inbox([1])
     let d: muster.wire.Desk = desk([card(1, "resting", true)])
-    d.agents = [muster.wire.Agent { id: "muster", name: "Muster" }, muster.wire.Agent { id: "codex", name: "Codex" }]
+    d.agents = [muster.wire.Agent { id: "claude", name: "Claude Code" }, muster.wire.Agent { id: "codex", name: "Codex" }]
     tell(mut s, .Heard(.Fresh { desk: d.clone() }))
     tell(mut s, .ChooseAgent("codex"))
     tell(mut s, .Go(.New))
@@ -196,7 +196,7 @@ test "new work goes to the agent chosen, until that agent is gone or someone els
     assert ask == muster.wire.NewThread { project: 1, prompt: "Fix it", private: false, agent: "codex" }
     tell(mut s, .Heard(.Fresh { desk: d.clone() }))
     assert s.agent == "codex"
-    d.agents = [muster.wire.Agent { id: "muster", name: "Muster" }]
+    d.agents = [muster.wire.Agent { id: "claude", name: "Claude Code" }]
     tell(mut s, .Heard(.Fresh { desk: d.clone() }))
     assert s.agent == ""
     s.agent = "codex"

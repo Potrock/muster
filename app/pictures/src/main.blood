@@ -58,7 +58,7 @@ fn desk() -> muster.wire.Desk {
             muster.wire.Schedule { id: 3, title: "Dependency updates", prompt: "Open one pull request per safe update.", project: 1, owner: "Mira Okafor", every_min: 10_080, next_ms: NOW + 3000 * MIN, enabled: false },
         ],
         thread: [],
-        agents: [muster.wire.Agent { id: "muster", name: "Muster" }, muster.wire.Agent { id: "claude", name: "Claude Code" }, muster.wire.Agent { id: "codex", name: "Codex" }, muster.wire.Agent { id: "antigravity", name: "Antigravity" }],
+        agents: [muster.wire.Agent { id: "claude", name: "Claude Code" }, muster.wire.Agent { id: "codex", name: "Codex" }, muster.wire.Agent { id: "antigravity", name: "Antigravity" }],
     }
 }
 
@@ -212,7 +212,7 @@ fn scene(name: str, dark: bool) -> muster.app.State {
         if name == "channel" { list.retain { t => t.channel == s.channel } }
         if name == "tasks" {
             list.retain { t => t.task.len() > 0 }
-            list.push(topic(39, "storefront/checkout", "Mira Okafor", "claude", "Write the page that explains the new vault to support", 2, 1, [], [task("claimed", "muster", "Mira Okafor", "", [])]))
+            list.push(topic(39, "storefront/checkout", "Mira Okafor", "claude", "Write the page that explains the new vault to support", 2, 1, [], [task("claimed", "antigravity", "Mira Okafor", "", [])]))
             list.push(topic(40, "data", "Tomás Rey", "", "Find out why three suppliers send prices without tax", 90, 0, [], [task("ready", "", "", "", [])]))
             list.push(topic(38, "storefront/checkout", "Mira Okafor", "claude", "Set up the vault in staging", 45, 2, [], [task("completed", "codex", "", "It answers in 40 ms and the keys rotate every week.", [])]))
         }

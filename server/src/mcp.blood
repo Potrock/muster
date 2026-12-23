@@ -32,11 +32,6 @@ priv fn listed_tools(source: str, take: |str| -> bool from {}) -> str {
     "[${std.text.join(out, ",")}]"
 }
 
-/// Commands never come this way.
-layer NoHands: Hands {
-    fn run(thread: i64, command: str, seconds: i64) -> Ran { Ran { exit: -1, output: "Use your own shell." } }
-}
-
 /// Lets the holder of `key` use Muster's tools as the agent of `turn`, for as long as it runs.
 pub fn open_tools(turn: i64) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let key: str = fresh_key()?
@@ -48,7 +43,7 @@ pub fn open_tools(turn: i64) -> str needs { sql.Db, std.sys.Random } fails { sql
 priv fn turn_of(key: str) -> Option<Turn> needs { sql.Db } fails { sql.Error } {
     if key.len() == 0 { return .None }
     let hashed: str = key_hash(key)
-    sql"SELECT id, thread_id, state, hops, attempt, steps, stop_requested, claimed_ms, worked_ms FROM turns WHERE tools_hash = $hashed AND state = 'running'".query_opt<Turn>()?
+    sql"SELECT id, thread_id, state, hops, steps, stop_requested, claimed_ms, worked_ms FROM turns WHERE tools_hash = $hashed AND state = 'running'".query_opt<Turn>()?
 }
 
 /// Does what the agent of `turn` asked for, and returns the answer and whether it failed.
@@ -60,7 +55,7 @@ pub fn use_shared_tool(turn: Turn, tool: str, input: str) -> (str, bool) needs {
     let call: Call = Call { id, turn_id: turn.id, thread_id: turn.thread_id, call_key: "shared", tool: tool.clone(), input: input.clone(), state: asked, approved: false, failed: false, output: "" }
     if tool == "use_connector" { hold_for_approval(call)? }
     else if tool == "wrap_up" { finish_wrap_up(call)? }
-    else { provide { NoHands } { finish_call(call, perform(Desk { thread: t, hops: turn.hops }, call)?)? } }
+    else { finish_call(call, perform(Desk { thread: t, hops: turn.hops }, call)?)? }
     let after: Call = sql"SELECT id, turn_id, thread_id, call_key, tool, input, state, approved, failed, output FROM calls WHERE id = $id".query_one<Call>()?
     if after.state == "held" {
         return ("A teammate has been asked to approve this. Nothing has been sent yet. Do whatever does not depend on it, then end your turn without calling wrap_up. You will be told what they decided.", false)
