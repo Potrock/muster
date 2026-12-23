@@ -1,0 +1,196 @@
+namespace muster.phone.tests
+
+fn hand(mut p: muster.phone.Phone, move msg: muster.app.Msg) {
+    let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+    p.on(move msg, mut cmds)
+}
+
+fn hear(mut p: muster.phone.Phone, move news: muster.app.News) { hand(mut p, .Heard(move news)) }
+
+fn card(id: i64, unread: bool) -> muster.wire.Card {
+    muster.wire.Card { id, title: "Thread $id", project: 1, owner: "Ana", private: false, status: "resting", updated_ms: 1000, unread, follows: true, pinned: false, snoozed: false }
+}
+
+fn desk(beat: i64, cards: Vec<muster.wire.Card>) -> muster.wire.Desk {
+    let d: muster.wire.Desk = muster.app.nothing()
+    d.beat = beat
+    d.projects = [muster.wire.Project { id: 1, slug: "web", name: "Web" }]
+    d.cards = cards.clone()
+    d
+}
+
+fn signed_in(cards: Vec<muster.wire.Card>) -> muster.phone.Phone {
+    let p: muster.phone.Phone = muster.phone.Phone {}
+    hear(mut p, .SignedIn { address: "https://muster.example.com", token: "t" })
+    hear(mut p, .Fresh { desk: desk(1, cards) })
+    p
+}
+
+test "back leads through the places one came from, and a root forgets them" {
+    let p: muster.phone.Phone = signed_in([card(1, false), card(2, false)])
+    hand(mut p, .Go(.Threads))
+    hand(mut p, .Open(1))
+    hand(mut p, .OpenTopic(7))
+    assert p.trail.len() == 2
+    hand(mut p, .Escape)
+    assert p.s.page == .Thread && p.s.open == 1
+    hand(mut p, .Escape)
+    assert p.s.page == .Threads && p.trail.len() == 0
+    hand(mut p, .Open(2))
+    hand(mut p, .Go(.Inbox))
+    assert p.trail.len() == 0
+}
+
+test "back closes what is open on a page before it leaves the page" {
+    let p: muster.phone.Phone = signed_in([card(1, false)])
+    hand(mut p, .Open(1))
+    hand(mut p, .SnoozeMenu(1))
+    hand(mut p, .Escape)
+    assert p.s.snoozing == 0 && p.s.page == .Thread
+    hand(mut p, .Escape)
+    assert p.s.page == .Inbox
+    hand(mut p, .Go(.Schedules))
+    hand(mut p, .ScheduleForm(true))
+    assert p.keys == .Take { field: .Composer }
+    hand(mut p, .Escape)
+    assert !p.s.schedule_form && p.s.page == .Schedules && p.keys == .Leave
+}
+
+test "a thread that was just started is not behind the form it came from" {
+    let p: muster.phone.Phone = signed_in([])
+    hand(mut p, .Go(.New))
+    hear(mut p, .Opened { thread: 5 })
+    assert p.s.page == .Thread && p.keys == .Leave && !p.s.keep_typing
+    hand(mut p, .Escape)
+    assert p.s.page == .Inbox
+}
+
+test "reply in the inbox opens the thread and brings up the keyboard" {
+    let p: muster.phone.Phone = signed_in([card(3, true)])
+    hand(mut p, .Pick(3))
+    hand(mut p, .Focus)
+    assert p.s.page == .Thread && p.s.open == 3
+    assert p.keys == .Take { field: .Composer }
+}
+
+test "the phone decides by itself whether it is dark" {
+    let p: muster.phone.Phone = signed_in([])
+    p.s.dark = true
+    hear(mut p, .Dark { yes: false })
+    assert p.s.dark
+}
+
+test "typing a server's address asks for https except where nobody could have it" {
+    assert muster.phone.server_address(" muster.example.com ") == "https://muster.example.com"
+    assert muster.phone.server_address("192.168.1.20:4242") == "http://192.168.1.20:4242"
+    assert muster.phone.server_address("studio.local:4242") == "http://studio.local:4242"
+    assert muster.phone.server_address("mac.tail1234.ts.net") == "http://mac.tail1234.ts.net"
+    assert muster.phone.server_address("https://10.0.0.1") == "https://10.0.0.1"
+    assert muster.phone.server_address("") == ""
+    for host in ["10.1.2.3", "127.0.0.1", "172.16.0.1", "172.31.9.9", "100.64.0.1", "100.127.1.1", "localhost"] { assert muster.phone.is_near(host) }
+    for host in ["11.1.2.3", "172.32.0.1", "100.128.0.1", "100.63.0.1", "192.169.1.1", "10.1.2", "10.1.2.300", "10.0.0.1.example.com", "ts.net.example.com", "example.com"] { assert !muster.phone.is_near(host) }
+}
+
+test "a key is never sent in the clear over the internet" {
+    let p: muster.phone.Phone = muster.phone.Phone {}
+    hear(mut p, .Stranger { address: "" })
+    p.s.address = "http://muster.example.com"
+    p.s.key = "k"
+    hand(mut p, .SignIn)
+    assert p.s.jobs.len() == 0 && p.s.notice.contains("https")
+    p.s.address = ""
+    hand(mut p, .SignIn)
+    assert p.s.jobs.len() == 0 && p.s.notice.contains("address")
+    p.s.address = "muster.example.com"
+    hand(mut p, .SignIn)
+    assert p.s.jobs.len() == 1 && p.s.address == "https://muster.example.com"
+}
+
+test "after iOS closed the app, a look in the background only tells what is new" {
+    let p: muster.phone.Phone = muster.phone.Phone { known: "t1" }
+    p.s.active = false
+    hear(mut p, .SignedIn { address: "https://muster.example.com", token: "t" })
+    hear(mut p, .Fresh { desk: desk(1, [card(1, true), card(2, true), card(3, false)]) })
+    assert p.s.alerts.len() == 1 && p.s.alerts[0].thread == 2
+    assert std.text.join(p.marks(), " ") == "t1 t2"
+}
+
+test "a notification leads to its thread or topic" {
+    let p: muster.phone.Phone = signed_in([card(4, true)])
+    let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+    p.follow("thread-4", mut cmds)
+    assert p.s.page == .Thread && p.s.open == 4
+    p.follow("topic-9", mut cmds)
+    assert p.s.page == .Topic && p.s.topic == 9
+    p.follow("nonsense", mut cmds)
+    assert p.s.page == .Topic
+}
+
+test "a notification that starts the app is still there once the session is back" {
+    let p: muster.phone.Phone = muster.phone.Phone {}
+    let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+    p.follow("thread-4", mut cmds)
+    hear(mut p, .SignedIn { address: "https://muster.example.com", token: "t" })
+    hear(mut p, .Fresh { desk: desk(1, [card(4, true)]) })
+    assert p.s.page == .Thread && p.s.open == 4
+}
+
+test "what is typed reaches the app, and a decision is felt" {
+    let p: muster.phone.Phone = signed_in([card(1, false)])
+    let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+    hand(mut p, .Open(1))
+    p.write(.Composer, "one\ntwo", 48.0, mut cmds)
+    assert p.text(.Composer) == "one\ntwo" && p.tall == 48.0
+    let before: u64 = p.s.jobs.len()
+    hand(mut p, .Send)
+    assert p.s.jobs.len() == before + 1 && p.text(.Composer) == ""
+    hand(mut p, .Decide(1, true))
+    assert p.buzz
+}
+
+test "a choice in a sheet closes it" {
+    let p: muster.phone.Phone = signed_in([card(1, false)])
+    hand(mut p, .Open(1))
+    for msg in [muster.app.Msg.Mark(1, "pin"), muster.app.Msg.SnoozeMenu(1), muster.app.Msg.CopyText("x")] {
+        hand(mut p, .PostMenu(-1))
+        assert muster.phone.is_covered(p.s)
+        hand(mut p, msg.clone())
+        assert p.s.post_menu == 0
+    }
+    hand(mut p, .OpenTopic(7))
+    hand(mut p, .PostMenu(-1))
+    hand(mut p, .LabelForm(true))
+    assert !muster.phone.is_covered(p.s) && p.keys == .Take { field: .LabelText }
+}
+
+test "new work goes to the model chosen in the sheet, and Back closes the sheet first" {
+    let p: muster.phone.Phone = signed_in([])
+    p.s.desk.models = [
+        muster.wire.Model { id: "claude/opus", agent: "claude", name: "Opus", efforts: ["low", "high"], effort: "high", fast: true },
+        muster.wire.Model { id: "codex/sol", agent: "codex", name: "Sol", efforts: ["low", "high"], effort: "low" },
+    ]
+    p.s.desk.usual = muster.wire.Run { model: "claude/opus", effort: "high", access: "ask" }
+    hand(mut p, .Go(.New))
+    hand(mut p, .Choosing(.Model))
+    assert muster.phone.is_covered(p.s) && p.keys == .Leave
+    hand(mut p, .ChooseModel("codex/sol"))
+    hand(mut p, .ChooseEffort("high"))
+    assert muster.phone.run_label(p.s, p.s.run_here(), "") == "Sol, High"
+    hand(mut p, .Escape)
+    assert !muster.phone.is_covered(p.s) && p.s.page == .New
+    hand(mut p, .ChooseProject(1))
+    let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+    p.write(.Composer, "Do it", 24.0, mut cmds)
+    hand(mut p, .Send)
+    assert p.s.jobs[p.s.jobs.len() - 1] is .Do { deed: .Open { ask } } && ask.run.model == "codex/sol" && ask.run.effort == "high"
+}
+
+test "the menu of a thread leads to its model, and closes" {
+    let p: muster.phone.Phone = signed_in([card(1, false)])
+    hand(mut p, .Open(1))
+    hand(mut p, .PostMenu(-1))
+    hand(mut p, .Choosing(.Access))
+    assert p.s.post_menu == 0 && p.s.choosing == .Access
+    hand(mut p, .Escape)
+    assert p.s.choosing == .Nothing && p.s.page == .Thread
+}

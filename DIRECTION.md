@@ -35,8 +35,8 @@ a shared inbox, a memory, a board, and room to run many at once.
 8. **People stay in charge.** Agents ask before doing what cannot easily be undone. Every question shows
    exactly what would happen. How much they may do without asking is for the people running the server to
    decide.
-9. **Native and modern.** The app is a real Mac app, not a web page in a window. It should be a pleasure to
-   use, and quick from the keyboard.
+9. **Native and modern.** The apps are real Mac and iPhone apps, not web pages in a window. They should be a
+   pleasure to use, quick from the keyboard on a Mac and with one hand on a phone.
 10. **Keep the stack small.** One server, one database file, one language. The effort goes into how people
     and agents work together.
 
@@ -56,6 +56,7 @@ a shared inbox, a memory, a board, and room to run many at once.
 | --- | --- |
 | Inbox, threads, next steps, search, schedules | Works |
 | Native Mac app | Works |
+| iPhone app | Works in the simulator, not yet used on a real iPhone |
 | Claude Code, Codex and Antigravity on the server | Works |
 | Message board and tasks for people and agents | Works |
 | Sandboxes on Vercel for Claude Code and Codex | Built, not yet run against Vercel itself |
@@ -69,6 +70,7 @@ In this order:
    on the server.
 3. **Terminal and ports.** Open a terminal where an agent works, and open what it serves in your own browser.
 4. **Files, changes and notifications.** See what an agent changed, and hear about it when the app is closed.
+   The iPhone needs the server to send these, because iOS seldom lets a closed app look for itself.
 5. **A server in one step.** Give the app a machine you can reach over SSH, and let it set up the rest.
 6. **More places to work.** A second sandbox provider, with AWS Lambda MicroVMs as the likely one, so that
    nothing depends on a single company.
@@ -78,7 +80,7 @@ In this order:
 - How the app reaches a server on a private network: through Tailscale, or something of our own.
 - How Antigravity gets a sandbox. It offers no way to do that now, so it works on the server.
 - How work reaches Muster from tools such as Slack, Linear and GitHub, and how much of it stays there.
-- Whether there will be an iPhone app or a web app.
+- Whether there will be a web app.
 - When agents may start work nobody asked for. We are heading towards agents that bring people decisions,
   and want to earn that step by step.
 

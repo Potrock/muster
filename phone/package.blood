@@ -1,0 +1,14 @@
+/// The Muster app for the iPhone. `ios/` holds the small part of it that has to be Objective-C.
+Package {
+    name: "muster.phone"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "muster.app", source: .Path { path: "../app" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio] }
+        Dep { name: "muster.wire", source: .Path { path: "../wire" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    // What Objective-C calls, and the three functions it answers with.
+    ffi: Ffi { symbols: ["muster_*"] }
+}

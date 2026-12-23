@@ -98,7 +98,7 @@ fn picked_card(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, w: f
     }
 }
 
-fn project_name(s: State, id: i64) -> str {
+pub fn project_name(s: State, id: i64) -> str {
     for p in s.desk.projects { if p.id == id { return p.name.clone() } }
     ""
 }
@@ -218,7 +218,7 @@ fn fold(mut v: ui.View<Msg>, l: Look, s: State, end: muster.wire.Entry, work: [m
 }
 
 /// An agent's steps down a thin line, newest last.
-fn live_work(mut v: ui.View<Msg>, l: Look, key: str, work: [muster.wire.Entry], w: f32) {
+pub fn live_work(mut v: ui.View<Msg>, l: Look, key: str, work: [muster.wire.Entry], w: f32) {
     v.row(key, ui.Box { w: pt(w) }) { mut v =>
         v.row("rail", ui.Box { w: pt(13.0), h: .Fill, justify: .Center }) { mut v => v.rect("r", ui.Box { w: pt(1.5), h: .Fill, style: v.style(ui.Style { bg: .Some(l.line), radius: 1.0 }) }) }
         v.col("list", ui.Box { w: pt(w - 13.0), gap: 9.0, pad: ui.Insets { left: 14.0 } }) { mut v =>
@@ -234,7 +234,8 @@ fn work_step(mut v: ui.View<Msg>, l: Look, e: muster.wire.Entry, w: f32) {
         v.col("e${e.id}", ui.Box { w: pt(w), gap: 6.0, style: box }) { mut v =>
             v.row("cmd", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
                 icon(mut v, "g", .Terminal, 13.0, l.faint)
-                line(mut v, "t", e.body, 12.5, MONO, l.text, w - 150.0)
+                // A long command leaves room for how it ended.
+                if w < NARROW { listing(mut v, l, "t", e.body, 12.5, l.text, w - (if bad { 150.0 } else { 46.0 }), 6) } else { line(mut v, "t", e.body, 12.5, MONO, l.text, w - 150.0) }
                 v.space()
                 if bad { words(mut v, "x", if e.amount < 0 { "Did not finish" } else { "Exit code ${e.amount}" }, 12.0, MEDIUM, l.red) }
             }
@@ -280,7 +281,7 @@ fn work_step(mut v: ui.View<Msg>, l: Look, e: muster.wire.Entry, w: f32) {
     let glyph: Glyph = if e.kind == "handoff" { .Branch } else if e.kind == "request" { .Out } else if e.kind == "trouble-note" { .Warn } else { .Search }
     v.row("e${e.id}", ui.Box { w: pt(w), align: .Center, gap: 9.0 }) { mut v =>
         icon(mut v, "g", glyph, 13.0, l.faint)
-        line(mut v, "t", if e.kind == "request" { "Asked to send ${outgoing(e.body)}" } else { e.body }, 13.0, REGULAR, l.soft, w - 130.0)
+        line(mut v, "t", if e.kind == "request" { "Asked to send ${outgoing(e.body)}" } else { e.body }, 13.0, REGULAR, l.soft, w - (if e.kind == "lookup" || w >= NARROW { 130.0 } else { 30.0 }))
         v.space()
         if e.kind == "lookup" { words(mut v, "d", e.detail, 12.0, REGULAR, l.faint) }
     }
@@ -441,7 +442,7 @@ pub fn around(text: str, needle: str) -> str {
 
 // ---- schedules ----
 
-const RHYTHMS: [(str, i64); 3] = [("Hourly", 60), ("Daily", 1440), ("Weekly", 10_080)]
+pub const RHYTHMS: [(str, i64); 3] = [("Hourly", 60), ("Daily", 1440), ("Weekly", 10_080)]
 
 fn schedules(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32) {
     let col: f32 = column_width(w)

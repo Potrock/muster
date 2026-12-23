@@ -1,0 +1,241 @@
+/// What the phone adds to the app's own state: the way back, the keyboard, and room for the
+/// parts of the screen that belong to iOS. What messages mean is up to [[muster.app.update]].
+namespace muster.phone
+
+/// A box to type in. iOS puts a text field of its own over each, so that correction, dictation,
+/// selection and pasting work the way people know.
+@derive(Copy, Eq, Show)
+pub enum Field { Composer, Address, Key, Find, Title, ProjectName, ChannelName, LabelText, WatchPrompt }
+
+pub const FIELDS: [Field; 9] = [.Composer, .Address, .Key, .Find, .Title, .ProjectName, .ChannelName, .LabelText, .WatchPrompt]
+
+/// Somewhere to come back to.
+@derive(Eq, Show)
+pub struct Place { pub page: muster.app.Page, pub thread: i64 = 0, pub topic: i64 = 0, pub channel: str = "" }
+
+/// What the keyboard should do next.
+@derive(Copy, Eq, Show)
+pub enum Keys { Stay, Leave, Take { field: Field } }
+
+pub struct Phone {
+    pub s: muster.app.State = muster.app.State {},
+    /// The places Back leads through, the last one first to be used.
+    pub trail: Vec<Place> = [],
+    /// What the status bar, the home indicator and the keyboard cover, in points.
+    pub top: f32 = 59.0,
+    pub bottom: f32 = 34.0,
+    pub keyboard: f32 = 0.0,
+    /// How large the person wants text, where 1 is what iOS starts with.
+    pub scale: f32 = 1.0,
+    /// Whether iOS draws what is typed. Pictures have no iOS, so the boxes draw it there.
+    pub live: bool = true,
+    /// How tall the composer's text is, as iOS set it.
+    pub tall: f32 = 0.0,
+    pub keys: Keys = .Stay,
+    /// Something was decided, which the phone answers with a tap of its own.
+    pub buzz: bool = false,
+    /// What was waiting when the phone last looked, in case iOS closed the app since then.
+    pub known: str = "",
+}
+
+pub fn Phone.place(p: Phone) -> Place {
+    let s: muster.app.State = p.s
+    match s.page {
+        .Thread => Place { page: .Thread, thread: s.open },
+        .Topic => Place { page: .Topic, topic: s.topic },
+        .Board => Place { page: .Board, channel: s.channel.clone() },
+        other => Place { page: other },
+    }
+}
+
+/// The pages the bar at the bottom leads to. Going to one forgets the way back.
+pub fn is_root(p: Place) -> bool {
+    p.page == .Inbox || p.page == .Threads || p.page == .Tasks || p.page == .You || p.page == .SignIn || (p.page == .Board && p.channel.len() == 0)
+}
+
+/// Whether something small is open that Back closes before it leaves the page.
+priv fn has_form(s: muster.app.State) -> bool {
+    s.choosing != .Nothing || s.snoozing != 0 || s.project_form || s.editing != 0 || s.channel_form || s.label_form || s.assigning || s.watch_form || s.post_menu != 0
+}
+
+/// Handles a message as the phone does: it remembers the way back, and leaves the rest to the app.
+pub fn Phone.on(mut p: Phone, move msg: muster.app.Msg, mut cmds: ui.Cmds<muster.app.Msg>) {
+    if msg is .Escape && !has_form(p.s) {
+        if p.s.schedule_form { muster.app.update(mut p.s, .ScheduleForm(false), mut cmds); p.keys = .Leave } else { p.back(mut cmds) }
+        return
+    }
+    // Reply in the inbox means writing in the thread, where there is room for it.
+    if msg is .Focus && p.s.page == .Inbox {
+        if p.s.picked != 0 { let thread: i64 = p.s.picked; p.on(.Open(thread), mut cmds); p.keys = .Take { field: .Composer } }
+        return
+    }
+    if msg is .SignIn {
+        let typed: str = server_address(p.s.address)
+        let why: str = if typed.len() == 0 { "Type your server’s address first." } else if p.s.key.trim().len() == 0 { "Type your access key first." } else if typed.starts_with("http://") && !is_near(host_of(typed)) { "A server on the internet needs an address with https." } else { "" }
+        if why.len() > 0 { p.s.notice = why; return }
+        p.s.address = typed
+    }
+    let before: Place = p.place()
+    let keys: Keys = keys_after(p.s, msg)
+    let asked: bool = msg is .Step(_) || msg is .Decide(_, _) || msg is .Choose(_, _)
+    let jobs: u64 = p.s.jobs.len()
+    // The phone knows by itself whether it is dark.
+    let dark: bool = p.s.dark
+    let chosen: bool = msg is .LabelForm(_) || msg is .SnoozeMenu(_) || msg is .Choosing(_) || msg is .Mark(_, _) || msg is .Act(_) || msg is .EditPost(_, _) || msg is .CopyText(_) || msg is .Open(_)
+    let arrived: bool = msg is .Heard(.Fresh { .. }) && p.s.desk.beat < 0
+    muster.app.update(mut p.s, move msg, mut cmds)
+    p.s.dark = dark
+    // The Mac puts the cursor back into a thread that just opened. Here that would cover half of it.
+    p.s.keep_typing = false
+    // What was chosen in a sheet closes it.
+    if chosen { p.s.post_menu = 0 }
+    if asked && p.s.jobs.len() > jobs { p.buzz = true }
+    if arrived && !p.s.active { p.catch_up() }
+    if !(keys is .Stay) { p.keys = keys }
+    let after: Place = p.place()
+    if after == before { return }
+    p.tall = 0.0
+    if keys is .Stay { p.keys = .Leave }
+    if is_root(after) { p.trail = [] }
+    else if before.page != .New && before.page != .SignIn { p.trail.push(before) }
+}
+
+/// What was typed as a server's address, with `http://` where nobody could have a certificate.
+pub fn server_address(typed: str) -> str {
+    let t: str = typed.trim().clone()
+    if t.len() == 0 || t.starts_with("http://") || t.starts_with("https://") { t } else if is_near(host_of(t)) { "http://$t" } else { "https://$t" }
+}
+
+priv fn host_of(address: str) -> str {
+    let t: str = address.replace("http://", "").replace("https://", "")
+    let end: u64 = 0
+    let at: [u8] = t
+    while end < at.len() && at[end] != '/' && at[end] != ':' && at[end] != '?' && at[end] != '#' { end += 1 }
+    t[0..end].clone()
+}
+
+/// Whether a server is on this network or on Tailscale. `Info.plist` allows plain HTTP for the same ones.
+pub fn is_near(host: str) -> bool {
+    if host == "localhost" || host.ends_with(".local") || host.ends_with(".ts.net") { return true }
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4 { return false }
+    let n: Vec<u64> = []
+    for p in parts {
+        let x: u64 = std.num.parse_u64(p) ?? 999
+        if x > 255 { return false }
+        n.push(x)
+    }
+    n[0] == 10 || n[0] == 127 || (n[0] == 172 && n[1] >= 16 && n[1] <= 31) || (n[0] == 192 && n[1] == 168) || (n[0] == 100 && n[1] >= 64 && n[1] <= 127)
+}
+
+/// The keyboard only comes up by itself where typing is all there is to do.
+priv fn keys_after(s: muster.app.State, msg: muster.app.Msg) -> Keys {
+    match msg {
+        .Focus | .EditPost(_, _) | .Go(.New) | .ScheduleForm(true) => .Take { field: .Composer },
+        .Go(.Search) => .Take { field: .Find },
+        .ProjectForm(true) => .Take { field: .ProjectName },
+        .ChannelForm(true) => .Take { field: .ChannelName },
+        .LabelForm(true) => .Take { field: .LabelText },
+        .WatchForm(true) => .Take { field: .WatchPrompt },
+        .ProjectForm(false) | .ChannelForm(false) | .LabelForm(false) | .WatchForm(false) | .ScheduleForm(false) | .AddProject | .AddLabel | .AddWatch | .SignIn | .SnoozeMenu(_) | .Choosing(_) => .Leave,
+        .Send => if s.page == .Thread || s.page == .Topic { .Stay } else { .Leave },
+        _ => .Stay,
+    }
+}
+
+/// Returns to the last place, or to the inbox when there is none.
+pub fn Phone.back(mut p: Phone, mut cmds: ui.Cmds<muster.app.Msg>) {
+    let to: Place = p.trail.pop() ?? Place { page: if p.s.page == .Topic && p.s.back == .Tasks { .Tasks } else { .Inbox } }
+    p.keys = .Leave
+    p.tall = 0.0
+    match to.page {
+        .Thread => muster.app.update(mut p.s, .Open(to.thread), mut cmds),
+        .Topic => muster.app.update(mut p.s, .OpenTopic(to.topic), mut cmds),
+        .Board => { p.s.channel = to.channel.clone(); muster.app.update(mut p.s, .Go(.Board), mut cmds) },
+        other => muster.app.update(mut p.s, .Go(other), mut cmds),
+    }
+}
+
+/// Goes where a notification leads: `thread-12` or `topic-7`.
+pub fn Phone.follow(mut p: Phone, link: str, mut cmds: ui.Cmds<muster.app.Msg>) {
+    if p.s.page == .SignIn && !p.s.starting { return }
+    let id: i64 = std.num.parse_i64(link.replace("thread-", "").replace("topic-", "")) ?? 0
+    if id <= 0 { return }
+    p.on(if link.starts_with("topic-") { .OpenTopic(id) } else { .Open(id) }, mut cmds)
+}
+
+// ---- what is new since last time ----
+
+/// Everything that waits for this member, one mark for each thing, so that a later look can tell what is new.
+pub fn Phone.marks(p: Phone) -> Vec<str> {
+    let out: Vec<str> = ["t${c.id}" for c in p.s.desk.cards if muster.app.needs_you(c)]
+    for b in p.s.desk.board { out.push("b${b.topic.id}@${b.topic.updated_ms}") }
+    out
+}
+
+/// iOS closes apps it has no room for. After that the first look in the background still has to say what is new.
+priv fn Phone.catch_up(mut p: Phone) {
+    let known: Vec<str> = p.known.split(" ")
+    for c in p.s.desk.cards {
+        if !muster.app.needs_you(c) || known.contains("t${c.id}") { continue }
+        let word: str = if p.s.item(c.id) is .Some(i) { i.word.clone() } else { "" }
+        p.s.alerts.push(muster.app.Alert { thread: c.id, title: c.title.clone(), body: muster.app.clip_words(if word.len() > 0 { word } else { "Has something for you" }, 160) })
+    }
+    for b in p.s.desk.board {
+        if known.contains("b${b.topic.id}@${b.topic.updated_ms}") { continue }
+        p.s.alerts.push(muster.app.Alert { thread: 0, title: "#${b.topic.channel}", body: muster.app.clip_words(b.word, 160), topic: b.topic.id })
+    }
+}
+
+// ---- typing ----
+
+pub fn Phone.text(p: Phone, field: Field) -> str {
+    let s: muster.app.State = p.s
+    match field {
+        .Composer => s.draft.text(),
+        .Address => s.address.clone(),
+        .Key => s.key.clone(),
+        .Find => s.find.clone(),
+        .Title => s.title.clone(),
+        .ProjectName => s.project_name.clone(),
+        .ChannelName => s.channel_name.clone(),
+        .LabelText => s.label_text.clone(),
+        .WatchPrompt => s.watch_prompt.clone(),
+    }
+}
+
+/// Takes over what is now written in a box. `tall` is the height iOS gave the text.
+pub fn Phone.write(mut p: Phone, field: Field, text: str, tall: f32, mut cmds: ui.Cmds<muster.app.Msg>) {
+    let box: muster.app.Box = match field {
+        .Composer => {
+            p.tall = tall
+            if p.s.draft.text() == text { return }
+            let focused: bool = p.s.draft.focused
+            p.s.draft = muster.app.Draft.new(text)
+            p.s.draft.focused = focused
+            return
+        },
+        .Address => .Address, .Key => .Key, .Find => .Find, .Title => .Title,
+        .ProjectName => .ProjectName, .ChannelName => .ChannelName, .LabelText => .LabelText, .WatchPrompt => .WatchPrompt,
+    }
+    if p.text(field) != text { p.on(.Fill(box, text.clone()), mut cmds) }
+}
+
+/// The Return key. In the composer it breaks the line, so only a keyboard with a Command key gets here from there.
+pub fn Phone.submit(mut p: Phone, field: Field, mut cmds: ui.Cmds<muster.app.Msg>) {
+    match field {
+        .Composer => p.on(.Send, mut cmds),
+        .Address => p.keys = .Take { field: .Key },
+        .Key => p.on(.SignIn, mut cmds),
+        .Find | .Title => p.keys = .Leave,
+        .ProjectName => p.on(.AddProject, mut cmds),
+        .ChannelName => p.on(.AddChannel, mut cmds),
+        .LabelText => p.on(.AddLabel, mut cmds),
+        .WatchPrompt => p.on(.AddWatch, mut cmds),
+    }
+}
+
+impl ui.App<muster.app.Msg> for Phone {
+    fn draw(p: Self, mut v: ui.View<muster.app.Msg>) { screen(p, mut v) }
+    fn on(mut p: Self, msg: muster.app.Msg, mut cmds: ui.Cmds<muster.app.Msg>) { p.on(msg.clone(), mut cmds) }
+}

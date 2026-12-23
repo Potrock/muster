@@ -5,7 +5,7 @@ pub fn channel_field() -> ui.Id { ui.key("window").child("body").child("side").c
 pub fn label_field() -> ui.Id { ui.key("window").child("body").child("main").child("topic").child("strip").child("in").child("labels").child("label") }
 pub fn watch_field() -> ui.Id { ui.key("window").child("body").child("main").child("board").child("list").child("column").child("watch").child("prompt") }
 
-const REACTIONS: [str; 4] = ["👍", "👀", "🎉", "❤️"]
+pub const REACTIONS: [str; 4] = ["👍", "👀", "🎉", "❤️"]
 
 // ---- words ----
 
@@ -66,11 +66,11 @@ pub fn happened(s: State, e: muster.wire.Entry) -> str {
 
 // ---- pieces ----
 
-priv fn state_ink(l: Look, state: str) -> ui.Color {
+pub fn state_ink(l: Look, state: str) -> ui.Color {
     if state == "blocked" { l.amber } else if state == "claimed" { l.accent } else if state == "completed" { l.green } else if state == "failed" { l.red } else { l.soft }
 }
 
-fn state_mark(mut v: ui.View<Msg>, l: Look, state: str) {
+pub fn state_mark(mut v: ui.View<Msg>, l: Look, state: str) {
     v.row("mark", ui.Box { w: pt(14.0), h: pt(14.0), align: .Center, justify: .Center }) { mut v =>
         if state == "claimed" { spinner(mut v, "g", 13.0, l.accent) }
         else if state == "completed" { icon(mut v, "g", .Check, 14.0, l.green) }
@@ -82,7 +82,7 @@ fn state_mark(mut v: ui.View<Msg>, l: Look, state: str) {
 }
 
 /// Who wrote something: a face for a person, a square for an agent.
-fn author(mut v: ui.View<Msg>, l: Look, s: State, who: str, agent: str, size: f32) {
+pub fn author(mut v: ui.View<Msg>, l: Look, s: State, who: str, agent: str, size: f32) {
     if agent.len() == 0 { face(mut v, l, "face", who, size); return }
     let ink: ui.Color = shade(agent, l.dark)
     v.row("face", ui.Box { w: pt(size), h: pt(size), align: .Center, justify: .Center, style: v.style(ui.Style { radius: size * 0.3, corners: .Squircle, bg: .Some(ink.with_alpha(if l.dark { 0.24 } else { 0.14 })) }) }) { mut v => icon(mut v, "g", .Bolt, size * 0.56, ink) }
@@ -142,7 +142,7 @@ fn board_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32)
     }
 }
 
-priv fn channel_line(s: State, here: Option<muster.wire.Channel>) -> str {
+pub fn channel_line(s: State, here: Option<muster.wire.Channel>) -> str {
     if s.channel.len() == 0 { return "Everything your team and its agents talk about" }
     let .Some(c) = here else { return if s.channel.ends_with("/") { "Every channel under ${s.channel}" } else { "A new channel. The first post makes it." } }
     let where_to: str = project_name(s, c.project)
@@ -318,7 +318,7 @@ fn task_strip(mut v: ui.View<Msg>, l: Look, s: State, id: i64, k: muster.wire.Ta
     }
 }
 
-priv fn moved(id: i64, action: str) -> Msg { .Act(.Task { task: id, ask: muster.wire.TaskMove { action: action.clone() } }) }
+pub fn moved(id: i64, action: str) -> Msg { .Act(.Task { task: id, ask: muster.wire.TaskMove { action: action.clone() } }) }
 
 fn label_row(mut v: ui.View<Msg>, l: Look, s: State, t: muster.wire.Topic, w: f32) {
     v.row("labels", ui.Box { w: pt(w), h: pt(26.0), align: .Center, gap: 6.0 }) { mut v =>
@@ -393,7 +393,7 @@ fn event_line(mut v: ui.View<Msg>, l: Look, s: State, e: muster.wire.Entry, w: f
 
 // ---- tasks ----
 
-const GROUPS: [(str, str); 5] = [("blocked", "Needs an answer"), ("claimed", "Working"), ("ready", "Ready to take"), ("waiting", "Waiting for other tasks"), ("over", "Finished")]
+pub const GROUPS: [(str, str); 5] = [("blocked", "Needs an answer"), ("claimed", "Working"), ("ready", "Ready to take"), ("waiting", "Waiting for other tasks"), ("over", "Finished")]
 
 fn tasks_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32) {
     let col: f32 = column_width(w)

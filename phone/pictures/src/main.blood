@@ -1,0 +1,50 @@
+/// `pictures FOLDER [SCREEN]` draws each screen of the phone, or only one, and saves it there.
+namespace muster.phone.pictures
+
+/// An iPhone 18 Pro, in points.
+const W: f32 = 402.0
+const H: f32 = 874.0
+
+fn shell(p: muster.phone.Phone, mut sh: ui.app.Shell<muster.app.Win, muster.app.Msg>) {
+    sh.window_with(.Main, "Muster", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(W, H), min: .Some(ui.app.Size.new(W, H)), toolbar: .None }, theme: if p.s.dark { .Dark } else { .Light }, capacity: 2048 })
+}
+
+fn update(mut p: muster.phone.Phone, move msg: muster.app.Msg, mut cmds: ui.Cmds<muster.app.Msg>) { p.on(move msg, mut cmds) }
+
+/// The Mac's screens as the phone shows them, and the pages only a phone has.
+fn scene(name: str, dark: bool) -> muster.phone.Phone {
+    let base: str = match name {
+        n if n == "typing" || n == "thread-menu" || n == "snooze" => "thread",
+        n if n == "threads" || n == "you" || n == "schedule-form" => "inbox",
+        n if n == "post-menu" || n == "topic-task" => "topic",
+        _ => name.clone(),
+    }
+    let p: muster.phone.Phone = muster.phone.Phone { s: muster.pictures.scene(base, dark), live: false }
+    if name == "topic" || name == "topic-task" { p.s.post_menu = 0 }
+    if name == "typing" { p.keyboard = 336.0; p.s.draft = muster.app.Draft.new("Open the pull request, but leave the refund email to me. I want to check the wording with support first."); p.s.draft.focused = true }
+    if name == "thread-menu" { p.s.post_menu = -1 }
+    if name == "snooze" { p.s.snoozing = 1 }
+    if name == "threads" { p.s.page = .Threads }
+    if name == "you" { p.s.page = .You }
+    if name == "schedule-form" { p.s.page = .Schedules; p.s.schedule_form = true }
+    p
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let folder: str = std.sys.Env.arg(0) ?? "."
+        let only: str = std.sys.Env.arg(1) ?? ""
+        for name in ["inbox", "inbox-board", "approval", "clear", "threads", "thread", "unfolded", "working", "asking", "wondering", "told", "typing", "thread-menu", "snooze", "new", "models", "permission", "changing", "search", "schedules", "schedule-form", "you", "sign-in", "board", "channel", "topic", "post-menu", "tasks"] {
+            if only.len() > 0 && only != name { continue }
+            for dark in [false, true] { shoot(scene(name, dark), "$folder/$name-${if dark { "dark" } else { "light" }}.png") }
+        }
+    }
+    0
+}
+
+fn shoot(move p: muster.phone.Phone, path: str) needs { ui.WindowHost } {
+    let r: ui.app.Runner<muster.app.Win, muster.app.Msg> = ui.app.Runner.open_headless<muster.app.Win, muster.app.Msg>()
+    defer r.close()
+    for _ in 0..4 { let _ = r.next(mut p, shell, { _, p, mut v => muster.phone.screen(p, mut v) }, update); r.invalidate(.Main); r.wake_now() }
+    let _ = r.with_window(.Main) { mut w => { let _ = w.screenshot(path) } }
+}

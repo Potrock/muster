@@ -63,7 +63,7 @@ fn pages(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32, h: f
         .Board => board_page(mut v, l, s, panel, w),
         .Topic => topic_page(mut v, l, s, panel, w),
         .Tasks => tasks_page(mut v, l, s, panel, w),
-        .SignIn => {},
+        .SignIn | .Threads | .You => {},
     }
 }
 
@@ -237,7 +237,7 @@ pub fn status_mark(mut v: ui.View<Msg>, l: Look, c: muster.wire.Card) {
     else { chip(mut v, l, "chip", c.project, 7.0) }
 }
 
-fn dot(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color) {
+pub fn dot(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color) {
     v.rect(key, ui.Box { w: pt(size), h: pt(size), style: v.style(ui.Style { corners: .Circle, bg: .Some(color) }) })
 }
 
@@ -375,7 +375,7 @@ fn approval_card(mut v: ui.View<Msg>, l: Look, a: muster.wire.Approval, w: f32) 
     }
 }
 
-const SNOOZES: [(str, i64); 4] = [("For an hour", 60), ("For 3 hours", 180), ("Until tomorrow", 1440), ("For a week", 10_080)]
+pub const SNOOZES: [(str, i64); 4] = [("For an hour", 60), ("For 3 hours", 180), ("Until tomorrow", 1440), ("For a week", 10_080)]
 
 /// Floats over the window. The number beside each choice picks it.
 fn snooze_menu(mut v: ui.View<Msg>, l: Look, s: State) {

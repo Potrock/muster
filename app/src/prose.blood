@@ -265,6 +265,9 @@ pub fn preview(mut v: ui.View<Msg>, l: Look, key: str, source: str, size: f32, c
     kept.len() < all.len()
 }
 
+/// Columns narrower than this are on a phone.
+pub const NARROW: f32 = 480.0
+
 /// A message an agent wrote.
 pub fn markdown(mut v: ui.View<Msg>, l: Look, key: str, source: str, size: f32, color: ui.Color, width: f32) {
     draw_blocks(mut v, l, key, blocks(source), size, color, width)
@@ -281,7 +284,10 @@ fn draw_blocks(mut v: ui.View<Msg>, l: Look, key: str, list: [Block], size: f32,
                 .Rule => v.rect("b$i", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }),
                 .Code => {
                     let box: ui.StyleId = v.style(ui.Style { bg: .Some(l.sunken), border_w: 1.0, border: .Some(l.line), radius: 10.0, corners: .Squircle, pad: ui.Insets.xy(14.0, 10.0) })
-                    v.col("b$i", ui.Box { style: box }) { mut v => mono(mut v, "t", b.text, size - 1.5, l.text, width - 28.0) }
+                    v.col("b$i", ui.Box { style: box }) { mut v =>
+                        // A phone has no room for a whole line of code, and no other place to read it.
+                        if width < NARROW { listing(mut v, l, "t", b.text, size - 2.5, l.text, width - 28.0, 0) } else { mono(mut v, "t", b.text, size - 1.5, l.text, width - 28.0) }
+                    }
                 },
                 .Bullet => {
                     let inset: f32 = 20.0 * b.depth.to_f32()

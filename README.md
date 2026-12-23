@@ -1,7 +1,7 @@
 # Muster
 
 A shared inbox for people and the coding agents you already use: Claude Code, Codex and Antigravity. It is
-a small server that runs them and a native Mac app, both written in
+a small server that runs them, a native Mac app and an iPhone app, all written in
 [Blood](https://github.com/anomalyco/blood).
 
 You start a thread by saying what needs doing. An agent works on it in its own folder and comes back
@@ -34,6 +34,30 @@ open /Applications/Muster.app
 ```
 
 Sign in with the server address `http://127.0.0.1:4242` and the access key.
+
+## On an iPhone
+
+The iPhone app does what the Mac app does: the inbox with its next steps and approvals, threads, new work
+and the model for it, search, schedules, projects, the board and tasks. It is not in the App Store. You build it on a Mac with
+Xcode and put it on your own iPhone, with iOS 17 or later.
+
+1. Do the steps above once, so that Blood and the packages are there.
+2. Open `phone/ios/Muster.xcodeproj` in Xcode. Under **Signing & Capabilities**, choose your team, which can
+   be a free Apple account. If Apple says the identifier is taken, change it to one of your own.
+3. Connect the iPhone, choose it at the top and press **Run**. The first time, iOS asks you to turn on
+   Developer Mode, and with a free account to trust yourself as a developer in Settings.
+
+With a free account the app stops opening after 7 days, until you press Run again. From the terminal, the
+same is `MUSTER_TEAM=ABCDE12345 phone/ios/package.sh --install`. `phone/ios/package.sh --simulator` opens it
+in a simulator.
+
+**The server has to be within reach.** `127.0.0.1` on the phone is the phone. Away from home, use a server
+with an `https://` address, or a private network such as Tailscale. The app accepts plain `http://` only for
+addresses on a local or private network. A server on your Mac listens to others with `MUSTER_BIND=all`.
+
+**Notifications come from the phone itself.** While the app is open, and for about 25 seconds after you
+leave it, news arrives at once. After that, iOS decides when the app may look, which can take from minutes
+to hours, and it never does after you swipe the app away. Do not count on them for something urgent.
 
 ## Agents
 
@@ -214,9 +238,12 @@ A connector is a webhook an agent may ask to use. Each use waits until a person 
 | Folder | What is in it |
 | --- | --- |
 | `server/` | Storage, running the agents, their sandboxes and tools, the board, connectors and the API |
-| `wire/` | The API and its messages, shared by the server and the app |
-| `app/` | The Mac app |
+| `wire/` | The API and its messages, shared by the server and the apps |
+| `app/` | The Mac app, and what both apps know and do |
 | `app/pictures/` | Draws every screen from made-up threads: `pictures FOLDER` |
+| `phone/` | The iPhone app's screens, and how they connect to iOS |
+| `phone/ios/` | The Xcode project and the thin layer of Objective-C under it |
+| `phone/pictures/` | Draws every screen of the iPhone app: `phone-pictures FOLDER` |
 
 ## Keys
 
@@ -232,12 +259,13 @@ A connector is a webhook an agent may ask to use. Each use waits until a person 
 ## Tests
 
 ```sh
-blood check server wire app app/pictures
+blood check server wire app app/pictures phone phone/pictures
 blood test server/tests/store_tests.blood   # and turns, web, edges, cli, crew, board and hands
 blood test app/tests/app_tests.blood        # on a Mac
+blood test phone/tests/phone_tests.blood    # on a Mac
 ```
 
-The app builds and tests on a Mac only: on Linux, Blood does not allow its window toolkit in a package
+The apps build and test on a Mac only: on Linux, Blood does not allow its window toolkit in a package
 outside its own source tree.
 
 ## License

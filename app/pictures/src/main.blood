@@ -210,7 +210,8 @@ fn open_topic() -> muster.wire.OpenTopic {
     }
 }
 
-fn scene(name: str, dark: bool) -> muster.app.State {
+/// The app as it is on one of the screens below, for the phone's pictures too.
+pub fn scene(name: str, dark: bool) -> muster.app.State {
     let desk: muster.wire.Desk = desk()
     for i in 0..desk.cards.len() { desk.cards[i].run = if desk.cards[i].id == 4 { muster.wire.Run { model: "codex/gpt-6.3-astra", effort: "high", fast: true } } else { muster.wire.Run { model: "claude/opus", effort: "medium" } } }
     let s: muster.app.State = muster.app.State { dark, starting: false, page: .Inbox, desk, now_ms: NOW, picked: 1, writing_to: 1, into: 2, address: "https://muster.example.com" }

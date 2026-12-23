@@ -70,11 +70,13 @@ pub enum News {
     Dark { yes: bool },
 }
 
-const DEFAULT_ADDRESS: str = "http://127.0.0.1:4242"
+pub const DEFAULT_ADDRESS: str = "http://127.0.0.1:4242"
 const BEAT_NS: u64 = 1_000_000_000
 
 /// Who we are to the server. An empty token means signed out.
-struct Line { address: str, token: str = "", looking: i64 = 0, view: Option<View> = Option.None, beat: i64 = -1, offline: bool = false }
+pub struct Line { address: str, token: str = "", looking: i64 = 0, view: Option<View> = Option.None, beat: i64 = -1, pub offline: bool = false }
+
+pub fn Line.new(address: str) -> Line { Line { address: address.clone() } }
 
 priv fn Line.api(l: Line) -> muster.wire.Api.Client { muster.wire.Api.Client { base: l.address.clone() } }
 priv fn Line.pass(l: Line) -> str { "Bearer ${l.token}" }
@@ -132,7 +134,7 @@ priv fn perform(l: Line, deed: Deed) -> i64 needs { http.Call } fails { http.Cli
 }
 
 /// Fetches the desk if anything moved since the last one, or in any case when `anyway`.
-priv fn refresh(mut l: Line, anyway: bool) -> Vec<News> needs { http.Call } {
+pub fn refresh(mut l: Line, anyway: bool) -> Vec<News> needs { http.Call } {
     if l.token.len() == 0 { return [] }
     try {
         let api: muster.wire.Api.Client = l.api()
@@ -173,10 +175,10 @@ priv fn is_dark() -> bool needs { std.sys.Process } {
     (std.bytes.to_str(out.stdout.view_of()) ?? "").contains("Dark")
 }
 
-/// Handles one job and returns what the window should hear.
-priv fn handle(mut l: Line, job: Job) -> Vec<News> needs { http.Call, std.sys.Process } {
+/// Handles one job and returns what the window should hear. How the Mac looks is for [[talk]] to find out.
+pub fn handle(mut l: Line, job: Job) -> Vec<News> needs { http.Call } {
     match job {
-        .Appearance => [.Dark { yes: is_dark() }],
+        .Appearance => [],
         .SignIn { address, key } => {
             let to: str = tidy_address(address)
             let made: muster.wire.Session = muster.wire.Api.Client { base: to.clone() }.sign_in(muster.wire.SignIn { key: key.trim().clone() }) catch {
@@ -214,6 +216,15 @@ priv fn handle(mut l: Line, job: Job) -> Vec<News> needs { http.Call, std.sys.Pr
     }
 }
 
+/// Goes on with the address and session kept from last time, or says there is none.
+pub fn resume(mut l: Line, saved: Option<(str, str)>, address: str) -> Vec<News> needs { http.Call } {
+    let .Some(pair) = saved else { return [.Stranger { address: address.clone() }] }
+    l = Line { address: pair.0.clone(), token: pair.1.clone() }
+    let out: Vec<News> = [.SignedIn { address: pair.0.clone(), token: pair.1.clone() }]
+    add_all(mut out, refresh(mut l, true))
+    out
+}
+
 /// Runs until `jobs` closes. The bell wakes the window behind `host` after news has been queued.
 pub fn talk(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, host: u64, address: str, key: str, saved: Option<(str, str)>)
     needs { http.Call, std.sys.Process, Bell }
@@ -221,15 +232,11 @@ pub fn talk(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, host: u64
     let l: Line = Line { address: DEFAULT_ADDRESS }
     let first: Vec<News> = [.Dark { yes: is_dark() }]
     if key.len() > 0 { add_all(mut first, handle(mut l, .SignIn { address: address.clone(), key: key.clone() })) }
-    else if saved is .Some(pair) {
-        l = Line { address: pair.0.clone(), token: pair.1.clone() }
-        first.push(.SignedIn { address: pair.0.clone(), token: pair.1.clone() })
-        add_all(mut first, refresh(mut l, true))
-    } else { first.push(.Stranger { address: if address.len() > 0 { address.clone() } else { DEFAULT_ADDRESS } }) }
+    else { add_all(mut first, resume(mut l, saved, if address.len() > 0 { address } else { DEFAULT_ADDRESS })) }
     tell(news, move first, host)
     loop {
         match jobs.recv_timeout(BEAT_NS) {
-            .Ok(job) => tell(news, handle(mut l, job), host),
+            .Ok(job) => tell(news, if job is .Appearance { [.Dark { yes: is_dark() }] } else { handle(mut l, job) }, host),
             .Err(.Timeout) => tell(news, refresh(mut l, l.offline), host),
             .Err(_) => break,
         }

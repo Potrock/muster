@@ -1,0 +1,132 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+		A00000000000000000000001 = {
+			isa = PBXProject;
+			attributes = { BuildIndependentTargetsInParallel = 1; LastUpgradeCheck = 2720; };
+			buildConfigurationList = A00000000000000000000010;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base);
+			mainGroup = A00000000000000000000002;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = A00000000000000000000003;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (A00000000000000000000005);
+		};
+		A00000000000000000000002 = {
+			isa = PBXGroup;
+			children = (A00000000000000000000004, A00000000000000000000003);
+			sourceTree = "<group>";
+		};
+		A00000000000000000000003 = {
+			isa = PBXGroup;
+			children = (A00000000000000000000006);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A00000000000000000000004 = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (A00000000000000000000007);
+			path = Muster;
+			sourceTree = "<group>";
+		};
+		A00000000000000000000005 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A00000000000000000000020;
+			buildPhases = (A00000000000000000000008, A00000000000000000000009, A0000000000000000000000A, A0000000000000000000000B);
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (A00000000000000000000004);
+			name = Muster;
+			productName = Muster;
+			productReference = A00000000000000000000006;
+			productType = "com.apple.product-type.application";
+		};
+		A00000000000000000000006 = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application;
+			includeInIndex = 0;
+			path = Muster.app;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		A00000000000000000000007 = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (Info.plist);
+			target = A00000000000000000000005;
+		};
+		A00000000000000000000008 = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ();
+			name = "Build the Blood part";
+			outputPaths = ("$(DERIVED_FILE_DIR)/BloodApp.h", "$(DERIVED_FILE_DIR)/libBloodApp.a");
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "exec \"$SRCROOT/blood.sh\"\n";
+			showEnvVarsInLog = 0;
+		};
+		A00000000000000000000009 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A0000000000000000000000A = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A0000000000000000000000B = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A00000000000000000000010 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A00000000000000000000011, A00000000000000000000012);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A00000000000000000000011 = {
+			isa = XCBuildConfiguration;
+			buildSettings = { ONLY_ACTIVE_ARCH = YES; DEBUG_INFORMATION_FORMAT = dwarf; ENABLE_TESTABILITY = YES; };
+			name = Debug;
+		};
+		A00000000000000000000012 = {
+			isa = XCBuildConfiguration;
+			buildSettings = { DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym"; VALIDATE_PRODUCT = YES; };
+			name = Release;
+		};
+		A00000000000000000000020 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A00000000000000000000021, A00000000000000000000022);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A00000000000000000000021 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReferenceAnchor = A00000000000000000000004;
+			baseConfigurationReferenceRelativePath = Muster.xcconfig;
+			buildSettings = {};
+			name = Debug;
+		};
+		A00000000000000000000022 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReferenceAnchor = A00000000000000000000004;
+			baseConfigurationReferenceRelativePath = Muster.xcconfig;
+			buildSettings = {};
+			name = Release;
+		};
+	};
+	rootObject = A00000000000000000000001;
+}

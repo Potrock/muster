@@ -1,0 +1,13 @@
+/// Draws the phone's screens to PNGs, light and dark, without a phone.
+Package {
+    name: "muster.phone.pictures"
+    version: "0.1.0"
+    entry: "muster.phone.pictures.main"
+    deps: [
+        Dep { name: "muster.phone", source: .Path { path: ".." }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio] }
+        Dep { name: "muster.pictures", source: .Path { path: "../../app/pictures" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio] }
+        Dep { name: "muster.app", source: .Path { path: "../../app" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

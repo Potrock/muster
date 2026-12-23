@@ -1,8 +1,9 @@
 /// Everything the window knows, and what each action does to it.
 namespace muster.app
 
+/// `Threads` and `You` are what the Mac keeps in its sidebar: pages of their own on a phone.
 @derive(Copy, Eq, Show)
-pub enum Page { SignIn, Inbox, Thread, New, Search, Schedules, Board, Topic, Tasks }
+pub enum Page { SignIn, Inbox, Thread, New, Search, Schedules, Board, Topic, Tasks, Threads, You }
 
 @derive(Copy, Eq, Show)
 pub enum Scope { Yours, Everyone, Snoozed }

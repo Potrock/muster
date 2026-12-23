@@ -1,6 +1,6 @@
-/// Muster: the server, the Mac app, and the message shapes they share.
+/// Muster: the server, the apps for the Mac and the iPhone, and the message shapes they share.
 Workspace {
-    members: ["server", "app", "app/pictures", "wire"]
+    members: ["server", "app", "app/pictures", "wire", "phone", "phone/pictures"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
