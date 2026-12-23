@@ -127,6 +127,22 @@ CREATE TABLE pulse (id INTEGER PRIMARY KEY CHECK (id = 1), beat INTEGER NOT NULL
 INSERT INTO pulse(id, beat) VALUES (1, 1);
 """
 
+/// Threads and schedules belong to an agent, and one that runs as its own program keeps a
+/// conversation of its own.
+pub const SCHEMA_2: str = """
+ALTER TABLE threads ADD COLUMN agent TEXT NOT NULL DEFAULT 'muster';
+ALTER TABLE threads ADD COLUMN session TEXT NOT NULL DEFAULT '';
+ALTER TABLE automations ADD COLUMN agent TEXT NOT NULL DEFAULT 'muster';
+ALTER TABLE projects ADD COLUMN folder TEXT NOT NULL DEFAULT '';
+ALTER TABLE turns ADD COLUMN doing TEXT NOT NULL DEFAULT '';
+ALTER TABLE turns ADD COLUMN tools_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE turns ADD COLUMN child TEXT NOT NULL DEFAULT '';
+CREATE INDEX turns_by_tools ON turns(tools_hash) WHERE tools_hash != '';
+"""
+
+@derive(sql.Row, Eq, Show)
+pub struct Id { pub id: i64 }
+
 @derive(sql.Row, Eq, Show)
 pub struct Member {
     pub id: i64,
@@ -154,6 +170,7 @@ pub struct Thread {
     pub attention_event: i64,
     pub last_turn: i64,
     pub updated_ms: i64,
+    pub agent: str,
 }
 
 /// One roster line: a thread plus what the member reading it has done with it.
@@ -171,6 +188,7 @@ pub struct Card {
     pub follows: bool,
     pub pinned: bool,
     pub snoozed: bool,
+    pub agent: str,
 }
 
 @derive(sql.Row, Eq, Show)
@@ -236,6 +254,8 @@ pub struct Approval {
     pub thread_id: i64,
     pub title: str,
     pub detail: str,
+    /// Whether this lets the agent do something, rather than sends something out.
+    pub permission: bool,
 }
 
 @derive(sql.Row, Eq, Show)
@@ -259,6 +279,7 @@ pub struct Automation {
     pub enabled: bool,
     pub next_ms: i64,
     pub last_thread: i64,
+    pub agent: str,
 }
 
 /// Makes the event log append-only for every writer. `sql.migrate` refuses trigger bodies, so this
@@ -270,6 +291,6 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELE
 
 /// Brings the open database up to the current schema.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate([sql.Migration { version: 1, name: "first", up: SCHEMA_1 }])?
+    let _ = sql.migrate([sql.Migration { version: 1, name: "first", up: SCHEMA_1 }, sql.Migration { version: 2, name: "agents", up: SCHEMA_2 }])?
     sql.exec_script(GUARDS)?
 }

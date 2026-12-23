@@ -103,7 +103,7 @@ priv fn text_block(text: str) -> str {
     "{\"type\":\"text\",\"text\":$quoted}"
 }
 
-priv fn heard(e: Event) -> str {
+fn heard(e: Event) -> str {
     let at: str = "${utc_stamp(e.at_ms)} UTC"
     if e.kind == "note" { "[$at] Note between teammates, from ${e.who}:\n${e.body}" }
     else if e.kind == "nudge" { "[$at] From the agent in thread ${e.amount}, not from a person:\n${e.body}" }
@@ -133,7 +133,7 @@ pub fn transcript(thread: i64) -> Vec<Entry> needs { sql.Db } fails { sql.Error 
 // ---- ending a turn ----
 
 /// How a turn ends.
-priv struct Ending {
+struct Ending {
     state: str,
     status: str,
     kind: str,
@@ -141,9 +141,12 @@ priv struct Ending {
     steps: Vec<NextStep> = [],
 }
 
-priv fn end_turn(tx: sql.Tx, turn: Turn, e: Ending) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn end_turn(tx: sql.Tx, turn: Turn, e: Ending) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let at: i64 = now_ms()
-    let _ = tx.exec(sql"UPDATE turns SET state = ${e.state}, ended_ms = $at, worked_ms = worked_ms + ($at - claimed_ms) WHERE id = ${turn.id}")?
+    let _ = tx.exec(sql"UPDATE turns SET state = ${e.state}, ended_ms = $at, worked_ms = worked_ms + ($at - claimed_ms), doing = '', tools_hash = '', child = '' WHERE id = ${turn.id}")?
+    // Nobody is left to hear an answer, or to use one.
+    let _ = tx.exec(sql"UPDATE approvals SET state = 'withdrawn', decided_ms = $at WHERE thread_id = ${turn.thread_id} AND state = 'open'")?
+    let _ = tx.exec(sql"UPDATE calls SET state = 'done', settled = 1 WHERE turn_id = ${turn.id} AND settled = 0")?
     let worked: i64 = tx.scalar<i64>(sql"SELECT worked_ms FROM turns WHERE id = ${turn.id}")?
     let _ = tx.exec(sql"UPDATE threads SET status = ${e.status}, last_turn = ${turn.id} WHERE id = ${turn.thread_id}")?
     for s in e.steps {
@@ -155,7 +158,7 @@ priv fn end_turn(tx: sql.Tx, turn: Turn, e: Ending) needs { sql.Db, std.sys.Cloc
     if unheard > 0 && e.state == "done" { wake(tx, turn.thread_id, turn.hops)? }
 }
 
-priv fn stop_turn(turn: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn stop_turn(turn: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         // Every request the model made needs an answer, or the transcript could not go on later.
         let _ = tx.exec(sql"UPDATE calls SET state = 'done', failed = 1, output = 'A teammate stopped the turn before this ran.' WHERE turn_id = ${turn.id} AND settled = 0 AND state IN ('ready', 'held')")?
@@ -166,7 +169,7 @@ priv fn stop_turn(turn: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error 
     })?
 }
 
-priv fn fail_turn(turn: Turn, why: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn fail_turn(turn: Turn, why: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         end_turn(tx, turn, Ending { state: "failed", status: "failed", kind: "trouble", body: why.clone() })?
     })?
@@ -174,7 +177,7 @@ priv fn fail_turn(turn: Turn, why: str) needs { sql.Db, std.sys.Clock } fails { 
 
 // ---- tool calls ----
 
-priv fn unsettled(turn: i64) -> Vec<Call> needs { sql.Db } fails { sql.Error } {
+fn unsettled(turn: i64) -> Vec<Call> needs { sql.Db } fails { sql.Error } {
     sql.query_as<Call>("SELECT $CALL_COLUMNS FROM calls WHERE turn_id = ? AND settled = 0 ORDER BY id", [sql.int(turn)])?
 }
 
@@ -191,7 +194,7 @@ priv fn settle(tx: sql.Tx, turn: Turn) -> Vec<str> needs { sql.Db } fails { sql.
     blocks
 }
 
-priv fn finish_call(call: Call, o: Outcome) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn finish_call(call: Call, o: Outcome) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let failed: bool = !o.ok
     let output: str = clip(o.answer, MAX_OUTPUT + 200)
     sql.tx_write(|mut tx: sql.Tx| -> () {
@@ -201,7 +204,7 @@ priv fn finish_call(call: Call, o: Outcome) needs { sql.Db, std.sys.Clock } fail
 }
 
 /// Puts a connector call in front of a person. Returns false when it was refused outright.
-priv fn hold_for_approval(call: Call) needs { sql.Db, std.sys.Clock, Outside } fails { sql.Error } {
+fn hold_for_approval(call: Call) needs { sql.Db, std.sys.Clock, Outside } fails { sql.Error } {
     match plan_dispatch(call) {
         .Err(why) => finish_call(call, Outcome { ok: false, answer: why.clone(), body: why.clone() })?,
         .Ok(plan) => sql.tx_write(|mut tx: sql.Tx| -> () {
@@ -212,21 +215,20 @@ priv fn hold_for_approval(call: Call) needs { sql.Db, std.sys.Clock, Outside } f
     }
 }
 
-priv fn run_call(desk: Desk, call: Call) needs { sql.Db, std.sys.Clock, Hands, Outside } fails { sql.Error } {
+/// Checks a wrap-up. It leaves no event: the turn's end shows it.
+fn finish_wrap_up(call: Call) needs { sql.Db } fails { sql.Error } {
+    let failed: bool = try { let _ = parse_wrap_up(call.input)?; false } catch { std.json.Bad { .. } => true }
+    let answer: str = if failed { "The input did not match the tool's schema." } else { "Shown to the team." }
+    let _ = sql"UPDATE calls SET state = 'done', failed = $failed, output = $answer WHERE id = ${call.id}".exec()?
+}
+
+fn run_call(desk: Desk, call: Call) needs { sql.Db, std.sys.Clock, Hands, Outside } fails { sql.Error } {
     if call.state == "running" {
         // Only a stop in the middle leaves this behind: the worker holding the turn is this one.
         finish_call(call, Outcome { ok: false, answer: INTERRUPTED, kind: "trouble-note", body: "Muster restarted during a step, so its outcome is unknown" })?
         return
     }
-    if call.tool == "wrap_up" {
-        let answer: Outcome = try {
-            let _ = parse_wrap_up(call.input)?
-            Outcome { ok: true, answer: "Shown to the team.", body: "" }
-        } catch { std.json.Bad { .. } => Outcome { ok: false, answer: "The input did not match the tool's schema.", body: "" } }
-        let failed: bool = !answer.ok
-        let _ = sql"UPDATE calls SET state = 'done', failed = $failed, output = ${answer.answer} WHERE id = ${call.id}".exec()?
-        return
-    }
+    if call.tool == "wrap_up" { return finish_wrap_up(call)? }
     if call.tool == "use_connector" && !call.approved { return hold_for_approval(call)? }
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let _ = tx.exec(sql"UPDATE calls SET state = 'running' WHERE id = ${call.id}")?
@@ -236,12 +238,12 @@ priv fn run_call(desk: Desk, call: Call) needs { sql.Db, std.sys.Clock, Hands, O
 }
 
 /// Parks the turn until a person answers, unless they already have.
-priv fn park(turn: Turn) -> Next needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn park(turn: Turn) -> Next needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> Next {
         let held: i64 = tx.scalar<i64>(sql"SELECT count(*) FROM calls WHERE turn_id = ${turn.id} AND state = 'held'")?
         if held == 0 { return Next.Continue }
         let at: i64 = now_ms()
-        let _ = tx.exec(sql"UPDATE turns SET state = 'waiting', worked_ms = worked_ms + ($at - claimed_ms) WHERE id = ${turn.id}")?
+        let _ = tx.exec(sql"UPDATE turns SET state = 'waiting', worked_ms = worked_ms + ($at - claimed_ms), doing = '', tools_hash = '', child = '' WHERE id = ${turn.id}")?
         let _ = tx.exec(sql"UPDATE threads SET status = 'waiting' WHERE id = ${turn.thread_id}")?
         touch(tx)?
         Next.Yield

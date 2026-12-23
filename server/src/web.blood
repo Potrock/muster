@@ -49,7 +49,7 @@ priv fn steps_wire(t: Thread) -> Vec<muster.wire.Step> needs { sql.Db } fails { 
 }
 
 priv fn approvals_wire(thread: i64) -> Vec<muster.wire.Approval> needs { sql.Db } fails { sql.Error } {
-    [muster.wire.Approval { id: a.id, title: a.title.clone(), detail: a.detail.clone() } for a in open_approvals(thread)?]
+    [muster.wire.Approval { id: a.id, title: a.title.clone(), detail: a.detail.clone(), permission: a.permission } for a in open_approvals(thread)?]
 }
 
 priv fn card_wire(c: Card) -> muster.wire.Card {
@@ -65,6 +65,7 @@ priv fn card_wire(c: Card) -> muster.wire.Card {
         follows: c.follows,
         pinned: c.pinned,
         snoozed: c.snoozed,
+        agent: c.agent.clone(),
     }
 }
 
@@ -103,6 +104,7 @@ priv fn thread_wire(me: Member, id: i64) -> muster.wire.Thread needs { sql.Db } 
     }
     let turn: Option<Turn> = active_turn(id)?
     let call: Option<Call> = running_call(id)?
+    let under_way: str = match turn { .Some(u) => sql"SELECT doing FROM turns WHERE id = ${u.id}".scalar<str>()?, .None => "" }
     muster.wire.Thread {
         id,
         turn: t.last_turn,
@@ -110,11 +112,11 @@ priv fn thread_wire(me: Member, id: i64) -> muster.wire.Thread needs { sql.Db } 
         steps: steps_wire(t)?,
         approvals: approvals_wire(id)?,
         since_ms: match turn { .Some(u) => u.claimed_ms, .None => 0 },
-        doing: match call { .Some(c) => doing(c), .None => "" },
+        doing: match call { .Some(c) => doing(c), .None => under_way },
     }
 }
 
-priv fn desk_wire(me: Member, open: i64) -> muster.wire.Desk needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+priv fn desk_wire(me: Member, open: i64, agents: [Agent]) -> muster.wire.Desk needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
     // The beat is read first: a change that lands in between is drawn now and again at the next poll.
     let now_beat: i64 = beat()?
     let cards: Vec<Card> = roster(me.id, 0)?
@@ -136,6 +138,7 @@ priv fn desk_wire(me: Member, open: i64) -> muster.wire.Desk needs { sql.Db, std
             every_min: a.every_min,
             next_ms: a.next_ms,
             enabled: a.enabled,
+            agent: a.agent.clone(),
         })
     }
     let thread: Vec<muster.wire.Thread> = if open <= 0 { [] } else {
@@ -150,6 +153,7 @@ priv fn desk_wire(me: Member, open: i64) -> muster.wire.Desk needs { sql.Db, std
         inbox,
         schedules,
         thread,
+        agents: [muster.wire.Agent { id: a.id.clone(), name: a.name.clone() } for a in agents],
     }
 }
 
@@ -171,12 +175,20 @@ priv enum Deed {
     MarkSchedule { schedule: i64, mark: str },
 }
 
+/// The agent asked for by `id`, or the usual one.
+priv fn pick_agent(agents: [Agent], id: str) -> str fails { Refused } {
+    if agents.len() == 0 { fail .Invalid { why: "This server has no agents set up." } }
+    if id.len() == 0 { return agents[0].id.clone() }
+    if !agents.any({ a => a.id == id }) { fail .Invalid { why: "That agent is not set up on this server." } }
+    id.clone()
+}
+
 /// Does one deed. Returns the id of what it made, or 0.
-priv fn carry_out(me: i64, deed: Deed) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+priv fn carry_out(me: i64, deed: Deed, agents: [Agent]) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
     match deed {
-        .Open { ask } => return open_thread(Opening { project: ask.project, owner: me, title: "", prompt: ask.prompt.clone(), private: ask.private })?,
+        .Open { ask } => return open_thread(Opening { project: ask.project, owner: me, title: "", prompt: ask.prompt.clone(), private: ask.private, agent: pick_agent(agents, ask.agent)? })?,
         .AddProject { ask } => return add_project(ask.slug.trim(), ask.name)?,
-        .AddSchedule { ask } => return add_automation(me, ask.project, ask.title, ask.prompt, ask.every_min, if ask.first_ms > 0 { ask.first_ms } else { now_ms() })?,
+        .AddSchedule { ask } => return add_automation(me, ask.project, ask.title, ask.prompt, ask.every_min, if ask.first_ms > 0 { ask.first_ms } else { now_ms() }, pick_agent(agents, ask.agent)?)?,
         .Say { thread, ask } => say(me, thread, ask.body, ask.to_agent)?,
         .Step { thread, ask } => take_step(me, thread, ask.turn, ask.position)?,
         .Snooze { thread, minutes } => snooze(me, thread, minutes)?,
@@ -201,8 +213,8 @@ priv fn carry_out(me: i64, deed: Deed) -> i64 needs { sql.Db, std.sys.Clock } fa
 }
 
 /// [[carry_out]] for whoever `pass` belongs to, with refusals turned into answers.
-priv fn act(pass: str, deed: Deed) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { http.Answered } {
-    try { carry_out(asker(pass)?.id, deed)? } catch {
+priv fn act(pass: str, deed: Deed, agents: [Agent]) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { http.Answered } {
+    try { carry_out(asker(pass)?.id, deed, agents)? } catch {
         Refused.SignedOut => fail signed_out(),
         Refused.Missing => fail missing(),
         Refused.TooLate => fail too_late(),
@@ -217,7 +229,8 @@ priv fn reader(pass: str) -> Member needs { sql.Db, std.sys.Clock, std.sys.Stdio
     who ?? fail signed_out()
 }
 
-pub layer Front: muster.wire.Api needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+/// `agents` are the ones threads can be given to, the usual one first.
+pub layer Front(move agents: Vec<Agent>): muster.wire.Api needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn sign_in(ask: muster.wire.SignIn) -> muster.wire.Session fails { http.Answered } {
         let session: Option<str> = try { muster.sign_in(ask.key)? } catch {
             std.os.Errno { .. } => fail trouble("sign in", "no random bytes"),
@@ -238,7 +251,7 @@ pub layer Front: muster.wire.Api needs { sql.Db, std.sys.Clock, std.sys.Random, 
 
     fn desk(pass: str, thread: i64) -> muster.wire.Desk fails { http.Answered } {
         let me: Member = reader(pass)?
-        try { desk_wire(me, thread)? } catch {
+        try { desk_wire(me, thread, agents)? } catch {
             Refused.SignedOut => fail signed_out(),
             Refused.Missing => fail missing(),
             Refused.TooLate => fail too_late(),
@@ -258,39 +271,39 @@ pub layer Front: muster.wire.Api needs { sql.Db, std.sys.Clock, std.sys.Random, 
     }
 
     fn open(pass: str, ask: muster.wire.NewThread) -> muster.wire.Made fails { http.Answered } {
-        muster.wire.Made { id: act(pass, .Open { ask: ask.clone() })? }
+        muster.wire.Made { id: act(pass, .Open { ask: ask.clone() }, agents)? }
     }
 
     fn say(id: i64, pass: str, ask: muster.wire.Say) -> () fails { http.Answered } {
-        let _ = act(pass, .Say { thread: id, ask: ask.clone() })?
+        let _ = act(pass, .Say { thread: id, ask: ask.clone() }, agents)?
     }
 
     fn step(id: i64, pass: str, ask: muster.wire.TakeStep) -> () fails { http.Answered } {
-        let _ = act(pass, .Step { thread: id, ask: ask.clone() })?
+        let _ = act(pass, .Step { thread: id, ask: ask.clone() }, agents)?
     }
 
     fn snooze(id: i64, pass: str, ask: muster.wire.Snooze) -> () fails { http.Answered } {
-        let _ = act(pass, .Snooze { thread: id, minutes: ask.minutes })?
+        let _ = act(pass, .Snooze { thread: id, minutes: ask.minutes }, agents)?
     }
 
     fn mark(id: i64, mark: str, pass: str) -> () fails { http.Answered } {
-        let _ = act(pass, .Mark { thread: id, mark: mark.clone() })?
+        let _ = act(pass, .Mark { thread: id, mark: mark.clone() }, agents)?
     }
 
     fn decide(id: i64, pass: str, ask: muster.wire.Verdict) -> () fails { http.Answered } {
-        let _ = act(pass, .Decide { approval: id, ask: ask.clone() })?
+        let _ = act(pass, .Decide { approval: id, ask: ask.clone() }, agents)?
     }
 
     fn add_project(pass: str, ask: muster.wire.NewProject) -> muster.wire.Made fails { http.Answered } {
-        muster.wire.Made { id: act(pass, .AddProject { ask: ask.clone() })? }
+        muster.wire.Made { id: act(pass, .AddProject { ask: ask.clone() }, agents)? }
     }
 
     fn add_schedule(pass: str, ask: muster.wire.NewSchedule) -> muster.wire.Made fails { http.Answered } {
-        muster.wire.Made { id: act(pass, .AddSchedule { ask: ask.clone() })? }
+        muster.wire.Made { id: act(pass, .AddSchedule { ask: ask.clone() }, agents)? }
     }
 
     fn mark_schedule(id: i64, mark: str, pass: str) -> () fails { http.Answered } {
-        let _ = act(pass, .MarkSchedule { schedule: id, mark: mark.clone() })?
+        let _ = act(pass, .MarkSchedule { schedule: id, mark: mark.clone() }, agents)?
     }
 }
 

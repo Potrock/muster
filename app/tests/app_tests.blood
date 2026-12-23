@@ -179,3 +179,39 @@ test "times, names and addresses read the way people write them" {
     assert muster.app.tidy_address("localhost:4242") == "http://localhost:4242"
     assert muster.app.tidy_address("") == "http://127.0.0.1:4242"
 }
+
+test "new work goes to the agent chosen, until that agent is gone or someone else signs in" {
+    let s: muster.app.State = inbox([1])
+    let d: muster.wire.Desk = desk([card(1, "resting", true)])
+    d.agents = [muster.wire.Agent { id: "muster", name: "Muster" }, muster.wire.Agent { id: "codex", name: "Codex" }]
+    tell(mut s, .Heard(.Fresh { desk: d.clone() }))
+    tell(mut s, .ChooseAgent("codex"))
+    tell(mut s, .Go(.New))
+    write(mut s, "Fix it")
+    s.jobs.clear()
+    tell(mut s, .Send)
+    assert s.jobs.len() == 1
+    let .Do { deed } = s.jobs[0] else { assert false; return }
+    let .Open { ask } = deed else { assert false; return }
+    assert ask == muster.wire.NewThread { project: 1, prompt: "Fix it", private: false, agent: "codex" }
+    tell(mut s, .Heard(.Fresh { desk: d.clone() }))
+    assert s.agent == "codex"
+    d.agents = [muster.wire.Agent { id: "muster", name: "Muster" }]
+    tell(mut s, .Heard(.Fresh { desk: d.clone() }))
+    assert s.agent == ""
+    s.agent = "codex"
+    tell(mut s, .SignOut)
+    assert s.agent == ""
+}
+
+test "what an agent was allowed to do folds away with its work, what it sent out does not" {
+    let e: muster.wire.Entry = muster.wire.Entry { id: 1, kind: "approved", who: "Ana Ortiz", body: "Run a command", detail: "ls", amount: 1, at_ms: 0 }
+    assert muster.app.is_step(e)
+    e.amount = 0
+    assert !muster.app.is_step(e)
+    e.kind = "edit"
+    assert muster.app.is_step(e)
+    e.kind = "message"
+    e.amount = 1
+    assert !muster.app.is_step(e)
+}

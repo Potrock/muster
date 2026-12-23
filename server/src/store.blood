@@ -152,6 +152,16 @@ pub fn add_project(slug: str, name: str) -> i64 needs { sql.Db } fails { sql.Err
     sql"INSERT INTO projects(slug, name) VALUES($slug, $shown) RETURNING id".scalar<i64>()?
 }
 
+/// Points a project at a git repository on this machine. Command-line agents then get a working copy
+/// of it for each thread.
+pub fn set_project_folder(slug: str, folder: str) needs { sql.Db } fails { sql.Error, Refused } {
+    if sql"UPDATE projects SET folder = $folder WHERE slug = $slug".exec()? == 0 { fail .Missing }
+}
+
+pub fn project_folder(project: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT folder FROM projects WHERE id = $project".scalar<str>()?
+}
+
 pub fn project_by_slug(slug: str) -> Option<Project> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, slug, name FROM projects WHERE slug = $slug".query_opt<Project>()?
 }
@@ -211,7 +221,7 @@ pub fn search_log(reader: Reader, needle: str, limit: i64) -> Vec<Hit> needs { s
 
 // ---- threads ----
 
-const THREAD_COLUMNS: str = "t.id, t.project_id, p.name AS project, t.owner_id, m.name AS owner, t.title, t.audience, t.status, t.attention_event, t.last_turn, t.updated_ms FROM threads t JOIN projects p ON p.id = t.project_id JOIN members m ON m.id = t.owner_id"
+const THREAD_COLUMNS: str = "t.id, t.project_id, p.name AS project, t.owner_id, m.name AS owner, t.title, t.audience, t.status, t.attention_event, t.last_turn, t.updated_ms, t.agent FROM threads t JOIN projects p ON p.id = t.project_id JOIN members m ON m.id = t.owner_id"
 
 pub fn thread_for(reader: Reader, id: i64) -> Thread needs { sql.Db } fails { sql.Error, Refused } {
     let key: i64 = reader.owner_key()
@@ -220,6 +230,11 @@ pub fn thread_for(reader: Reader, id: i64) -> Thread needs { sql.Db } fails { sq
         [sql.int(id), sql.int(key)],
     )? else { fail .Missing }
     t
+}
+
+/// The same thread for the agent working in it, which has nobody to hide it from.
+pub fn thread_by_id(id: i64) -> Thread needs { sql.Db } fails { sql.Error } {
+    sql.query_one<Thread>("SELECT $THREAD_COLUMNS WHERE t.id = ?", [sql.int(id)])?
 }
 
 /// What an agent working in `t` may read. A private thread sees what its owner sees; a thread the
@@ -238,7 +253,7 @@ pub fn live_threads(reader: Reader, limit: i64) -> Vec<Thread> needs { sql.Db } 
 /// The roster `member` sees, newest first. `project` 0 means every project.
 pub fn roster(member: i64, project: i64) -> Vec<Card> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let at: i64 = now_ms()
-    sql"SELECT t.id, t.project_id, t.title, p.name AS project, m.name AS owner, t.audience, t.status, t.updated_ms, (t.attention_event > coalesce(s.read_event, 0)) AS unread, (s.member_id IS NOT NULL) AS follows, coalesce(s.pinned, 0) AS pinned, (coalesce(s.snooze_until_ms, 0) > $at) AS snoozed FROM threads t JOIN projects p ON p.id = t.project_id JOIN members m ON m.id = t.owner_id LEFT JOIN participants s ON s.thread_id = t.id AND s.member_id = $member WHERE (t.audience = 'org' OR t.owner_id = $member) AND ($project = 0 OR t.project_id = $project) ORDER BY coalesce(s.pinned, 0) DESC, t.updated_ms DESC LIMIT 200".query_as<Card>()?
+    sql"SELECT t.id, t.project_id, t.title, p.name AS project, m.name AS owner, t.audience, t.status, t.updated_ms, (t.attention_event > coalesce(s.read_event, 0)) AS unread, (s.member_id IS NOT NULL) AS follows, coalesce(s.pinned, 0) AS pinned, (coalesce(s.snooze_until_ms, 0) > $at) AS snoozed, t.agent FROM threads t JOIN projects p ON p.id = t.project_id JOIN members m ON m.id = t.owner_id LEFT JOIN participants s ON s.thread_id = t.id AND s.member_id = $member WHERE (t.audience = 'org' OR t.owner_id = $member) AND ($project = 0 OR t.project_id = $project) ORDER BY coalesce(s.pinned, 0) DESC, t.updated_ms DESC LIMIT 200".query_as<Card>()?
 }
 
 fn follow(tx: sql.Tx, thread: i64, member: i64) needs { sql.Db } fails { sql.Error } {
@@ -271,6 +286,7 @@ pub struct Opening {
     pub title: str,
     pub prompt: str,
     pub private: bool = false,
+    pub agent: str = "muster",
     /// Set when an agent opened it: the thread it came from.
     pub from_thread: i64 = 0,
     pub hops: i64 = 0,
@@ -286,7 +302,7 @@ pub fn open_thread_in(tx: sql.Tx, o: Opening) -> i64 needs { sql.Db, std.sys.Clo
     }
     let audience: str = if o.private { "owner" } else { "org" }
     let at: i64 = now_ms()
-    let id: i64 = tx.scalar<i64>(sql"INSERT INTO threads(project_id, owner_id, title, audience, created_ms, updated_ms) VALUES(${o.project}, ${o.owner}, $title, $audience, $at, $at) RETURNING id")?
+    let id: i64 = tx.scalar<i64>(sql"INSERT INTO threads(project_id, owner_id, title, audience, agent, created_ms, updated_ms) VALUES(${o.project}, ${o.owner}, $title, $audience, ${o.agent}, $at, $at) RETURNING id")?
     follow(tx, id, o.owner)?
     let machine: bool = o.from_thread > 0 || o.automation > 0
     let _ = record(tx, Note {
@@ -424,14 +440,16 @@ pub fn running_call(thread: i64) -> Option<Call> needs { sql.Db } fails { sql.Er
 // ---- approvals ----
 
 pub fn open_approvals(thread: i64) -> Vec<Approval> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, call_id, thread_id, title, detail FROM approvals WHERE thread_id = $thread AND state = 'open' ORDER BY id".query_as<Approval>()?
+    sql"SELECT a.id, a.call_id, a.thread_id, a.title, a.detail, (c.tool = 'permission') AS permission FROM approvals a JOIN calls c ON c.id = a.call_id WHERE a.thread_id = $thread AND a.state = 'open' ORDER BY a.id".query_as<Approval>()?
 }
 
 /// Records one member's decision. The first decision wins; a second gets `TooLate`.
 pub fn decide(member: i64, approval: i64, approve: bool, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
-    let .Some(a) = sql"SELECT id, call_id, thread_id, title, detail FROM approvals WHERE id = $approval".query_opt<Approval>()? else { fail .Missing }
+    let .Some(a) = sql"SELECT a.id, a.call_id, a.thread_id, a.title, a.detail, (c.tool = 'permission') AS permission FROM approvals a JOIN calls c ON c.id = a.call_id WHERE a.id = $approval".query_opt<Approval>()? else { fail .Missing }
     let _ = thread_for(.Member { id: member }, a.thread_id)?
     let why: str = clip(reason.trim(), 2_000)
+    // The log says what was allowed, not only that something was.
+    let said: str = if a.permission && why.len() == 0 && a.detail != a.title { one_line(a.detail, 300) } else { why.clone() }
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let at: i64 = now_ms()
         let state: str = if approve { "approved" } else { "declined" }
@@ -443,7 +461,7 @@ pub fn decide(member: i64, approval: i64, approve: bool, reason: str) needs { sq
             let answer: str = if why.len() == 0 { "A teammate declined this. Do not try it again unless they ask for it." } else { "A teammate declined this and said: $why" }
             let _ = tx.exec(sql"UPDATE calls SET state = 'done', failed = 1, output = $answer WHERE id = ${a.call_id} AND state = 'held'")?
         }
-        let _ = record(tx, Note { thread: a.thread_id, kind: state, body: a.title, detail: why, member })?
+        let _ = record(tx, Note { thread: a.thread_id, kind: state, body: a.title, detail: said, member, amount: if a.permission { 1 } else { 0 } })?
         mark_seen(tx, a.thread_id, member)?
         let still_open: i64 = tx.scalar<i64>(sql"SELECT count(*) FROM approvals WHERE thread_id = ${a.thread_id} AND state = 'open'")?
         if still_open == 0 {
@@ -456,20 +474,20 @@ pub fn decide(member: i64, approval: i64, approve: bool, reason: str) needs { sq
 
 // ---- automations ----
 
-const AUTOMATION_COLUMNS: str = "a.id, a.project_id, p.name AS project, a.owner_id, m.name AS owner, a.title, a.prompt, a.every_min, a.enabled, a.next_ms, a.last_thread FROM automations a JOIN projects p ON p.id = a.project_id JOIN members m ON m.id = a.owner_id"
+const AUTOMATION_COLUMNS: str = "a.id, a.project_id, p.name AS project, a.owner_id, m.name AS owner, a.title, a.prompt, a.every_min, a.enabled, a.next_ms, a.last_thread, a.agent FROM automations a JOIN projects p ON p.id = a.project_id JOIN members m ON m.id = a.owner_id"
 
 pub fn automations() -> Vec<Automation> needs { sql.Db } fails { sql.Error } {
     sql.query_as<Automation>("SELECT $AUTOMATION_COLUMNS ORDER BY a.enabled DESC, a.title", [])?
 }
 
-pub fn add_automation(owner: i64, project: i64, title: str, prompt: str, every_min: i64, first_ms: i64) -> i64
+pub fn add_automation(owner: i64, project: i64, title: str, prompt: str, every_min: i64, first_ms: i64, agent: str) -> i64
     needs { sql.Db } fails { sql.Error, Refused }
 {
     let named: str = valid_text(title, "The title", MAX_TITLE)?
     let text: str = valid_text(prompt, "The instructions", MAX_BODY)?
     if every_min < 5 || every_min > 60 * 24 * 31 { fail .Invalid { why: "Run every 5 minutes at most, and every 31 days at least." } }
     if sql.scalar<i64>("SELECT count(*) FROM projects WHERE id = ?", [sql.int(project)])? == 0 { fail .Invalid { why: "Choose a project." } }
-    sql"INSERT INTO automations(project_id, owner_id, title, prompt, every_min, next_ms) VALUES($project, $owner, $named, $text, $every_min, $first_ms) RETURNING id".scalar<i64>()?
+    sql"INSERT INTO automations(project_id, owner_id, title, prompt, every_min, next_ms, agent) VALUES($project, $owner, $named, $text, $every_min, $first_ms, $agent) RETURNING id".scalar<i64>()?
 }
 
 pub fn set_automation_enabled(id: i64, enabled: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
@@ -489,7 +507,7 @@ pub fn run_automation_soon(id: i64) needs { sql.Db, std.sys.Clock } fails { sql.
 pub fn start_due_automations() -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
     sql.tx_write(|mut tx: sql.Tx| -> u64 {
         let at: i64 = now_ms()
-        let due: Vec<Automation> = tx.query_as<Automation>(sql"SELECT a.id, a.project_id, '' AS project, a.owner_id, '' AS owner, a.title, a.prompt, a.every_min, a.enabled, a.next_ms, a.last_thread FROM automations a WHERE a.enabled = 1 AND a.next_ms <= $at ORDER BY a.next_ms LIMIT 20")?
+        let due: Vec<Automation> = tx.query_as<Automation>(sql"SELECT a.id, a.project_id, '' AS project, a.owner_id, '' AS owner, a.title, a.prompt, a.every_min, a.enabled, a.next_ms, a.last_thread, a.agent FROM automations a WHERE a.enabled = 1 AND a.next_ms <= $at ORDER BY a.next_ms LIMIT 20")?
         let opened: u64 = 0
         for a in due {
             let step: i64 = a.every_min * 60_000
@@ -498,7 +516,7 @@ pub fn start_due_automations() -> u64 needs { sql.Db, std.sys.Clock } fails { sq
             if busy > 0 {
                 let _ = tx.exec(sql"UPDATE automations SET next_ms = $next WHERE id = ${a.id}")?
             } else {
-                let thread: i64 = open_thread_in(tx, Opening { project: a.project_id, owner: a.owner_id, title: a.title.clone(), prompt: a.prompt.clone(), automation: a.id })?
+                let thread: i64 = open_thread_in(tx, Opening { project: a.project_id, owner: a.owner_id, title: a.title.clone(), prompt: a.prompt.clone(), automation: a.id, agent: a.agent.clone() })?
                 let _ = tx.exec(sql"UPDATE automations SET next_ms = $next, last_thread = $thread WHERE id = ${a.id}")?
                 opened += 1
             }

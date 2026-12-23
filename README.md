@@ -29,9 +29,41 @@ open /Applications/Muster.app
 
 Sign in with the server address `http://127.0.0.1:4242` and the access key.
 
-To use Claude instead of the scripted agent, set `ANTHROPIC_API_KEY` and leave `MUSTER_MODEL` out. The
-default model needs an Anthropic organization with 30-day data retention. Commands then run in Docker
-unless you choose otherwise with `MUSTER_HANDS`.
+For real work, leave `MUSTER_MODEL` out and give Muster at least one agent, as described next.
+
+## Agents
+
+Muster runs the coding agents installed on the server's machine, without their own windows. When it
+has more than one, you choose the agent when you start a thread or a schedule.
+
+| Agent | Program | How to sign in | How Muster talks to it |
+| --- | --- | --- | --- |
+| Claude Code | `claude` | `claude auth login` | JSON messages over standard input and output |
+| Codex | `codex` | `codex login` | `codex app-server` |
+| Antigravity | `agy` | `agy acp --login` | `agy acp`, the Agent Client Protocol |
+| Muster's own | none | `ANTHROPIC_API_KEY` | The Claude API |
+
+Install and sign in to them as the user the server runs as. Muster never sees those logins; each
+program uses its own. Start the server again after installing one.
+
+- **Permission.** When an agent wants to run a command or change a file, the question shows up in the
+  inbox with the whole command or change. `MUSTER_AGENT_ACCESS` lets it do more without asking. What
+  the program's own settings allow, and what it considers harmless, is not asked about.
+- **Waiting.** A question can wait for days. After 15 minutes, or sooner when other threads need the
+  room, Muster closes the program and resumes the conversation once somebody answers.
+- **While it works.** Claude Code and Codex hear a message you send mid-turn. Antigravity hears it as
+  soon as it finishes what it is doing.
+- **Muster's tools.** Each agent can search the log, message or open threads, ask to use a connector
+  and leave next steps.
+- **Your code.** `muster project folder web /path/to/repository` gives every new thread of that project
+  its own git worktree, on a branch called `muster/thread-N`. Without it, threads start in an empty folder.
+
+These agents run as ordinary processes of the server's user, with whatever that user can reach. Give
+the server a user of its own if that matters to you. A personal Claude, ChatGPT or Google plan is for
+one person, so for a team, sign in with an account or API key meant for shared use.
+
+Muster's own agent needs an Anthropic organization with 30-day data retention for its default model. Its
+commands run in Docker unless you choose otherwise with `MUSTER_HANDS`.
 
 ## Settings
 
@@ -42,8 +74,11 @@ The server reads these from its environment.
 | `MUSTER_DATA` | `data` | Folder for the database and the agents' working folders |
 | `MUSTER_PORT` | `4242` | Port to listen on |
 | `MUSTER_BIND` | `local` | `local` for this machine only, `all` for the network |
-| `MUSTER_MODEL` | `claude` | `claude`, or `rehearsal` for the scripted agent |
-| `ANTHROPIC_API_KEY` | | Required for `claude` |
+| `MUSTER_MODEL` | `claude` | Muster's own agent: `claude`, or `rehearsal` for a scripted one |
+| `ANTHROPIC_API_KEY` | | Turns on Muster's own agent. Not needed when another agent is installed |
+| `MUSTER_AGENTS` | all found | Which of `claude`, `codex` and `antigravity` to offer, separated by commas, or `none` |
+| `MUSTER_AGENT_ACCESS` | `ask` | What they may do without asking: `ask` for little more than reading, `edits` for changes in the thread's folder, `full` for everything |
+| `MUSTER_AGENT_ENV` | | Names of more variables to pass on to them, such as `OPENAI_API_KEY`, separated by commas |
 | `MUSTER_MODEL_ID` | `claude-opus-5-6` | Which Claude model |
 | `MUSTER_EFFORT` | `medium` | How hard it thinks: `low`, `medium`, `high`, `xhigh` or `max` |
 | `MUSTER_HANDS` | `docker` | Where commands run: `docker`, `local` or `off`. `local` when rehearsing |
@@ -78,8 +113,9 @@ A connector is a webhook an agent may ask to use. Each use waits until a person 
 - **One log.** Everything said and done is an event in SQLite that cannot be edited. The inbox, search
   and what agents remember are all queries over it, limited to what the asker may see.
 - **Restarts are safe.** Each step of a turn is saved before the next begins, so a stopped server picks
-  up where it was. A command or message cut off halfway is reported, never repeated.
-- **Brain and hands are apart.** The server holds the credentials. Commands run in another process with
+  up where it was. A command or message cut off halfway is reported, never repeated. Agents that were
+  running are ended along with whatever they started, and go on with the same conversation.
+- **Brain and hands are apart.** For Muster's own agent, the server holds the credentials. Commands run in another process with
   an almost empty environment.
 - **Agents share work.** They can search and read other public threads, and leave a message in one.
 
@@ -111,7 +147,7 @@ either. Use `local` only with instructions you trust.
 
 ```sh
 blood check server wire app app/pictures
-blood test server/tests/store_tests.blood   # and brain, web and edges
+blood test server/tests/store_tests.blood   # and brain, web, edges, cli and crew
 blood test app/tests/app_tests.blood        # on a Mac
 ```
 

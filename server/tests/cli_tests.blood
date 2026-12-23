@@ -1,0 +1,129 @@
+/// What each command-line agent's lines mean, and what it is told in return.
+namespace muster.tests
+
+fn talk(tongue: muster.Tongue, access: muster.Access) -> muster.Talk {
+    muster.Talk.new(muster.Start { tongue, folder: "/work/thread-1", rules: "Be brief.", prompt: "Fix it", access, tools_url: "http://127.0.0.1:1/mcp", tools_key: "secret" })
+}
+
+/// Everything `lines` mean, one after another.
+fn hear(mut t: muster.Talk, lines: [str]) -> Vec<muster.Word> {
+    let all: Vec<muster.Word> = []
+    for l in lines { for w in t.hear(l) { all.push(w.clone()) } }
+    all
+}
+
+/// What was sent since the last time, as one text.
+fn sent(mut t: muster.Talk) -> str {
+    let all: str = std.text.join(t.out, "\n")
+    t.out.clear()
+    all
+}
+
+const CLAUDE_INIT: str = r#"{"type":"system","subtype":"init","session_id":"s1"}"#
+const CLAUDE_BASH: str = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"make"}}]}}"#
+const CLAUDE_MAY: str = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"make"}}}"#
+
+test "Claude Code: a command waits for a yes, runs, and is reported once" {
+    let t: muster.Talk = talk(.Claude, .Ask)
+    assert sent(mut t).contains("Fix it")
+    let words: Vec<muster.Word> = hear(mut t, [CLAUDE_INIT, CLAUDE_BASH, CLAUDE_MAY])
+    assert words == [.Began { session: "s1" }, .Doing { what: "make" }, .Asks { question: muster.Question { key: "\"r1\"", title: "Run a command", detail: "make" } }]
+    t.answer("\"r1\"", true, "")
+    assert sent(mut t).contains("\"behavior\":\"allow\"")
+    // Answering twice sends nothing more.
+    t.answer("\"r1\"", false, "")
+    assert sent(mut t) == ""
+    let after: Vec<muster.Word> = hear(mut t, [r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"Exit code 2\nno rule"}]}}"#, r#"{"type":"result","subtype":"success","is_error":false,"result":"Done"}"#])
+    assert after == [.Doing { what: "" }, .Ran { command: "make", output: "Exit code 2\nno rule", exit: 2 }, .Ended { trouble: "" }]
+}
+
+test "Claude Code: what was declined leaves no trace of having run, and the reason goes back" {
+    let t: muster.Talk = talk(.Claude, .Ask)
+    let _ = hear(mut t, [CLAUDE_INIT, CLAUDE_BASH, CLAUDE_MAY])
+    let _ = sent(mut t)
+    t.answer("\"r1\"", false, "Use ninja")
+    let reply: str = sent(mut t)
+    assert reply.contains("\"behavior\":\"deny\"") && reply.contains("Use ninja")
+    assert hear(mut t, [r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"Use ninja"}]}}"#]) == [.Doing { what: "" }]
+}
+
+test "Claude Code: a refused login ends the turn on the third try, other trouble does not" {
+    let t: muster.Talk = talk(.Claude, .Ask)
+    let _ = hear(mut t, [CLAUDE_INIT])
+    assert hear(mut t, [r#"{"type":"system","subtype":"api_retry","attempt":2,"error":"authentication_failed"}"#, r#"{"type":"system","subtype":"api_retry","attempt":9,"error":"overloaded"}"#])
+        == [.Doing { what: "Trying to reach the model again" }, .Doing { what: "Trying to reach the model again" }]
+    assert hear(mut t, [r#"{"type":"system","subtype":"api_retry","attempt":3,"error":"authentication_failed"}"#]) == [.Ended { trouble: "Its login was refused." }]
+    assert muster.wants_sign_in("Its login was refused.")
+}
+
+test "Claude Code: a message sent while it works keeps the turn open until it has been read" {
+    let t: muster.Talk = talk(.Claude, .Ask)
+    let _ = hear(mut t, [CLAUDE_INIT, r#"{"type":"user","isReplay":true,"message":{"content":"Fix it"}}"#])
+    assert t.steer("And the docs")
+    let done: str = r#"{"type":"result","subtype":"success","is_error":false,"result":"Done"}"#
+    assert hear(mut t, [done.clone()]).len() == 0
+    assert hear(mut t, [r#"{"type":"user","isReplay":true,"message":{"content":"And the docs"}}"#, done]) == [.Took, .Ended { trouble: "" }]
+}
+
+test "the key to Muster's tools is never on a command line" {
+    for a in [muster.Tongue.Claude, .Codex, .Acp] {
+        let s: muster.Start = muster.Start { tongue: a, folder: "/w", rules: "", prompt: "Fix it", tools_url: "http://127.0.0.1:1/mcp", tools_key: "secret" }
+        assert !s.args().any({ x => x.contains("secret") })
+    }
+}
+
+/// Codex, signed in and at work.
+fn codex(access: muster.Access) -> muster.Talk {
+    let t: muster.Talk = talk(.Codex, access)
+    let _ = hear(mut t, [r#"{"id":10,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}"#, r#"{"id":2,"result":{"thread":{"id":"c1"}}}"#, r#"{"id":3,"result":{"turn":{"id":"u1"}}}"#, r#"{"method":"turn/started","params":{"threadId":"c1","turn":{"id":"u1"}}}"#])
+    t
+}
+
+test "Codex: nobody signed in is said at once, before anything is asked of the model" {
+    let t: muster.Talk = talk(.Codex, .Ask)
+    let _ = sent(mut t)
+    assert hear(mut t, [r#"{"id":10,"result":{"account":null,"requiresOpenaiAuth":true}}"#]) == [.Ended { trouble: "It is not signed in." }]
+    assert sent(mut t) == ""
+    // With a provider that needs no OpenAI login, it goes ahead.
+    let other: muster.Talk = talk(.Codex, .Ask)
+    let _ = sent(mut other)
+    assert hear(mut other, [r#"{"id":10,"result":{"account":null,"requiresOpenaiAuth":false}}"#]).len() == 0
+    assert sent(mut other).contains("thread/start")
+}
+
+test "Codex: yes to a command covers its sandbox getting in the way, for that command only" {
+    let t: muster.Talk = codex(.Ask)
+    let _ = sent(mut t)
+    let asked: Vec<muster.Word> = hear(mut t, [r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"c1","command":"make","reason":""}}"#])
+    assert asked == [.Asks { question: muster.Question { key: "7", title: "Run a command", detail: "make" } }]
+    t.answer("7", true, "")
+    assert sent(mut t) == r#"{"id":7,"result":{"decision":"accept"}}"#
+    assert hear(mut t, [r#"{"id":8,"method":"item/commandExecution/requestApproval","params":{"threadId":"c1","approvalId":"sandbox-retry-1","command":"make"}}"#]).len() == 0
+    assert sent(mut t) == r#"{"id":8,"result":{"decision":"accept"}}"#
+    assert hear(mut t, [r#"{"id":9,"method":"item/commandExecution/requestApproval","params":{"threadId":"c1","approvalId":"sandbox-retry-2","command":"make install"}}"#]).len() == 1
+    assert sent(mut t) == ""
+}
+
+test "Codex: a helper agent's work is not mistaken for this conversation's" {
+    let t: muster.Talk = codex(.Ask)
+    assert hear(mut t, [r#"{"method":"turn/completed","params":{"threadId":"helper","turn":{"id":"x","status":"completed"}}}"#]).len() == 0
+    assert hear(mut t, [r#"{"method":"turn/completed","params":{"threadId":"c1","turn":{"id":"u1","status":"completed"}}}"#]) == [.Ended { trouble: "" }]
+}
+
+test "Antigravity: waiting for a browser counts as not signed in, other stray lines are ignored" {
+    let t: muster.Talk = talk(.Acp, .Ask)
+    assert hear(mut t, ["Starting up", ""]).len() == 0
+    let words: Vec<muster.Word> = hear(mut t, ["Open the following link to authenticate the ACP server: https://example.com"])
+    assert words.len() == 1
+    let .Ended { trouble } = words[0] else { assert false; return }
+    assert muster.wants_sign_in(trouble)
+}
+
+test "a line that makes no sense never ends a conversation" {
+    for tongue in [muster.Tongue.Claude, .Codex, .Acp] {
+        let t: muster.Talk = talk(tongue, .Ask)
+        for l in ["{", "{}", "[]", "null", "{\"type\":3}", "{\"id\":\"x\",\"result\":7}", "{\"method\":\"session/update\"}"] {
+            for w in t.hear(l) { assert !(w is .Ended { .. }) }
+        }
+    }
+}

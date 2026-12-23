@@ -307,3 +307,29 @@ pub fn mono(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: ui.Color
         }
     }
 }
+
+/// Fixed-width text, wrapped so that all of it shows. Lines a change adds or takes away have their
+/// own colours. Shows the first `most` lines of the text, or everything when that is 0.
+pub fn listing(mut v: ui.View<Msg>, l: Look, key: str, text: str, size: f32, color: ui.Color, width: f32, most: u64) {
+    let font: ui.Font = ui.Font.sized(size, MONO)
+    let lines: Vec<str> = [p.replace("\t", "    ") for p in text.trim_end().split("\n")]
+    let shown: u64 = if most > 0 && lines.len() > most + 1 { most } else { lines.len() }
+    v.col(key, ui.Box { w: pt(width) }) { mut v =>
+        let row: u64 = 0
+        for n in 0..shown {
+            let ink: ui.Color = if lines[n].starts_with("+ ") { l.green } else if lines[n].starts_with("- ") { l.red } else { color }
+            let rest: str = lines[n].clone()
+            loop {
+                let cut: u64 = fitting(mut v, rest, font, width)
+                // Between words where there is a space to break at, unless that wastes half the line.
+                let space: u64 = if cut < rest.len() { rest[0..cut].rfind(" ") ?? 0 } else { 0 }
+                if space > cut / 2 { cut = space + 1 }
+                v.row_ix(row, ui.Box { h: pt(size * 1.5), align: .Center }) { mut v => words(mut v, "t", rest[0..cut], size, MONO, ink) }
+                row += 1
+                if cut >= rest.len() { break }
+                rest = rest[cut..].clone()
+            }
+        }
+        if shown < lines.len() { v.row_ix(row, ui.Box { h: pt(size * 1.5), align: .Center }) { mut v => words(mut v, "t", "… ${lines.len() - shown} more lines", size, MONO, l.faint) } }
+    }
+}

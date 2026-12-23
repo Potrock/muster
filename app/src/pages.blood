@@ -137,7 +137,7 @@ fn thread_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32
         v.row("dock", ui.Box { w: pt(w), justify: .Center, pad: ui.Insets { top: 6.0, bottom: 16.0 } }) { mut v =>
             composer(mut v, l, s, "card", if !s.to_agent { "Leave a note for the team" } else if busy(c) { "Add something while it works" } else { "Tell the agent what to do next" }, col, 1, "Send") { mut v =>
                 audience(mut v, l, s)
-                if busy(c) { push_button(mut v, l, "stop", "Stop", "", .Quiet, .Mark(c.id, "stop")) }
+                if busy(c) || c.status == "waiting" { push_button(mut v, l, "stop", "Stop", "", .Quiet, .Mark(c.id, "stop")) }
             }
         }
     }
@@ -150,6 +150,8 @@ fn thread_head(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, w: f
             v.row("sub", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
                 chip(mut v, l, "chip", c.project, 8.0)
                 words(mut v, "p", project_name(s, c.project), 12.0, MEDIUM, l.soft)
+                let by: str = s.agent_name(c.agent)
+                if by.len() > 0 && s.desk.agents.len() > 1 { words(mut v, "by", by, 12.0, MEDIUM, l.soft) }
                 words(mut v, "o", "started by ${c.owner}", 12.0, REGULAR, l.faint)
                 if c.private { icon(mut v, "lock", .Lock, 12.0, l.faint) }
                 words(mut v, "who", if c.private { "only you can see it" } else { "everyone can see it" }, 12.0, REGULAR, l.faint)
@@ -171,7 +173,10 @@ fn log(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, t: muster.wi
         if closes {
             if work.len() > 0 { fold(mut v, l, s, e, work, w); work = [] }
             ending(mut v, l, t.id, e, w)
-        } else if by_agent(e.kind) && !reaches_out(e.kind) { work.push(e.clone()) }
+        } else if is_step(e) {
+            // The card asking for it, or the answer to it, says the same.
+            if !(e.kind == "request" && at_home(e)) { work.push(e.clone()) }
+        }
         else {
             if work.len() > 0 && !by_agent(e.kind) { live_work(mut v, l, "w${e.id}", work, w); work = [] }
             entry(mut v, l, s, e, w)
@@ -227,6 +232,29 @@ fn work_step(mut v: ui.View<Msg>, l: Look, e: muster.wire.Entry, w: f32) {
                 if bad { words(mut v, "x", if e.amount < 0 { "Did not finish" } else { "Exit code ${e.amount}" }, 12.0, MEDIUM, l.red) }
             }
             if e.detail.trim().len() > 0 { mono(mut v, "out", tail(e.detail, 14), 12.0, l.soft, w - 24.0) }
+        }
+        return
+    }
+    if e.kind == "edit" {
+        let box: ui.StyleId = v.style(ui.Style { bg: .Some(l.sunken), radius: 10.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), pad: ui.Insets.xy(12.0, 9.0) })
+        v.col("e${e.id}", ui.Box { w: pt(w), gap: 6.0, style: box }) { mut v =>
+            v.row("what", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+                icon(mut v, "g", .Compose, 13.0, l.faint)
+                line(mut v, "t", e.body, 13.0, MEDIUM, l.text, w - 60.0)
+            }
+            if e.detail.trim().len() > 0 { listing(mut v, l, "diff", e.detail, 12.0, l.soft, w - 24.0, 14) }
+        }
+        return
+    }
+    if at_home(e) {
+        let yes: bool = e.kind == "approved"
+        v.row("e${e.id}", ui.Box { w: pt(w), align: .Center, gap: 9.0 }) { mut v =>
+            icon(mut v, "g", if yes { .Check } else { .Close }, 13.0, if yes { l.green } else { l.red })
+            let said: str = "${e.who} ${if yes { "allowed" } else { "declined" }}: ${e.body}"
+            let used: f32 = v.measure_text(said, ui.Font.sized(13.0, REGULAR))
+            words(mut v, "t", elide(mut v, said, ui.Font.sized(13.0, REGULAR), w - 40.0), 13.0, REGULAR, l.soft)
+            // A command that ran is right below, with what came of it.
+            if !yes && e.body == COMMAND && w - used > 120.0 { line(mut v, "d", e.detail, 12.0, MONO, l.faint, w - used - 60.0) }
         }
         return
     }
@@ -323,25 +351,43 @@ fn new_thread(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32)
                 pill(mut v, l, "public", "Everyone can see it", .Inbox, !s.private, .Private(false))
                 pill(mut v, l, "private", "Only you", .Lock, s.private, .Private(true))
             }
-            project_picker(mut v, l, s)
+            picker(mut v, l, s)
         }
     }
 }
 
-fn project_picker(mut v: ui.View<Msg>, l: Look, s: State) {
-    v.row("into", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-        for p in s.desk.projects {
-            let on: bool = s.into == p.id
-            let style: ui.Style = ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(if on { l.text } else { l.line }), pad: ui.Insets.xy(12.0, 0.0), hover_bg: .Some(l.tint(0.04)) }
-            v.row("p${p.id}", ui.Box { w: .Hug, h: pt(30.0), align: .Center, gap: 8.0, style: v.style(style) }) { mut v =>
-                v.on_click(.ChooseProject(p.id))
-                chip(mut v, l, "chip", p.id, 9.0)
-                words(mut v, "t", p.name, 13.0, MEDIUM, if on { l.text } else { l.soft })
-            }
-            v.describe(if on { ui.SELECTED } else { 0 }, "")
+/// Where new work goes, and which agent does it when there is a choice.
+fn picker(mut v: ui.View<Msg>, l: Look, s: State) {
+    let choice: bool = s.desk.agents.len() > 1
+    v.col("where", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("into", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            if choice { picker_label(mut v, l, "Project") }
+            for p in s.desk.projects { option(mut v, l, "p${p.id}", p.name, p.id, s.into == p.id, .ChooseProject(p.id)) }
+            if s.desk.projects.len() == 0 { words(mut v, "none", "Add a project in the sidebar first.", 13.0, REGULAR, l.faint) }
         }
-        if s.desk.projects.len() == 0 { words(mut v, "none", "Add a project in the sidebar first.", 13.0, REGULAR, l.faint) }
+        if choice {
+            v.row("agent", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                picker_label(mut v, l, "Agent")
+                let chosen: str = if s.agent.len() > 0 { s.agent.clone() } else { s.desk.agents[0].id.clone() }
+                for a in s.desk.agents { option(mut v, l, "a${a.id}", a.name, 0, chosen == a.id, .ChooseAgent(a.id.clone())) }
+            }
+        }
     }
+}
+
+fn picker_label(mut v: ui.View<Msg>, l: Look, text: str) {
+    v.row("l", ui.Box { w: pt(56.0) }) { mut v => words(mut v, "t", text, 13.0, REGULAR, l.faint) }
+}
+
+/// One choice in a row of them. `project` is 0 when it has no colour of its own.
+fn option(mut v: ui.View<Msg>, l: Look, key: str, name: str, project: i64, on: bool, move msg: Msg) {
+    let style: ui.Style = ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(if on { l.text } else { l.line }), pad: ui.Insets.xy(12.0, 0.0), hover_bg: .Some(l.tint(0.04)) }
+    v.row(key, ui.Box { w: .Hug, h: pt(30.0), align: .Center, gap: 8.0, style: v.style(style) }) { mut v =>
+        v.on_click(move msg)
+        if project > 0 { chip(mut v, l, "chip", project, 9.0) }
+        words(mut v, "t", name, 13.0, MEDIUM, if on { l.text } else { l.soft })
+    }
+    v.describe(if on { ui.SELECTED } else { 0 }, "")
 }
 
 // ---- search ----
@@ -409,7 +455,7 @@ fn schedules(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32) 
                     for (label, minutes) in RHYTHMS { pill(mut v, l, "e$minutes", label, .Clock, s.every == minutes, .Every(minutes)) }
                 }
                 v.field("title", "Name", s.title, ui.FieldSpec { h: pt(36.0), style: v.style(field_style(l, 14.0, 36.0, s.title.len() == 0)) }) { move t => .Fill(.Title, move t) }
-                project_picker(mut v, l, s)
+                picker(mut v, l, s)
             }
         }
         v.scroll("list", ui.Box { h: .Fill }) { mut v =>
@@ -428,7 +474,8 @@ fn schedule_card(mut v: ui.View<Msg>, l: Look, s: State, a: muster.wire.Schedule
             v.row("sub", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
                 chip(mut v, l, "chip", a.project, 8.0)
                 words(mut v, "e", "${every(a.every_min)}, ${if a.enabled { until(s.now_ms, a.next_ms) } else { "paused" }}", 12.5, REGULAR, l.soft)
-                words(mut v, "o", "by ${a.owner}", 12.5, REGULAR, l.faint)
+                let agent: str = if s.desk.agents.len() > 1 { s.agent_name(a.agent) } else { "" }
+                words(mut v, "o", if agent.len() > 0 { "$agent, by ${a.owner}" } else { "by ${a.owner}" }, 12.5, REGULAR, l.faint)
             }
             line(mut v, "p", a.prompt, 12.5, REGULAR, l.faint, w - 210.0)
         }

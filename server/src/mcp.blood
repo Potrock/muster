@@ -1,0 +1,118 @@
+/// Muster's own tools for command-line agents, over the Model Context Protocol at `/mcp`. The key in
+/// the request says which running turn is asking, and stops working when that turn ends.
+namespace muster
+
+/// The tools a command-line agent gets. It has a shell of its own, so running commands is not one.
+pub const SHARED_TOOLS: [str; 7] = ["search_log", "list_threads", "read_thread", "nudge_thread", "open_thread", "use_connector", "wrap_up"]
+
+pub const TOOLS_PATH: str = "/mcp"
+
+/// [[TOOLS]] the way this protocol lists them. The note at the end of each has Claude Code show them to
+/// its model from the start, instead of when it goes looking.
+pub fn shared_tools(with_connectors: bool) -> str {
+    let out: Vec<str> = []
+    try {
+        let list: std.json.Cursor = std.json.Cursor.new(TOOLS)
+        while list.next_elem()? is .Some(t) {
+            let name: str = t.field("name")?.as_str()?
+            if !SHARED_TOOLS.any({ s => s == name }) || (name == "use_connector" && !with_connectors) { continue }
+            let schema: str = std.bytes.to_str(t.field("input_schema")?.raw()?) ?? "{}"
+            out.push("{\"name\":${std.json.encode(name)},\"description\":${std.json.encode(t.field("description")?.as_str()?)},\"inputSchema\":$schema,\"_meta\":{\"anthropic/alwaysLoad\":true}}")
+        }
+    } catch { std.json.Bad { .. } => {} }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Commands never come this way.
+layer NoHands: Hands {
+    fn run(thread: i64, command: str, seconds: i64) -> Ran { Ran { exit: -1, output: "Use your own shell." } }
+}
+
+/// Lets the holder of `key` use Muster's tools as the agent of `turn`, for as long as it runs.
+pub fn open_tools(turn: i64) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let key: str = fresh_key()?
+    let hashed: str = key_hash(key)
+    let _ = sql"UPDATE turns SET tools_hash = $hashed WHERE id = $turn".exec()?
+    key
+}
+
+priv fn turn_of(key: str) -> Option<Turn> needs { sql.Db } fails { sql.Error } {
+    if key.len() == 0 { return .None }
+    let hashed: str = key_hash(key)
+    sql"SELECT id, thread_id, state, hops, attempt, steps, stop_requested, claimed_ms, worked_ms FROM turns WHERE tools_hash = $hashed AND state = 'running'".query_opt<Turn>()?
+}
+
+/// Does what the agent of `turn` asked for, and returns the answer and whether it failed.
+pub fn use_shared_tool(turn: Turn, tool: str, input: str) -> (str, bool) needs { sql.Db, std.sys.Clock, Outside } fails { sql.Error } {
+    if !SHARED_TOOLS.any({ t => t == tool }) { return ("There is no tool called $tool.", true) }
+    let t: Thread = thread_by_id(turn.thread_id)?
+    let asked: str = if tool == "use_connector" || tool == "wrap_up" { "ready" } else { "running" }
+    let id: i64 = sql"INSERT INTO calls(turn_id, thread_id, call_key, tool, input, state) VALUES(${turn.id}, ${turn.thread_id}, 'shared', $tool, $input, $asked) RETURNING id".scalar<i64>()?
+    let call: Call = Call { id, turn_id: turn.id, thread_id: turn.thread_id, call_key: "shared", tool: tool.clone(), input: input.clone(), state: asked, approved: false, failed: false, output: "" }
+    if tool == "use_connector" { hold_for_approval(call)? }
+    else if tool == "wrap_up" { finish_wrap_up(call)? }
+    else { provide { NoHands } { finish_call(call, perform(Desk { thread: t, hops: turn.hops }, call)?)? } }
+    let after: Call = sql"SELECT id, turn_id, thread_id, call_key, tool, input, state, approved, failed, output FROM calls WHERE id = $id".query_one<Call>()?
+    if after.state == "held" {
+        return ("A teammate has been asked to approve this. Nothing has been sent yet. Do whatever does not depend on it, then end your turn without calling wrap_up. You will be told what they decided.", false)
+    }
+    // A wrap-up that worked stays open: it is how the turn ends.
+    if tool == "wrap_up" && !after.failed { return ("Shown to the team. End your turn now, without repeating it.", false) }
+    let _ = sql"UPDATE calls SET settled = 1 WHERE id = $id".exec()?
+    (after.output.clone(), after.failed)
+}
+
+priv fn answered(id: str, result: str) -> http.Response { http.Response.text(200, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}").with_content_type("application/json") }
+
+priv fn mistaken(id: str, code: i64, why: str) -> http.Response {
+    http.Response.text(200, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(why)}}}").with_content_type("application/json")
+}
+
+/// Answers one message.
+priv fn converse(turn: Turn, body: [u8]) -> http.Response needs { sql.Db, std.sys.Clock, Outside } fails { sql.Error, std.json.Bad } {
+    let top: std.json.Cursor = std.json.Cursor.new(body)
+    let method: str = top.str_or("method", "")?
+    // Notifications need no answer.
+    let .Some(raw_id) = top.opt_field("id")? else { return http.Response.empty(202) }
+    let id: str = std.bytes.to_str(raw_id.raw()?) ?? "null"
+    if method == "initialize" {
+        let version: str = top.field("params")?.str_or("protocolVersion", "2025-06-18")?
+        return answered(id, "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"muster\",\"version\":\"0.1.0\"}}")
+    }
+    if method == "ping" { return answered(id, "{}") }
+    if method == "tools/list" { return answered(id, "{\"tools\":${shared_tools(Outside.offered().len() > 0)}}") }
+    if method != "tools/call" { return mistaken(id, -32601, "Muster does not offer $method.") }
+    let params: std.json.Cursor = top.field("params")?
+    let input: str = if params.opt_field("arguments")? is .Some(a) { std.bytes.to_str(a.raw()?) ?? "{}" } else { "{}" }
+    let (text, failed): (str, bool) = use_shared_tool(turn, params.field("name")?.as_str()?, input)?
+    answered(id, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":$failed}")
+}
+
+priv fn serve_tools(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, Outside } {
+    if !(req.method() is .Post) { return http.Response.wrong_method("POST") }
+    try {
+        let .Some(turn) = turn_of(req.bearer() ?? "")? else { return http.Response.status(401) }
+        converse(turn, req.body_bytes())?
+    } catch {
+        std.json.Bad { .. } => mistaken("null", -32700, "That was not a message this server can read."),
+        e => {
+            log_event("error", "tool call failed", [("error", "$e")])
+            http.Response.status(500)
+        },
+    }
+}
+
+/// The connectors by name, for the part of Muster that only takes requests. Sending is the workers' job.
+pub layer Catalogue(move list: Vec<Connector>): Outside {
+    fn offered() -> Vec<(str, str)> { [(c.name.clone(), c.about.clone()) for c in list] }
+    fn send(name: str, title: str, body: str, once_key: str) -> Dispatch { Dispatch { ok: false, answer: "Nothing is sent from here." } }
+}
+
+/// Answers `/mcp` and leaves everything else to the app it wraps.
+pub layer WithTools: http.App needs { http.App, sql.Db, std.sys.Clock, std.sys.Stdio, Outside } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let ours: bool = (std.bytes.to_str(req.path()) ?? "") == TOOLS_PATH
+        if ours { serve_tools(req) } else { http.App.handle(mut req) }
+    }
+}

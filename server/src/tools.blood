@@ -148,6 +148,7 @@ priv fn run_tool(desk: Desk, call: Call) -> Outcome
             title: title.clone(),
             prompt,
             private: desk.thread.audience == "owner",
+            agent: desk.thread.agent.clone(),
             from_thread: here,
             hops: desk.hops + 1,
         })?

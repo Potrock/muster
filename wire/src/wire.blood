@@ -32,6 +32,8 @@ pub struct Card {
     pub follows: bool,
     pub pinned: bool,
     pub snoozed: bool,
+    /// The id of the [[Agent]] it belongs to.
+    pub agent: str = "",
 }
 
 /// A numbered suggestion at the end of an agent's turn.
@@ -43,12 +45,14 @@ pub struct Step {
     pub recommended: bool,
 }
 
-/// Something an agent wants to do outside Muster, waiting for a yes or a no.
+/// Something an agent wants to do, waiting for a yes or a no.
 @derive(Eq, Show, std.Json)
 pub struct Approval {
     pub id: i64,
     pub title: str,
     pub detail: str,
+    /// Whether the agent wants to do something on its own machine, rather than send something out.
+    pub permission: bool = false,
 }
 
 /// A thread that needs this member, with enough to answer it from the inbox.
@@ -98,6 +102,14 @@ pub struct Schedule {
     pub every_min: i64,
     pub next_ms: i64,
     pub enabled: bool,
+    pub agent: str = "",
+}
+
+/// Someone a thread can be given to.
+@derive(Eq, Show, std.Json)
+pub struct Agent {
+    pub id: str,
+    pub name: str,
 }
 
 /// Everything the app draws, in one answer.
@@ -112,6 +124,8 @@ pub struct Desk {
     pub schedules: Vec<Schedule>,
     /// The open thread. Empty when none was asked for, or it is gone or private.
     pub thread: Vec<Thread>,
+    /// The agents this server has, the usual one first.
+    pub agents: Vec<Agent> = [],
 }
 
 @derive(Eq, Show, std.Json)
@@ -143,6 +157,8 @@ pub struct NewThread {
     pub project: i64,
     pub prompt: str,
     pub private: bool = false,
+    /// The id of an [[Agent]]. The usual one when empty.
+    pub agent: str = "",
 }
 
 /// The answer to anything that makes something new.
@@ -178,6 +194,7 @@ pub struct NewSchedule {
     pub prompt: str,
     pub every_min: i64,
     pub first_ms: i64 = 0,
+    pub agent: str = "",
 }
 
 @derive(Eq, Show, std.Json)

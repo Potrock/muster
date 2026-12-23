@@ -301,17 +301,26 @@ fn step_list(mut v: ui.View<Msg>, l: Look, steps: [muster.wire.Step], w: f32) {
     }
 }
 
-/// A request that will not go out until somebody says so.
+/// What a server calls a request to run a shell command.
+pub const COMMAND: str = "Run a command"
+
+/// Something an agent will not do until somebody says so.
 fn approval_card(mut v: ui.View<Msg>, l: Look, a: muster.wire.Approval, w: f32) {
     let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.amber_wash), border_w: 1.0, border: .Some(l.amber.with_alpha(0.3)), radius: 13.0, corners: .Squircle, pad: ui.Insets.all(16.0) })
     v.col("a${a.id}", ui.Box { w: pt(w), gap: 12.0, style: card }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
-            icon(mut v, "g", .Out, 15.0, l.amber)
-            line(mut v, "t", "Send ${outgoing(a.title)}?", 14.0, SEMIBOLD, l.text, w - 60.0)
+            icon(mut v, "g", if !a.permission { .Out } else if a.title.starts_with(COMMAND) { .Terminal } else { .Compose }, 15.0, l.amber)
+            line(mut v, "t", if a.permission { "${a.title}?" } else { "Send ${outgoing(a.title)}?" }, 14.0, SEMIBOLD, l.text, w - 60.0)
         }
-        plain(mut v, l, "body", a.detail, 13.5, 20.0, l.text, w - 32.0)
+        // All of it, wrapped: nobody should allow what they cannot see.
+        if !a.permission { plain(mut v, l, "body", a.detail, 13.5, 20.0, l.text, w - 32.0) }
+        else if a.detail != a.title {
+            v.col("body", ui.Box { w: pt(w - 32.0), style: v.style(ui.Style { bg: .Some(l.panel), radius: 9.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), pad: ui.Insets.xy(12.0, 9.0) }) }) { mut v =>
+                listing(mut v, l, "t", a.detail, 12.5, l.text, w - 56.0, 0)
+            }
+        }
         v.row("do", ui.Box { gap: 8.0 }) { mut v =>
-            push_button(mut v, l, "yes", "Approve and send", "", .Primary, .Decide(a.id, true))
+            push_button(mut v, l, "yes", if a.permission { "Allow" } else { "Approve and send" }, "", .Primary, .Decide(a.id, true))
             push_button(mut v, l, "no", "Decline", "", .Plain, .Decide(a.id, false))
         }
     }

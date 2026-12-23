@@ -58,6 +58,26 @@ fn desk() -> muster.wire.Desk {
             muster.wire.Schedule { id: 3, title: "Dependency updates", prompt: "Open one pull request per safe update.", project: 1, owner: "Mira Okafor", every_min: 10_080, next_ms: NOW + 3000 * MIN, enabled: false },
         ],
         thread: [],
+        agents: [muster.wire.Agent { id: "muster", name: "Muster" }, muster.wire.Agent { id: "claude", name: "Claude Code" }, muster.wire.Agent { id: "codex", name: "Codex" }, muster.wire.Agent { id: "antigravity", name: "Antigravity" }],
+    }
+}
+
+/// A thread where a coding agent wants to run something.
+fn asking() -> muster.wire.Thread {
+    let asked: str = "python migrate.py --table orders --column currency --default EUR --batch 5000 --dry-run=false && python verify.py --table orders --column currency --report out/currency.csv"
+    muster.wire.Thread {
+        id: 4, turn: 8, steps: [], since_ms: 0, doing: "",
+        approvals: [muster.wire.Approval { id: 7, title: "Run a command", detail: asked.clone(), permission: true }],
+        entries: [
+            event(31, "message", "Mira Okafor", "Give every order a currency, and make it required.", "", 0, 6),
+            event(32, "reply", "Agent", "Two places create orders without one. I’ll fix those first, then fill in the old rows.", "", 0, 5),
+            event(33, "request", "Agent", "Run a command", "rg -n \"Order\\(\" src", 1, 5),
+            event(34, "approved", "Mira Okafor", "Run a command", "rg -n \"Order\\(\" src", 1, 5),
+            event(35, "command", "Agent", "rg -n \"Order\\(\" src", "src/checkout.py:88:    order = Order(cart.id, total)\nsrc/import.py:41:    yield Order(row.id, row.total)", 0, 5),
+            event(36, "edit", "Agent", "Edit src/checkout.py", "-     order = Order(cart.id, total)\n+     order = Order(cart.id, total, currency=cart.currency)", 0, 4),
+            event(37, "declined", "Mira Okafor", "Open https://example.com/iso-4217", "https://example.com/iso-4217", 1, 3),
+            event(38, "request", "Agent", "Run a command", asked, 1, 1),
+        ],
     }
 }
 
@@ -99,10 +119,15 @@ fn scene(name: str, dark: bool) -> muster.app.State {
     if name == "thread" || name == "unfolded" { s.page = .Thread; s.open = 1; s.thread = .Some(talk()) }
     if name == "unfolded" { s.unfolded = [5] }
     if name == "working" { s.page = .Thread; s.open = 4; s.writing_to = 4; s.thread = .Some(working()) }
+    if name == "asking" {
+        s.page = .Thread; s.open = 4; s.writing_to = 4; s.thread = .Some(asking())
+        for i in 0..s.desk.cards.len() { if s.desk.cards[i].id == 4 { s.desk.cards[i].status = "waiting"; s.desk.cards[i].agent = "codex"; s.desk.cards[i].title = "Require a currency on every order" } }
+    }
     if name == "new" {
         s.page = .New
         s.draft = muster.app.Draft.new("Compare what customers search for with what we stock, and list the twenty biggest gaps.\n\nUse the last 90 days, and leave out anything we already have on order.")
         s.draft.focused = true
+        s.agent = "claude"
     }
     if name == "search" {
         s.page = .Search; s.find = "index"; s.found_for = "index"
@@ -121,7 +146,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let folder: str = std.sys.Env.arg(0) ?? "."
         let only: str = std.sys.Env.arg(1) ?? ""
-        for name in ["inbox", "approval", "thread", "unfolded", "working", "new", "search", "schedules", "clear", "sign-in"] {
+        for name in ["inbox", "approval", "thread", "unfolded", "working", "asking", "new", "search", "schedules", "clear", "sign-in"] {
             if only.len() > 0 && only != name { continue }
             for dark in [false, true] { shoot(scene(name, dark), "$folder/$name-${if dark { "dark" } else { "light" }}.png") }
         }

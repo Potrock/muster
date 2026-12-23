@@ -24,7 +24,7 @@ fn refusal(e: http.ClientError) -> (u16, str) {
 }
 
 test "a thread opened over the API shows up on its owner's desk with everything in it" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front, muster.wire.Api.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front([muster.built_in()]), muster.wire.Api.App, http.Call.Loopback } {
         let c: Crew = crew()?
         let ana: str = pass_for("ana")?
         let made: muster.wire.Made = api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Tidy the footer" })?
@@ -43,7 +43,7 @@ test "a thread opened over the API shows up on its owner's desk with everything 
 }
 
 test "a private thread is missing for everyone else, in every call" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front, muster.wire.Api.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front([muster.built_in()]), muster.wire.Api.App, http.Call.Loopback } {
         let c: Crew = crew()?
         let ana: str = pass_for("ana")?
         let ben: str = pass_for("ben")?
@@ -60,7 +60,7 @@ test "a private thread is missing for everyone else, in every call" {
 }
 
 test "calls without a good session are turned away, and signing out ends one" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front, muster.wire.Api.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front([muster.built_in()]), muster.wire.Api.App, http.Call.Loopback } {
         let _ = crew()?
         let ana: str = pass_for("ana")?
         let wrong: u16 = try { let _ = api().sign_in(muster.wire.SignIn { key: "nope" })?; 200 } catch { e => refusal(e).0 }
@@ -76,7 +76,7 @@ test "calls without a good session are turned away, and signing out ends one" {
 }
 
 test "a refusal says why in words the app can show" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front, muster.wire.Api.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front([muster.built_in()]), muster.wire.Api.App, http.Call.Loopback } {
         let c: Crew = crew()?
         let ana: str = pass_for("ana")?
         let (code, why): (u16, str) = try { let _ = api().add_project(ana, muster.wire.NewProject { slug: "Not Good", name: "x" })?; (200, "") } catch { e => refusal(e) }

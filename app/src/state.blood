@@ -35,6 +35,7 @@ pub enum Msg {
     Unfold(i64),
     ChooseProject(i64),
     Private(bool),
+    ChooseAgent(str),
     Every(i64),
     ScheduleForm(bool),
     MarkSchedule(i64, str),
@@ -72,6 +73,8 @@ pub struct State {
     pub to_agent: bool = true,
     pub into: i64 = 0,
     pub private: bool = false,
+    /// Who new threads and schedules go to. The server's usual agent when empty.
+    pub agent: str = "",
     pub snoozing: i64 = 0,
     pub address: str = "",
     pub key: str = "",
@@ -180,6 +183,12 @@ priv fn State.turn_to(mut s: State, page: Page) {
     s.page = page
 }
 
+/// What the agent with this id is called, or nothing when the server does not have it.
+pub fn State.agent_name(s: State, id: str) -> str {
+    for a in s.desk.agents { if a.id == id { return a.name.clone() } }
+    ""
+}
+
 priv fn State.do(mut s: State, move deed: Deed) { s.jobs.push(.Do { deed: move deed }) }
 
 priv fn State.open_thread(mut s: State, thread: i64) {
@@ -240,10 +249,10 @@ priv fn State.send(mut s: State) {
     if body.len() == 0 { return }
     if s.page == .New {
         if s.into == 0 { s.notice = "Choose a project first."; return }
-        s.do(.Open { ask: muster.wire.NewThread { project: s.into, prompt: body, private: s.private } })
+        s.do(.Open { ask: muster.wire.NewThread { project: s.into, prompt: body, private: s.private, agent: s.agent.clone() } })
     } else if s.page == .Schedules {
         if s.into == 0 { s.notice = "Choose a project first."; return }
-        s.do(.AddSchedule { ask: muster.wire.NewSchedule { project: s.into, title: if s.title.trim().len() > 0 { s.title.trim().clone() } else { clip_words(body, 48) }, prompt: body, every_min: s.every } })
+        s.do(.AddSchedule { ask: muster.wire.NewSchedule { project: s.into, title: if s.title.trim().len() > 0 { s.title.trim().clone() } else { clip_words(body, 48) }, prompt: body, every_min: s.every, agent: s.agent.clone() } })
         s.schedule_form = false
         s.draft.focused = false
         s.title = ""
@@ -310,6 +319,8 @@ priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
             s.desk = desk
             s.order = [c.id for c in s.queue()]
             if s.into == 0 && s.desk.projects.len() > 0 { s.into = s.desk.projects[0].id }
+            // The one chosen may have been taken off the server since.
+            if s.agent.len() > 0 && s.agent_name(s.agent).len() == 0 { s.agent = "" }
             s.settle_pick(before)
             // The composer can only take the keyboard once it has been drawn.
             if s.keep_typing && s.card(s.open) is .Some(_) { s.keep_typing = false; cmds.after(std.time.millis(20), .Focus) }
@@ -391,8 +402,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .ToAgent(yes) => { s.to_agent = yes; cmds.focus(composer_id(s.page)) },
         .Unfold(entry) => if s.unfolded.contains(entry) { s.unfolded.retain { e => e != entry } } else { s.unfolded.push(entry) },
-        .ChooseProject(project) => s.into = project,
+        .ChooseProject(project) => { s.into = project; cmds.focus(composer_id(s.page)) },
         .Private(yes) => s.private = yes,
+        .ChooseAgent(agent) => { s.agent = agent; cmds.focus(composer_id(s.page)) },
         .Every(minutes) => s.every = minutes,
         .ScheduleForm(yes) => { s.schedule_form = yes; s.draft.focused = false; s.write_to(if yes { -1 } else { 0 }); if yes { cmds.focus(composer_id(.Schedules)) } },
         .MarkSchedule(schedule, mark) => s.do(.MarkSchedule { schedule, mark }),
@@ -414,6 +426,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.found_for = ""
             s.project = 0
             s.into = 0
+            s.agent = ""
         },
         .Window(info) => {
             if info.focused && !s.active { s.jobs.push(.Appearance) }

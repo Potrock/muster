@@ -1,0 +1,694 @@
+/// The coding agents people already have: Claude Code, Codex and Antigravity. Each runs as its own
+/// command-line program, with its own sign-in, and talks in lines of JSON. This file knows those
+/// languages and nothing else: lines come in as [[Word]]s, and replies go out through [[Talk.out]].
+namespace muster
+
+/// What a command-line agent speaks.
+@derive(Copy, Eq, Show)
+pub enum Tongue {
+    /// Claude Code's streaming JSON.
+    Claude,
+    /// The Codex app server.
+    Codex,
+    /// The Agent Client Protocol, which Antigravity speaks.
+    Acp,
+}
+
+/// Someone a thread can be given to.
+@derive(Eq, Show)
+pub struct Agent {
+    /// What threads store: `muster`, `claude`, `codex` or `antigravity`.
+    pub id: str,
+    pub name: str,
+    /// The program to run, or empty for the agent built into Muster.
+    pub program: str = "",
+    pub tongue: Tongue = .Claude,
+    /// What to type on the server's machine to sign in.
+    pub sign_in: str = "",
+}
+
+/// The agent that needs no program of its own.
+pub fn built_in() -> Agent { Agent { id: "muster", name: "Muster" } }
+
+/// The command-line agents Muster can drive.
+pub fn known_agents() -> Vec<Agent> {
+    [
+        Agent { id: "claude", name: "Claude Code", program: "claude", tongue: .Claude, sign_in: "claude auth login" },
+        Agent { id: "codex", name: "Codex", program: "codex", tongue: .Codex, sign_in: "codex login" },
+        Agent { id: "antigravity", name: "Antigravity", program: "agy", tongue: .Acp, sign_in: "agy acp --login" },
+    ]
+}
+
+/// How much a command-line agent may do before it has to ask.
+@derive(Copy, Eq, Show)
+pub enum Access {
+    /// Commands and edits wait for a person, apart from what the agent's own settings allow.
+    Ask,
+    /// Edits in the thread's folder go ahead; the rest asks.
+    Edits,
+    /// Nothing asks.
+    Full,
+}
+
+/// What a conversation starts from.
+pub struct Start {
+    pub tongue: Tongue,
+    pub folder: str,
+    pub rules: str,
+    pub prompt: str,
+    /// The conversation to go on with, or empty for a new one.
+    pub session: str = "",
+    pub access: Access = .Ask,
+    /// Where Muster's own tools answer, and the key they want.
+    pub tools_url: str = "",
+    pub tools_key: str = "",
+}
+
+/// Something the agent will not do without a yes.
+@derive(Eq, Show)
+pub struct Question {
+    /// The id to answer to, as JSON.
+    pub key: str,
+    pub title: str,
+    pub detail: str,
+}
+
+/// What one line meant.
+@derive(Eq, Show)
+pub enum Word {
+    /// The agent has the prompt, and this is the id to resume by.
+    Began { session: str },
+    Said { text: str },
+    Doing { what: str },
+    Ran { command: str, output: str, exit: i64 },
+    Changed { what: str, diff: str },
+    Did { what: str },
+    Asks { question: Question },
+    /// It has read the oldest message sent with [[Talk.steer]].
+    Took,
+    /// The turn is over. `trouble` is empty when it ended as it should.
+    Ended { trouble: str },
+}
+
+/// A tool call under way.
+priv struct Errand {
+    key: str,
+    tool: str,
+    title: str,
+    detail: str,
+}
+
+/// A question nobody has answered yet.
+priv struct Pending {
+    key: str,
+    /// The whole reply for each answer, as JSON.
+    yes: str,
+    no: str,
+    /// The command or change it is about.
+    about: str,
+}
+
+/// A shell command can carry any title, so one with a command in it is never Muster's own.
+priv fn Errand.is_ours(e: Errand) -> bool { e.tool != "execute" && is_ours(e.title) }
+
+/// One conversation with a command-line agent.
+pub struct Talk {
+    pub start: Start,
+    /// Lines to send, in order.
+    pub out: Vec<str> = [],
+    priv session: str = "",
+    /// Codex's id for the turn under way.
+    priv turn: str = "",
+    priv began: bool = false,
+    /// Set once the prompt itself has gone out.
+    priv prompted: bool = false,
+    priv tried_sign_in: bool = false,
+    priv errands: Vec<Errand> = [],
+    priv open: Vec<Pending> = [],
+    /// What people said yes to, and what they said no to.
+    priv allowed: Vec<str> = [],
+    priv refused: Vec<str> = [],
+    /// Messages sent mid-turn that the agent has not read yet.
+    priv unread: i64 = 0,
+    /// Text that is still arriving.
+    priv partial: str = "",
+}
+
+priv fn q(s: str) -> str { std.json.encode(s) }
+
+/// Environment variable that carries the key for Muster's tools, so it is never on a command line.
+pub const TOOLS_KEY: str = "MUSTER_TOOLS_KEY"
+const CLAUDE_HEADERS: str = r#"{"Authorization":"Bearer ${MUSTER_TOOLS_KEY}"}"#
+
+/// The arguments the agent's program is started with.
+pub fn Start.args(s: Start) -> Vec<str> {
+    match s.tongue {
+        .Codex => ["app-server"],
+        .Acp => ["acp"],
+        .Claude => {
+            let mode: str = match s.access { .Ask => "default", .Edits => "acceptEdits", .Full => "bypassPermissions" }
+            let args: Vec<str> = [
+                "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--replay-user-messages",
+                "--permission-prompt-tool", "stdio", "--permission-mode", mode, "--append-system-prompt", s.rules.clone(),
+                // Questions go to people as next steps, and a turn is the wrong place to wait for a clock.
+                "--disallowedTools", "AskUserQuestion,EnterPlanMode,ExitPlanMode,ScheduleWakeup,CronCreate",
+                "--allowedTools", "mcp__muster",
+                "--mcp-config", "{\"mcpServers\":{\"muster\":{\"type\":\"http\",\"url\":${q(s.tools_url)},\"headers\":$CLAUDE_HEADERS}}}",
+            ]
+            if s.session.len() > 0 { args.push("--resume"); args.push(s.session.clone()) }
+            args
+        },
+    }
+}
+
+pub fn Talk.new(move start: Start) -> Talk {
+    let tongue: Tongue = start.tongue
+    let t: Talk = Talk { start: move start }
+    match tongue {
+        .Claude => { let words: str = t.start.prompt.clone(); t.claude_say(words) },
+        .Codex => {
+            t.request(1, "initialize", "{\"clientInfo\":{\"name\":\"muster\",\"title\":\"Muster\",\"version\":\"0.1.0\"}}")
+            t.out.push("{\"method\":\"initialized\"}")
+            t.request(10, "account/read", "{\"refreshToken\":false}")
+        },
+        .Acp => t.request(1, "initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"muster\",\"title\":\"Muster\",\"version\":\"0.1.0\"}}"),
+    }
+    t
+}
+
+priv fn Talk.request(mut t: Talk, id: i64, method: str, params: str) {
+    let version: str = if t.start.tongue is .Acp { "\"jsonrpc\":\"2.0\"," } else { "" }
+    t.out.push("{$version\"id\":$id,\"method\":${q(method)},\"params\":$params}")
+}
+
+priv fn Talk.respond(mut t: Talk, id: str, result: str) {
+    let version: str = if t.start.tongue is .Acp { "\"jsonrpc\":\"2.0\"," } else { "" }
+    t.out.push("{$version\"id\":$id,\"result\":$result}")
+}
+
+/// Answers a request this side does not offer.
+priv fn Talk.unknown(mut t: Talk, id: str) {
+    let version: str = if t.start.tongue is .Acp { "\"jsonrpc\":\"2.0\"," } else { "" }
+    t.out.push("{$version\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Not supported here\"}}")
+}
+
+priv fn Talk.claude_say(mut t: Talk, words: str) {
+    t.out.push("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${q(words)}}]},\"parent_tool_use_id\":null,\"session_id\":\"\"}")
+}
+
+/// Passes on something said while the agent works. False when it cannot listen right now; the words
+/// then wait for the next turn.
+pub fn Talk.steer(mut t: Talk, words: str) -> bool {
+    if !t.began { return false }
+    match t.start.tongue {
+        .Claude => t.claude_say(words),
+        .Codex => {
+            if t.turn.len() == 0 { return false }
+            let (session, turn): (str, str) = (q(t.session), q(t.turn))
+            t.request(20, "turn/steer", "{\"threadId\":$session,\"expectedTurnId\":$turn,\"input\":[{\"type\":\"text\",\"text\":${q(words)}}]}")
+        },
+        .Acp => return false,
+    }
+    t.unread += 1
+    true
+}
+
+/// Asks the agent to stop what it is doing. It answers with [[Word.Ended]].
+pub fn Talk.stop(mut t: Talk) {
+    let (session, turn): (str, str) = (q(t.session), q(t.turn))
+    t.unread = 0
+    match t.start.tongue {
+        .Claude => t.out.push("{\"type\":\"control_request\",\"request_id\":\"stop\",\"request\":{\"subtype\":\"interrupt\"}}"),
+        .Codex => t.request(30, "turn/interrupt", "{\"threadId\":$session,\"turnId\":$turn}"),
+        .Acp => t.out.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":$session}}"),
+    }
+}
+
+/// Answers a [[Question]]. `why` is what the person said when declining.
+pub fn Talk.answer(mut t: Talk, key: str, yes: bool, why: str) {
+    let at: u64 = 0
+    while at < t.open.len() && t.open[at].key != key { at += 1 }
+    let .Some(o) = (try t.open.remove(at)).ok() else { return }
+    if yes { t.allowed.push(o.about.clone()) } else { t.refused.push(o.about.clone()) }
+    let reply: str = if yes { o.yes.clone() } else { o.no.clone() }
+    if t.start.tongue is .Claude {
+        if !yes { reply = "{\"behavior\":\"deny\",\"message\":${q(why)}}" }
+        t.out.push("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":$key,\"response\":$reply}}")
+    } else { t.respond(key, reply) }
+}
+
+/// Antigravity prints this and waits for someone at a browser, which a server does not have.
+const SIGN_IN_LINK: str = "Open the following link to authenticate"
+
+/// What a line from the agent means. Lines that are not JSON, or that Muster has no use for, mean
+/// nothing: these programs add new messages all the time.
+pub fn Talk.hear(mut t: Talk, line: str) -> Vec<Word> {
+    let words: Vec<Word> = []
+    if t.start.tongue is .Acp && line.starts_with(SIGN_IN_LINK) { words.push(.Ended { trouble: "It is not signed in." }) }
+    if !line.trim().starts_with("{") { return words }
+    try {
+        let top: std.json.Cursor = std.json.Cursor.new(line)
+        match t.start.tongue {
+            .Claude => t.hear_claude(top, mut words)?,
+            .Codex => t.hear_codex(top, mut words)?,
+            .Acp => t.hear_acp(top, mut words)?,
+        }
+    } catch { std.json.Bad { .. } => {} }
+    words
+}
+
+priv fn Talk.begin(mut t: Talk, mut words: Vec<Word>) {
+    if t.began { return }
+    t.began = true
+    words.push(.Began { session: t.session.clone() })
+}
+
+priv fn Talk.errand(t: Talk, key: str) -> Option<Errand> {
+    for e in t.errands { if e.key == key { return .Some(Errand { key: e.key.clone(), tool: e.tool.clone(), title: e.title.clone(), detail: e.detail.clone() }) } }
+    .None
+}
+
+/// Whether people said no to this. The log has their answer, so what comes of it needs no line of its own.
+priv fn Talk.was_refused(t: Talk, about: str) -> bool { t.refused.any({ a => a == about }) }
+
+/// The text `c` holds as JSON.
+priv fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.bytes.to_str(c.raw()?) ?? "null" }
+
+/// `path` as seen from the thread's folder.
+priv fn Talk.near(t: Talk, path: str) -> str {
+    let root: str = "${t.start.folder}/"
+    if path.starts_with(root) { path[root.len()..].clone() } else { path.clone() }
+}
+
+/// `text` with `mark` in front of every line.
+priv fn marked(text: str, mark: str) -> str {
+    if text.len() == 0 { return "" }
+    let out: str = ""
+    let body: str = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+    for l in body.split("\n") { out.push("$mark$l\n") }
+    out
+}
+
+/// Whether a tool belongs to Muster. Those write their own events and ask for themselves, so the name
+/// has to match exactly: a command that merely mentions Muster is still a command.
+pub fn is_ours(tool: str) -> bool {
+    let name: str = tool.trim().clone()
+    for lead in ["Running ", "Run "] { if name.starts_with(lead) { name = name[lead.len()..].clone() } }
+    if name.ends_with("?") { name = name[0..name.len() - 1].clone() }
+    for lead in ["mcp__muster__", "mcp_muster_", "muster_", "muster/", "muster: "] {
+        if name.starts_with(lead) { return SHARED_TOOLS.any({ t => t == name[lead.len()..] }) }
+    }
+    false
+}
+
+// ---- Claude Code ----
+
+/// What a Claude Code tool call does, as a title and the detail a person needs to judge it.
+priv fn Talk.claude_errand(t: Talk, tool: str, input: std.json.Cursor) -> (str, str) fails { std.json.Bad } {
+    if tool == "Bash" { return ("Run a command", input.str_or("command", "")?) }
+    if tool == "Write" { return ("Write ${t.near(input.str_or("file_path", "a file")?)}", marked(input.str_or("content", "")?, "+ ")) }
+    if tool == "Edit" {
+        return ("Edit ${t.near(input.str_or("file_path", "a file")?)}", "${marked(input.str_or("old_string", "")?, "- ")}${marked(input.str_or("new_string", "")?, "+ ")}")
+    }
+    if tool == "NotebookEdit" { return ("Edit ${t.near(input.str_or("notebook_path", "a notebook")?)}", marked(input.str_or("new_source", "")?, "+ ")) }
+    if tool == "Read" { return ("Read ${t.near(input.str_or("file_path", "a file")?)}", "") }
+    if tool == "Grep" || tool == "Glob" { return ("Looked for ${one_line(input.str_or("pattern", "files")?, 80)}", "") }
+    if tool == "WebFetch" { return ("Open ${one_line(input.str_or("url", "a page")?, 200)}", "") }
+    if tool == "WebSearch" { return ("Search the web for ${one_line(input.str_or("query", "")?, 120)}", "") }
+    if tool == "Task" || tool == "Agent" { return ("Hand off: ${one_line(input.str_or("description", "a task")?, 120)}", "") }
+    ("Use $tool", raw_text(input)?)
+}
+
+/// The text of a tool's answer, which is a string or a list of blocks.
+priv fn block_text(content: std.json.Cursor) -> str fails { std.json.Bad } {
+    if content.kind()? is .Str { return content.as_str()? }
+    let out: str = ""
+    let list: std.json.Cursor = content.clone()
+    if list.kind()? is .Array { while list.next_elem()? is .Some(b) { out.push(b.str_or("text", "")?) } }
+    out
+}
+
+/// `Exit code 2` at the start of a failed command's output, as a number.
+priv fn exit_of(output: str, failed: bool) -> i64 {
+    if !failed { return 0 }
+    if !output.starts_with("Exit code ") { return -1 }
+    let digits: str = ""
+    for i in 10..output.len() { if output.byte(i) < '0' || output.byte(i) > '9' { break }; digits.push(output[i..i + 1]) }
+    let code: u64 = std.num.parse_u64(digits) catch { _ => 1 }
+    code.to_i64()
+}
+
+priv fn Talk.hear_claude(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>) fails { std.json.Bad } {
+    let kind: str = top.str_or("type", "")?
+    if kind == "system" && top.str_or("subtype", "")? == "init" {
+        t.session = top.str_or("session_id", "")?
+        t.begin(mut words)
+    } else if kind == "system" && top.str_or("subtype", "")? == "api_retry" {
+        // It would go on for minutes. A login that only needed renewing works by the third try.
+        let refused: bool = top.str_or("error", "")? == "authentication_failed"
+        if refused && top.i64_or("attempt", 0)? >= 3 { words.push(.Ended { trouble: "Its login was refused." }) } else { words.push(.Doing { what: "Trying to reach the model again" }) }
+    } else if kind == "control_request" {
+        let id: str = raw_text(top.field("request_id")?)?
+        let ask: std.json.Cursor = top.field("request")?
+        if ask.str_or("subtype", "")? != "can_use_tool" {
+            t.out.push("{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":$id,\"error\":\"Not supported here\"}}")
+            return
+        }
+        let input: std.json.Cursor = ask.field("input")?
+        let (title, detail): (str, str) = t.claude_errand(ask.str_or("tool_name", "a tool")?, input)?
+        t.open.push(Pending { key: id.clone(), yes: "{\"behavior\":\"allow\",\"updatedInput\":${raw_text(input)?}}", no: "", about: detail.clone() })
+        words.push(.Asks { question: Question { key: id, title, detail } })
+    } else if kind == "assistant" || kind == "user" {
+        // What a helper agent does inside a tool call is that call's business.
+        if top.opt_str("parent_tool_use_id")? is .Some(_) { return }
+        if kind == "user" && top.bool_or("isReplay", false)? {
+            if t.unread > 0 && t.prompted { t.unread -= 1; words.push(.Took) }
+            t.prompted = true
+            return
+        }
+        let content: std.json.Cursor = top.field("message")?.field("content")?
+        if !(content.kind()? is .Array) { return }
+        while content.next_elem()? is .Some(b) {
+            let what: str = b.str_or("type", "")?
+            if what == "text" && kind == "assistant" { words.push(.Said { text: b.str_or("text", "")? }) }
+            else if what == "tool_use" {
+                let tool: str = b.str_or("name", "")?
+                let (title, detail): (str, str) = t.claude_errand(tool, b.field("input")?)?
+                words.push(.Doing { what: if is_ours(tool) { "" } else if tool == "Bash" { one_line(detail, 200) } else { title.clone() } })
+                t.errands.push(Errand { key: b.str_or("id", "")?, tool, title, detail })
+            } else if what == "tool_result" {
+                let .Some(e) = t.errand(b.str_or("tool_use_id", "")?) else { continue }
+                let failed: bool = b.bool_or("is_error", false)?
+                let output: str = if b.opt_field("content")? is .Some(c) { block_text(c)? } else { "" }
+                t.errands.retain { o => o.key != e.key }
+                words.push(.Doing { what: "" })
+                if is_ours(e.tool) || (failed && t.was_refused(e.detail)) { continue }
+                if output == "(Bash completed with no output)" { output = "" }
+                if e.tool == "Bash" { words.push(.Ran { command: e.detail.clone(), output: output.clone(), exit: exit_of(output, failed) }) }
+                else if failed { words.push(.Did { what: "${e.title}: ${one_line(output, 200)}" }) }
+                else if e.tool == "Write" || e.tool == "Edit" || e.tool == "NotebookEdit" { words.push(.Changed { what: e.title.clone(), diff: e.detail.clone() }) }
+                else { words.push(.Did { what: e.title.clone() }) }
+            }
+        }
+    } else if kind == "result" {
+        // A message it has not read yet starts another round right after this one.
+        if t.unread > 0 { return }
+        let bad: bool = top.bool_or("is_error", false)? || top.str_or("subtype", "")? != "success"
+        let why: str = top.str_or("result", "")?
+        if bad && why.len() == 0 && top.opt_field("errors")? is .Some(list) {
+            while list.next_elem()? is .Some(e) { why = e.as_str()? }
+        }
+        words.push(.Ended { trouble: if !bad { "" } else if why.len() == 0 { "It stopped without saying why." } else { why } })
+    }
+}
+
+// ---- Codex ----
+
+priv fn Talk.codex_open(mut t: Talk) {
+    let (policy, sandbox): (str, str) = match t.start.access {
+        // Everything but plain reading is asked about. What gets a yes has to be able to write.
+        .Ask => ("untrusted", "workspace-write"),
+        .Edits => ("on-request", "workspace-write"),
+        .Full => ("never", "danger-full-access"),
+    }
+    let tools: str = "{\"mcp_servers\":{\"muster\":{\"url\":${q(t.start.tools_url)},\"bearer_token_env_var\":${q(TOOLS_KEY)},\"default_tools_approval_mode\":\"approve\"}}}"
+    let common: str = "\"cwd\":${q(t.start.folder)},\"approvalPolicy\":\"$policy\",\"sandbox\":\"$sandbox\",\"developerInstructions\":${q(t.start.rules)},\"config\":$tools"
+    let session: str = t.start.session.clone()
+    if session.len() == 0 { t.request(2, "thread/start", "{$common}") }
+    else { t.request(2, "thread/resume", "{\"threadId\":${q(session)},\"excludeTurns\":true,$common}") }
+}
+
+/// The command as the agent wrote it, without the shell Codex wraps around it.
+priv fn codex_command(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    let whole: str = item.str_or("command", "")?
+    if item.opt_field("commandActions")? is .Some(list) {
+        let parts: Vec<str> = []
+        while list.next_elem()? is .Some(a) { parts.push(a.str_or("command", "")?) }
+        if parts.len() == 1 && parts[0].len() > 0 { return parts[0].clone() }
+    }
+    whole
+}
+
+/// The files a change touches, and the change itself.
+priv fn Talk.codex_changes(t: Talk, item: std.json.Cursor) -> (str, str) fails { std.json.Bad } {
+    let names: Vec<str> = []
+    let diff: str = ""
+    let verb: str = "Edit"
+    if item.opt_field("changes")? is .Some(list) {
+        while list.next_elem()? is .Some(c) {
+            let name: str = t.near(c.str_or("path", "a file")?)
+            let kind: str = if c.opt_field("kind")? is .Some(k) { k.str_or("type", "")? } else { "" }
+            let body: str = c.str_or("diff", "")?
+            if names.len() == 0 { verb = if kind == "add" { "Write" } else if kind == "delete" { "Delete" } else { "Edit" } }
+            diff.push("$name\n")
+            diff.push(if kind == "add" { marked(body, "+ ") } else if kind == "delete" { marked(body, "- ") } else { body.clone() })
+            names.push(name)
+        }
+    }
+    let title: str = if names.len() == 0 { "Edit files" } else if names.len() == 1 { "$verb ${names[0]}" } else { "Edit ${names.len()} files" }
+    (title, diff)
+}
+
+/// The message inside an error, wherever this program put it.
+priv fn error_text(e: std.json.Cursor) -> str fails { std.json.Bad } {
+    let text: str = e.str_or("message", "")?
+    if text.len() == 0 { "It stopped without saying why." } else { text }
+}
+
+priv fn Talk.hear_codex(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>) fails { std.json.Bad } {
+    let method: str = top.str_or("method", "")?
+    let id: Option<std.json.Cursor> = top.opt_field("id")?
+    if method.len() == 0 {
+        let .Some(n) = id else { return }
+        let number: i64 = n.as_i64()?
+        if top.opt_field("error")? is .Some(e) {
+            // A message or a stop that came too late is not the end of anything.
+            if number == 20 { if t.unread > 0 { t.unread -= 1 } }
+            else if number < 20 { words.push(.Ended { trouble: error_text(e)? }) }
+            return
+        }
+        let result: std.json.Cursor = top.field("result")?
+        if number == 10 {
+            // Without this, a program that is not signed in keeps trying for minutes.
+            let account: bool = if result.opt_field("account")? is .Some(a) { !(a.kind()? is .Null) } else { false }
+            if !account && result.bool_or("requiresOpenaiAuth", false)? { words.push(.Ended { trouble: "It is not signed in." }) } else { t.codex_open() }
+        } else if number == 2 {
+            t.session = result.field("thread")?.field("id")?.as_str()?
+            t.request(3, "turn/start", "{\"threadId\":${q(t.session)},\"input\":[{\"type\":\"text\",\"text\":${q(t.start.prompt)}}]}")
+        } else if number == 3 { t.turn = result.field("turn")?.field("id")?.as_str()? }
+        else if number == 20 && t.unread > 0 { t.unread -= 1; words.push(.Took) }
+        return
+    }
+    let p: std.json.Cursor = top.field("params")?
+    if id is .Some(n) { t.codex_asked(raw_text(n)?, method, p, mut words)?; return }
+    // Helper agents have threads of their own.
+    if t.session.len() == 0 || p.str_or("threadId", "")? != t.session { return }
+    if method == "error" && p.bool_or("willRetry", false)? { words.push(.Doing { what: "Trying to reach the model again" }) }
+    else if method == "turn/started" { t.turn = p.field("turn")?.field("id")?.as_str()?; t.begin(mut words) }
+    else if method == "item/started" || method == "item/completed" {
+        let over: bool = method == "item/completed"
+        let item: std.json.Cursor = p.field("item")?
+        let kind: str = item.str_or("type", "")?
+        if kind == "agentMessage" { if over { words.push(.Said { text: item.str_or("text", "")? }) } }
+        else if kind == "commandExecution" {
+            let command: str = codex_command(item)?
+            if !over { words.push(.Doing { what: one_line(command, 200) }); return }
+            words.push(.Doing { what: "" })
+            if item.str_or("status", "")? == "declined" { return }
+            words.push(.Ran { command, output: item.opt_str("aggregatedOutput")? ?? "", exit: item.opt_i64("exitCode")? ?? -1 })
+        } else if kind == "fileChange" {
+            let key: str = item.str_or("id", "")?
+            let (title, detail): (str, str) = t.codex_changes(item)?
+            if !over { words.push(.Doing { what: title.clone() }); t.errands.push(Errand { key, tool: kind, title, detail }); return }
+            t.errands.retain { o => o.key != key }
+            words.push(.Doing { what: "" })
+            if item.str_or("status", "")? == "declined" { return }
+            if item.str_or("status", "")? == "completed" { words.push(.Changed { what: title, diff: detail }) } else { words.push(.Did { what: "$title: not applied" }) }
+        } else if kind == "mcpToolCall" && over && item.str_or("server", "")? != "muster" { words.push(.Did { what: "Used ${item.str_or("tool", "a tool")?} from ${item.str_or("server", "a server")?}" }) }
+        else if kind == "webSearch" && over { words.push(.Did { what: "Searched the web for ${one_line(item.str_or("query", "")?, 120)}" }) }
+    } else if method == "turn/completed" {
+        let turn: std.json.Cursor = p.field("turn")?
+        let bad: bool = turn.str_or("status", "")? == "failed"
+        words.push(.Ended { trouble: if !bad { "" } else if turn.opt_field("error")? is .Some(e) { error_text(e)? } else { "It stopped without saying why." } })
+    }
+}
+
+priv fn Talk.codex_asked(mut t: Talk, id: str, method: str, p: std.json.Cursor, mut words: Vec<Word>) fails { std.json.Bad } {
+    let yes: str = "{\"decision\":\"accept\"}"
+    let no: str = "{\"decision\":\"decline\"}"
+    if method == "item/commandExecution/requestApproval" {
+        let reason: str = p.opt_str("reason")? ?? ""
+        let outside: bool = p.str_or("approvalId", "")?.starts_with("sandbox-retry")
+        let command: str = codex_command(p)?
+        let detail: str = command.clone()
+        if reason.len() > 0 && !outside { detail.push("\n\n$reason") }
+        // Yes to a command is yes to it working, so the sandbox getting in the way is not asked about again.
+        if outside && t.allowed.any({ c => c == command }) { t.respond(id, yes); return }
+        t.open.push(Pending { key: id.clone(), yes, no, about: command.clone() })
+        words.push(.Asks { question: Question { key: id.clone(), title: if outside { "Run a command outside its sandbox" } else { "Run a command" }, detail } })
+    } else if method == "item/fileChange/requestApproval" {
+        let e: Errand = t.errand(p.str_or("itemId", "")?) ?? Errand { key: "", tool: "", title: "Edit files", detail: p.opt_str("reason")? ?? "" }
+        t.open.push(Pending { key: id.clone(), yes, no, about: e.detail.clone() })
+        words.push(.Asks { question: Question { key: id.clone(), title: e.title.clone(), detail: e.detail.clone() } })
+    } else if method == "item/permissions/requestApproval" {
+        let wanted: str = raw_text(p.field("permissions")?)?
+        t.open.push(Pending { key: id.clone(), yes: "{\"permissions\":$wanted,\"scope\":\"turn\"}", no: "{\"permissions\":{},\"scope\":\"turn\"}", about: wanted.clone() })
+        words.push(.Asks { question: Question { key: id.clone(), title: "Reach more than its folder", detail: p.opt_str("reason")? ?? wanted } })
+    } else if method == "mcpServer/elicitation/request" { t.respond(id, "{\"action\":\"decline\"}") }
+    else if method == "item/tool/requestUserInput" { t.respond(id, "{\"answers\":{}}") }
+    else { t.unknown(id) }
+}
+
+// ---- the Agent Client Protocol ----
+
+priv fn Talk.acp_open(mut t: Talk, method: str) {
+    let servers: str = "[{\"type\":\"http\",\"name\":\"muster\",\"url\":${q(t.start.tools_url)},\"headers\":[{\"name\":\"Authorization\",\"value\":${q("Bearer ${t.start.tools_key}")}}]}]"
+    let which: str = if method == "session/new" { "" } else { "\"sessionId\":${q(t.start.session)}," }
+    t.request(2, method, "{$which\"cwd\":${q(t.start.folder)},\"mcpServers\":$servers,\"_meta\":{\"antigravity\":{\"eagerMcpServers\":[\"muster\"]}}}")
+}
+
+/// Ends the paragraph that was arriving.
+priv fn Talk.settle_text(mut t: Talk, mut words: Vec<Word>) {
+    if t.partial.trim().len() > 0 { words.push(.Said { text: t.partial.clone() }) }
+    t.partial = ""
+}
+
+/// The text and the diffs of a tool call's content.
+priv fn Talk.acp_content(t: Talk, call: std.json.Cursor) -> (str, str) fails { std.json.Bad } {
+    let text: str = ""
+    let diff: str = ""
+    if call.opt_field("content")? is .Some(list) {
+        if !(list.kind()? is .Array) { return (text, diff) }
+        while list.next_elem()? is .Some(c) {
+            let kind: str = c.str_or("type", "")?
+            if kind == "content" { text.push(c.field("content")?.str_or("text", "")?) }
+            else if kind == "diff" { diff.push("${t.near(c.str_or("path", "")?)}\n${marked(c.opt_str("oldText")? ?? "", "- ")}${marked(c.opt_str("newText")? ?? "", "+ ")}") }
+        }
+    }
+    (text, diff)
+}
+
+/// What a tool call wants to do: its kind, a title, and the detail a person needs to judge it.
+priv fn Talk.acp_errand(t: Talk, call: std.json.Cursor, move before: Option<Errand>) -> Errand fails { std.json.Bad } {
+    let e: Errand = before ?? Errand { key: call.str_or("toolCallId", "")?, tool: "other", title: "Use a tool", detail: "" }
+    if call.opt_str("kind")? is .Some(k) { e.tool = k }
+    if call.opt_str("title")? is .Some(name) { if name.len() > 0 { e.title = one_line(name.replace("${t.start.folder}/", ""), 200) } }
+    let (_, diff): (str, str) = t.acp_content(call)?
+    if diff.len() > 0 { e.detail = diff }
+    if call.opt_field("rawInput")? is .Some(input) {
+        if input.kind()? is .Object {
+            let command: str = input.opt_str("command")? ?? (input.opt_str("CommandLine")? ?? "")
+            if e.tool == "execute" && command.len() > 0 { e.detail = command }
+            else if e.detail.len() == 0 && e.tool != "read" && e.tool != "search" { let raw: str = raw_text(input)?; if raw != "{}" { e.detail = raw } }
+        }
+    }
+    e
+}
+
+priv fn Talk.hear_acp(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>) fails { std.json.Bad } {
+    let method: str = top.str_or("method", "")?
+    let id: Option<std.json.Cursor> = top.opt_field("id")?
+    if method.len() == 0 {
+        let .Some(n) = id else { return }
+        t.acp_answered(n.as_i64()?, top, mut words)?
+        return
+    }
+    if method == "session/request_permission" {
+        let .Some(n) = id else { return }
+        t.acp_asked(raw_text(n)?, top.field("params")?, mut words)?
+        return
+    }
+    if id is .Some(n) { t.unknown(raw_text(n)?); return }
+    // Anything before the prompt is an old conversation being read back.
+    if method != "session/update" || !t.prompted { return }
+    t.begin(mut words)
+    let u: std.json.Cursor = top.field("params")?.field("update")?
+    let kind: str = u.str_or("sessionUpdate", "")?
+    if kind == "agent_message_chunk" { t.partial.push(u.field("content")?.str_or("text", "")?) }
+    else if kind == "tool_call" || kind == "tool_call_update" {
+        t.settle_text(mut words)
+        let key: str = u.str_or("toolCallId", "")?
+        let e: Errand = t.acp_errand(u, t.errand(key))?
+        let status: str = u.str_or("status", "")?
+        t.errands.retain { o => o.key != key }
+        if status != "completed" && status != "failed" {
+            if !e.is_ours() { words.push(.Doing { what: if e.tool == "execute" && e.detail.len() > 0 { one_line(e.detail, 200) } else { e.title.clone() } }) }
+            t.errands.push(e)
+            return
+        }
+        words.push(.Doing { what: "" })
+        if e.is_ours() || (status == "failed" && t.was_refused(e.detail)) { return }
+        let (text, _): (str, str) = t.acp_content(u)?
+        if text.len() == 0 && u.opt_field("rawOutput")? is .Some(r) { text = if r.kind()? is .Str { r.as_str()? } else { "" } }
+        if e.tool == "execute" { words.push(.Ran { command: if e.detail.len() > 0 { e.detail.clone() } else { e.title.clone() }, output: text, exit: if status == "failed" { 1 } else { 0 } }) }
+        else if status == "completed" && (e.tool == "edit" || e.tool == "delete" || e.tool == "move") { words.push(.Changed { what: e.title.clone(), diff: e.detail.clone() }) }
+        else { words.push(.Did { what: if status == "failed" { "${e.title}: did not work" } else { e.title.clone() } }) }
+    }
+}
+
+priv fn Talk.acp_answered(mut t: Talk, number: i64, top: std.json.Cursor, mut words: Vec<Word>) fails { std.json.Bad } {
+    if top.opt_field("error")? is .Some(e) {
+        if number == 2 && e.i64_or("code", 0)? == -32000 && !t.tried_sign_in {
+            // The agent may hold a sign-in that it only opens when told to.
+            t.tried_sign_in = true
+            t.request(4, "authenticate", "{\"methodId\":\"oauth-personal\"}")
+            return
+        }
+        t.settle_text(mut words)
+        let signed_out: bool = number == 4 || e.i64_or("code", 0)? == -32000
+        // These programs word it in many ways, and a new conversation shows whether something else is wrong.
+        let lost: bool = number == 2 && t.start.session.len() > 0
+        words.push(.Ended { trouble: if signed_out { "It is not signed in." } else if lost { "It cannot go on with an earlier conversation." } else { error_text(e)? } })
+        return
+    }
+    let result: std.json.Cursor = top.field("result")?
+    if number == 1 {
+        let resumes: bool = false
+        let loads: bool = false
+        if result.opt_field("agentCapabilities")? is .Some(can) {
+            loads = can.bool_or("loadSession", false)?
+            if can.opt_field("sessionCapabilities")? is .Some(more) { resumes = more.opt_field("resume")? is .Some(_) }
+        }
+        if t.start.session.len() == 0 { t.acp_open("session/new") }
+        else if resumes { t.acp_open("session/resume") }
+        else if loads { t.acp_open("session/load") }
+        else { words.push(.Ended { trouble: "It cannot go on with an earlier conversation." }) }
+    } else if number == 4 { t.acp_open(if t.start.session.len() == 0 { "session/new" } else { "session/resume" }) }
+    else if number == 2 {
+        let fresh: bool = t.start.session.len() == 0
+        t.session = if fresh { result.field("sessionId")?.as_str()? } else { t.start.session.clone() }
+        // This protocol has no place for standing instructions, so they open the conversation.
+        let words_in: str = if fresh { "${t.start.rules}\n\n${t.start.prompt}" } else { t.start.prompt.clone() }
+        t.prompted = true
+        t.request(3, "session/prompt", "{\"sessionId\":${q(t.session)},\"prompt\":[{\"type\":\"text\",\"text\":${q(words_in)}}]}")
+    } else if number == 3 {
+        t.begin(mut words)
+        t.settle_text(mut words)
+        let why: str = result.str_or("stopReason", "end_turn")?
+        words.push(.Ended { trouble: if why == "refusal" { "The model declined to continue with this." } else if why == "max_tokens" || why == "max_turn_requests" { "It reached its limit before it was done." } else { "" } })
+    }
+}
+
+priv fn Talk.acp_asked(mut t: Talk, id: str, p: std.json.Cursor, mut words: Vec<Word>) fails { std.json.Bad } {
+    t.settle_text(mut words)
+    let call: std.json.Cursor = p.field("toolCall")?
+    let e: Errand = t.acp_errand(call, t.errand(call.str_or("toolCallId", "")?))?
+    let cancelled: str = "{\"outcome\":{\"outcome\":\"cancelled\"}}"
+    let yes: str = ""
+    let no: str = cancelled.clone()
+    let always: str = ""
+    let options: std.json.Cursor = p.field("options")?
+    while options.next_elem()? is .Some(o) {
+        let pick: str = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${raw_text(o.field("optionId")?)?}}}"
+        let kind: str = o.str_or("kind", "")?
+        if kind == "allow_once" { yes = pick } else if kind == "allow_always" { always = pick } else if kind == "reject_once" { no = pick }
+    }
+    // A lasting yes is more than anybody was asked for, so without a single one the answer is no.
+    let ours: bool = e.is_ours()
+    if yes.len() == 0 && (ours || t.start.access is .Full) { yes = always }
+    let settled: bool = ours || t.start.access is .Full || (t.start.access is .Edits && e.tool == "edit")
+    if yes.len() == 0 { t.respond(id, cancelled); return }
+    if settled { t.respond(id, yes); return }
+    t.open.push(Pending { key: id.clone(), yes, no, about: e.detail.clone() })
+    words.push(.Asks { question: Question { key: id.clone(), title: if e.tool == "execute" { "Run a command" } else { e.title.clone() }, detail: e.detail.clone() } })
+}
