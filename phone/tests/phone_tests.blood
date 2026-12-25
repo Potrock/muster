@@ -296,6 +296,8 @@ test "a thumb can hit every step, at any width and any size of text" {
 
 const COVER: muster.phone.Room = muster.phone.Room { w: 466.0, h: 678.0, top: 0.0, bottom: 34.0, right: 84.0, rail: 174.0 }
 const OPEN: muster.phone.Room = muster.phone.Room { w: 951.0, h: 669.0, top: 0.0, bottom: 34.0, right: 84.0, rail: 124.0, crease: .Some(muster.phone.Crease { upright: true, from: 455.5, to: 495.5, bent: false }) }
+/// Held like a book, partly open.
+const BOOK: muster.phone.Room = muster.phone.Room { crease: .Some(muster.phone.Crease { upright: true, from: 455.5, to: 495.5, bent: true }), ..OPEN }
 const TALL: muster.phone.Room = muster.phone.Room { w: 669.0, h: 951.0, top: 82.0, bottom: 34.0, clock: 525.0, crease: .Some(muster.phone.Crease { upright: false, from: 455.5, to: 495.5, bent: false }) }
 const LAPTOP: muster.phone.Room = muster.phone.Room { w: 669.0, h: 951.0, top: 82.0, bottom: 34.0, clock: 525.0, crease: .Some(muster.phone.Crease { upright: false, from: 455.5, to: 495.5, bent: true }) }
 
@@ -321,17 +323,67 @@ test "the width and the hinge decide how many pages there are" {
     assert COVER.on_edge() && OPEN.on_edge() && !TALL.on_edge() && !muster.phone.Room {}.on_edge()
 }
 
-test "nothing lies on the hinge, and panes stay inside the window" {
+test "flat and unfolded, the list takes a third and the page the rest" {
     let (list, page): (muster.phone.Frame, muster.phone.Frame) = OPEN.panes()
+    assert std.f32.abs(list.w - OPEN.w / 3.0) < 1.0
+    assert page.x == list.x + list.w + 1.0 && page.x + page.w <= OPEN.w
+    assert !OPEN.is_book() && BOOK.is_book()
+}
+
+test "nothing lies on a bent hinge, and panes stay inside the window" {
+    let (list, page): (muster.phone.Frame, muster.phone.Frame) = BOOK.panes()
     // Pages have a margin of 16 points on each side, and only that may reach into the strip.
     assert list.x + list.w - 16.0 <= 455.5 && page.x + 16.0 >= 495.5
     assert page.x + page.w <= OPEN.w
     let (below, above): (muster.phone.Frame, muster.phone.Frame) = LAPTOP.panes()
     assert above.y + above.h <= 455.5 && below.y >= 495.5 && below.y + below.h == LAPTOP.h
     let (left, right): (muster.phone.Frame, muster.phone.Frame) = TALL.panes()
-    assert left.x + left.w == right.x && right.x + right.w == TALL.w
+    assert left.w >= 290.0 && left.x + left.w + 1.0 == right.x && right.x + right.w == TALL.w
     let (a, b): (muster.phone.Frame, muster.phone.Frame) = COVER.panes()
     assert a == b && a.w < COVER.w - 60.0
+}
+
+test "with two pages the list leads to the others, and there is no bar for that" {
+    let p: muster.phone.Phone = signed_in([card(1, true)])
+    for room in [OPEN, BOOK, TALL, LAPTOP] {
+        fold(mut p, room)
+        hand(mut p, .Go(.Inbox))
+        assert shows(p, "aside") && !shows(p, "rail") && !shows(p, "tabs")
+        hand(mut p, .PostMenu(muster.phone.MENU))
+        assert muster.phone.is_covered(p.s)
+        hand(mut p, .Go(.Board))
+        assert p.s.page == .Board && !muster.phone.is_covered(p.s)
+        // Pressing beside it closes it as well.
+        hand(mut p, .PostMenu(muster.phone.MENU))
+        hand(mut p, .PostMenu(muster.phone.MENU))
+        assert p.s.page == .Board && !muster.phone.is_covered(p.s)
+    }
+    hand(mut p, .Go(.Inbox))
+    fold(mut p, COVER)
+    assert shows(p, "rail") && !shows(p, "aside")
+}
+
+test "the composer is one line until somebody writes, and its button stops an agent that works" {
+    let p: muster.phone.Phone = signed_in([card(1, false)])
+    p.s.desk.cards[0].status = "running"
+    hand(mut p, .Open(1))
+    assert p.is_tight() && shows(p, "halt") && !shows(p, "tools")
+    p.s.draft.focused = true
+    assert !p.is_tight() && shows(p, "halt") && shows(p, "tools")
+    p.s.draft = muster.app.Draft.new("And the tests")
+    assert !p.is_tight() && shows(p, "send") && shows(p, "stop") && !shows(p, "halt")
+}
+
+/// Whether anything with this key is drawn.
+fn shows(p: muster.phone.Phone, key: str) -> bool {
+    let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, p.room.w, p.room.h)
+    let shell: ui.FakeShell = ui.FakeShell {}
+    for _ in 0..2 { let _ = w.step_with(p, mut shell, ui.OutlineText {}, { p, mut v => muster.phone.screen(p, mut v) }) }
+    let phone: ui.Id = ui.key("phone")
+    let body: ui.Id = phone.child("body").child(muster.phone.pane_key(p, p.place()))
+    let list: ui.Id = phone.child("body").child(if p.beside().page == .Inbox { "inbox" } else { muster.phone.pane_key(p, p.beside()) })
+    let composer: ui.Id = body.child("dock").child("composer")
+    [phone.child(key), body.child(key), list.child(key), composer.child(key), composer.child("line").child(key), composer.child("tools").child(key)].any({ id => w.slab.shown.find(id) is .Some(_) })
 }
 
 test "choosing from the list shows it next to the list, and back never goes through earlier choices" {

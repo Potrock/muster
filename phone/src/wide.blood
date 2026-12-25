@@ -31,20 +31,22 @@ fn brief(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, c: muster.wire.Card)
     let s: muster.app.State = ph.s
     let l: muster.app.Look = p.l
     let w: f32 = p.col()
+    let about: str = "${muster.app.project_name(s, c.project)}, ${c.owner}, ${muster.app.ago(s.now_ms, c.updated_ms)}"
     page(mut v, p, p.top + HEAD + 18.0, ph.dock_room(p, mut v), 18.0) { mut v =>
+        if p.edge > 0.0 { say(mut v, p, "about", about, 14.0, l.faint, w) }
         if s.item(c.id) is .Some(i) {
-            if i.approvals.len() == 0 { muster.app.markdown(mut v, l, "word", i.word, p.z(16.0), l.text, w) }
+            if i.approvals.len() == 0 { muster.app.markdown(mut v, l, "word", i.word, p.z(17.0), l.text, w) }
             for a in i.approvals { approval(mut v, p, a, w) }
             if i.approvals.len() == 0 && i.steps.len() > 0 { steps(mut v, p, i.steps, w) }
         } else { waiting(mut v, p) }
         button(mut v, p, "read", "Open the whole thread", .Quiet, w, .Open(c.id))
     }
-    head(mut v, p, c.title, "${muster.app.project_name(s, c.project)}, ${c.owner}, ${muster.app.ago(s.now_ms, c.updated_ms)}", 2.0) { mut v =>
+    head(mut v, p, c.title, if p.edge > 0.0 { "" } else { about }, 2.0) { mut v =>
         round(mut v, p, "snooze", "Snooze", .Snooze, false, .SnoozeMenu(c.id))
         round(mut v, p, "done", "Mark as done", .Check, false, .Mark(c.id, "read"))
     }
     dock(mut v, p, ph.dock_tall(p, mut v)) { mut v =>
-        composer(mut v, p, ph, if s.to_agent { "Tell the agent what to do next" } else { "A note for the team" }, 1.0, p.dock_w(), true, "Send", { mut _v => }) { mut v => to_whom(mut v, p, s) }
+        composer(mut v, p, ph, if s.to_agent { "Tell the agent what to do next" } else { "A note for the team" }, 1.0, p.dock_w(), true, "Send", 0, { mut _v => }) { mut v => to_whom(mut v, p, s) }
     }
 }
 
@@ -56,17 +58,90 @@ pub fn to_whom(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) {
 
 // ---- the bar at the right edge ----
 
-const RAIL: f32 = 64.0
-const RAIL_TAB: f32 = 54.0
-
-/// The bar with the pages where iOS keeps the right edge for one: low, where the thumb is.
+/// The bar with the pages where iOS keeps the right edge for one: low, where the thumb is, and ending where the
+/// composer does. It has no names, which would make it wider than the buttons above it. VoiceOver says them.
 fn rail(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
     let r: Room = ph.room
     let now: muster.app.Page = ph.section()
-    let place: ui.Insets = ui.Insets { left: r.w - (r.right + RAIL) / 2.0, bottom: p.tabs_up() }
+    let place: ui.Insets = ui.Insets { left: r.column() - EDGE / 2.0, bottom: if r.bottom > 0.0 { r.bottom } else { 12.0 } }
     v.col("rail", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: place, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
-        v.col("bar", ui.Box { w: muster.app.pt(RAIL), style: v.style(ui.Style { pad: ui.Insets.all(5.0), ..p.afloat(RAIL / 2.0) }) }) { mut v =>
-            each_tab(mut v, p, ph.s, now, RAIL_TAB * 5.0, true)
+        v.col("bar", ui.Box { w: muster.app.pt(EDGE), align: .Center, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets.all(2.0), ..p.afloat(EDGE / 2.0) }) }) { mut v =>
+            for (key, name, glyph, page) in PAGES { rail_tab(mut v, p, ph.s, key, name, glyph, page, now == page) }
+        }
+    }
+}
+
+fn rail_tab(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State, key: str, name: str, glyph: muster.app.Glyph, page: muster.app.Page, on: bool) {
+    let calls: u64 = if page == .Inbox { s.calls() } else { 0 }
+    v.stack(key, ui.Box { w: muster.app.pt(TOUCH), h: muster.app.pt(TOUCH), style: v.style(ui.Style { corners: .Circle, bg: if on { .Some(p.veil(0.1)) } else { .None }, pressed_bg: .Some(p.veil(0.14)) }) }) { mut v =>
+        v.on_click(leads_to(s, page, on))
+        v.describe(if on { ui.SELECTED } else { 0 }, if calls > 0 { "$name, $calls waiting" } else { name })
+        v.row("i", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            // Under the same three dots as a thread's own menu it would pass for that.
+            if page == .You && s.desk.me.name.len() > 0 { muster.app.face(mut v, p.l, "face", s.desk.me.name, 27.0) } else { muster.app.icon(mut v, "g", glyph, 22.0, if on { p.l.text } else { p.l.soft }) }
+        }
+        if calls > 0 { v.row("n", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { top: 8.0, right: 8.0 } }) { mut v => muster.app.dot(mut v, "d", 8.0, p.l.amber_dot) } }
+    }
+}
+
+// ---- the list beside a page ----
+
+/// What floats over that list: its name, the way to the other pages, and what finds or starts a thread. No bar
+/// is needed for that, so the rest of the screen belongs to what is open.
+fn list_bars(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, page: muster.app.Page) {
+    let s: muster.app.State = ph.s
+    let low: bool = p.keyboard <= p.bottom
+    over(mut v, p, p.top - 4.0, 22.0)
+    if low { under(mut v, p, p.dock_up(), EDGE) }
+    let pad: ui.Insets = ui.Insets { left: p.side() - 2.0, right: p.side() - 2.0, top: p.lead + 4.0, bottom: p.dock_up() }
+    v.col("aside", ui.Box { w: muster.app.pt(p.w), h: .Fill, pad, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+            v.stack("menu", ui.Box { w: muster.app.pt(TOUCH), h: muster.app.pt(TOUCH), style: v.style(p.afloat(TOUCH / 2.0)) }) { mut v =>
+                round(mut v, p, "b", "All pages", .Pages, false, .PostMenu(MENU))
+                if page != .Inbox && s.calls() > 0 { v.row("n", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { top: 8.0, right: 8.0 } }) { mut v => muster.app.dot(mut v, "d", 8.0, p.l.amber_dot) } }
+            }
+            muster.app.words(mut v, "t", page_name(page), 17.0, muster.app.SEMIBOLD, p.l.text)
+            v.space()
+            if page == .Board { v.row("add", ui.Box { w: .Hug, style: v.style(p.afloat(TOUCH / 2.0)) }) { mut v => round(mut v, p, "b", if s.channel_form { "Cancel" } else { "New channel" }, if s.channel_form { .Close } else { .Hash }, false, .ChannelForm(!s.channel_form)) } }
+        }
+        v.space()
+        if low {
+            v.row("foot", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.row("find", ui.Box { w: .Hug, style: v.style(p.afloat(TOUCH / 2.0)) }) { mut v => round(mut v, p, "b", "Search", .Search, false, .Go(.Search)) }
+                v.space()
+                v.row("new", ui.Box { w: muster.app.pt(TOUCH), h: muster.app.pt(TOUCH), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, blocks_input: true, bg: .Some(p.l.ink), pressed_bg: .Some(p.l.ink.with_alpha(0.8)), shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.18 }) }) { mut v =>
+                    v.on_click(.Go(.New))
+                    v.describe(0, "New thread")
+                    muster.app.icon(mut v, "g", .Plus, 21.0, p.l.on_ink)
+                }
+            }
+        }
+    }
+}
+
+/// What the list's menu is among the other menus, which are named after the thread or post they are for.
+pub const MENU: i64 = -2
+
+/// The other pages, right under the button that was pressed for them.
+fn pages_menu(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State, now: muster.app.Page) {
+    let w: f32 = 230.0
+    let shade: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, if p.l.dark { 0.28 } else { 0.08 })), fade_enter: true })
+    v.col("sheet", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: p.x + p.side() - 2.0, top: p.y + p.lead + 4.0 + TOUCH + 8.0 }, style: shade }) { mut v =>
+        v.on_click(.PostMenu(MENU))
+        let paper: ui.Style = ui.Style { blocks_input: true, pad: ui.Insets.all(6.0), ..p.l.sheet(24.0) }
+        v.col("card", ui.Box { w: muster.app.pt(w), gap: 2.0, style: v.style(ui.Style { bg: .Some(p.l.dense()), ..paper }) }) { mut v =>
+            v.on_click(.Again)
+            for (key, name, glyph, page) in PAGES {
+                let on: bool = page == now
+                v.row(key, ui.Box { w: muster.app.pt(w - 12.0), h: muster.app.pt(p.z(46.0)), align: .Center, gap: 13.0, style: v.style(ui.Style { radius: 18.0, corners: .Squircle, pad: ui.Insets.xy(13.0, 0.0), bg: if on { .Some(p.l.tint(0.08)) } else { .None }, pressed_bg: .Some(p.l.tint(0.12)) }) }) { mut v =>
+                    v.on_click(leads_to(s, page, on))
+                    if on { v.describe(ui.SELECTED, "") }
+                    muster.app.icon(mut v, "g", glyph, 20.0, if on { p.l.text } else { p.l.soft })
+                    muster.app.words(mut v, "t", name, p.z(16.5), if on { muster.app.MEDIUM } else { muster.app.REGULAR }, p.l.text)
+                    v.space()
+                    if page == .Inbox && s.calls() > 0 { muster.app.words(mut v, "n", "${s.calls()}", p.z(14.5), muster.app.MEDIUM, p.l.amber) }
+                }
+            }
         }
     }
 }
@@ -77,7 +152,14 @@ fn rail(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
 fn sign_in_open(mut v: ui.View<muster.app.Msg>, form: Pen, other: Pen, ph: Phone, above: bool) {
     let greeting: Pen = other
     if above {
-        pane(mut v, form, "form") { mut v => page(mut v, form, form.top + 8.0, form.below(false), 12.0) { mut v => if ph.s.starting { waiting(mut v, form) } else { welcome(mut v, form, 0.0); credentials(mut v, form, ph) } } }
+        pane(mut v, form, "form") { mut v => page(mut v, form, form.top + 8.0, form.below(false), 12.0) { mut v => if ph.s.starting { waiting(mut v, form) } else if ph.offer_in is .Some(o) { joining(mut v, form, o) } else {
+            // Everything has to fit above the fold, with the keyboard under it.
+            let half: Pen = Pen { w: (form.col() - 36.0) / 2.0 + 2.0 * SIDE, ..form }
+            v.row("ways", ui.Box { w: muster.app.pt(form.col()), gap: 36.0 }) { mut v =>
+                v.col("scan", ui.Box { w: muster.app.pt(half.col()), gap: 12.0 }) { mut v => welcome(mut v, half, 60.0); scanning(mut v, half, ph) }
+                v.col("type", ui.Box { w: muster.app.pt(half.col()), gap: 10.0 }) { mut v => typing(mut v, half, ph) }
+            }
+        } } }
         return
     }
     if ph.s.starting { return }
@@ -85,8 +167,8 @@ fn sign_in_open(mut v: ui.View<muster.app.Msg>, form: Pen, other: Pen, ph: Phone
         v.col("in", ui.Box { w: muster.app.pt(greeting.w), h: .Fill, justify: .Center, gap: 14.0, pad: ui.Insets { left: 44.0, right: 28.0, bottom: if greeting.keyboard > greeting.bottom { greeting.keyboard } else { 0.0 } } }) { mut v => welcome(mut v, Pen { w: greeting.w - 40.0, ..greeting }, 96.0) }
     }
     pane(mut v, form, "form") { mut v =>
-        let tall: f32 = form.z(300.0)
+        let tall: f32 = form.z(400.0)
         let free: f32 = form.h - (if form.keyboard > form.bottom { form.keyboard } else { 0.0 })
-        page(mut v, form, if free > tall + 2.0 * form.top { (free - tall) / 2.0 } else { form.top }, form.below(false), 14.0) { mut v => credentials(mut v, form, ph) }
+        page(mut v, form, if free > tall + 2.0 * form.top { (free - tall) / 2.0 } else { form.top }, form.below(false), 14.0) { mut v => if ph.offer_in is .Some(o) { joining(mut v, form, o) } else { credentials(mut v, form, ph) } }
     }
 }

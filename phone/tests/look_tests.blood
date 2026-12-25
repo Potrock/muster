@@ -61,15 +61,15 @@ test "nothing solid on the phone lets anything through" {
 }
 
 test "glass goes under what floats and under nothing else, and without it that is solid" {
-    // The way back, the buttons and the composer. Then the bar, and unfolded the rail as well.
-    let cases: Vec<(muster.app.Page, muster.phone.Room, u64)> = [(.Thread, muster.phone.Room {}, 3), (.Threads, muster.phone.Room {}, 1), (.You, muster.phone.Room {}, 1), (.Thread, OPEN, 4)]
+    // The way back, the buttons and the composer. Then the bar. Unfolded, the list has its menu and its search as well.
+    let cases: Vec<(muster.app.Page, muster.phone.Room, u64)> = [(.Thread, muster.phone.Room {}, 3), (.Threads, muster.phone.Room {}, 1), (.You, muster.phone.Room {}, 1), (.Thread, OPEN, 5)]
     for (page, room, n) in cases {
         let p: muster.phone.Phone = asked(page, false)
         p.room = room
         assert muster.phone.panes_of(drawn(p)).len() == 0
         p.glass = true
         let w: ui.Scene<muster.app.Msg> = drawn(p)
-        let panes: Vec<[f32; 5]> = muster.phone.panes_of(w)
+        let panes: Vec<[f32; 6]> = muster.phone.panes_of(w)
         assert panes.len() == n
         for g in panes { assert g[0] >= 0.0 && g[1] >= 0.0 && g[0] + g[2] <= room.w && g[1] + g[3] <= room.h && g[4] * 2.0 <= g[3] + 0.5 }
         // iOS draws the glass over the page, so whatever scrolls has to be in the page.
@@ -105,5 +105,25 @@ test "no word on the phone is fainter than it may be, and nothing asks for a fra
                 assert page == .Files || !w.wants_frame()
             }
         }
+    }
+}
+
+const TABLE: str = "| Step | Cluster | Time | Rows | What it does |\n|---|:-:|--:|--:|---|\n| `load_prices` | a | **5h 48m** | 80,331,904 | Looks up every price by `sku \\| region`, without an index |\n| 🙂 | b |"
+
+test "a table on the phone stays in its column on every shape, and is heard row by row" {
+    for room in [muster.phone.Room {}, OPEN, muster.phone.Room { w: 320.0, h: 568.0 }, muster.phone.Room { w: 760.0, h: 900.0 }] {
+        let p: muster.phone.Phone = asked(.Thread, false)
+        if p.s.thread is .Some(t) { let said: muster.wire.Thread = t.clone(); said.entries[3].body = TABLE; p.s.thread = .Some(said) }
+        p.room = room
+        let w: ui.Scene<muster.app.Msg> = drawn(p)
+        let d: ui.engine.Decl = w.slab.v.decl
+        assert d.paint_texts.len() > 10
+        for q in d.paint_texts {
+            let box: ui.Rect = w.slab.shown.presented[q.node.to_u64()]
+            assert q.x + q.w <= box.w + 5.0 && box.x + box.w <= room.w
+        }
+        let heard: Vec<str> = []
+        for i in 0..d.len() { if d.text_len[i] > 0 { heard.push(std.bytes.to_str(d.bytes.view_of()[d.text_at[i].to_u64()..(d.text_at[i] + d.text_len[i]).to_u64()]) ?? "") } }
+        assert heard.contains("Step: load_prices, Cluster: a, Time: 5h 48m, Rows: 80,331,904, What it does: Looks up every price by sku | region, without an index")
     }
 }

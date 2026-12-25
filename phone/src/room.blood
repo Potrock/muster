@@ -35,8 +35,11 @@ pub struct Frame { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
 
 /// The least width that holds two pages.
 const TWO: f32 = 620.0
-/// The share of it the list gets where no hinge says where to divide it.
-const LIST: f32 = 0.44
+/// The share of it the list gets, and the least it can do with. What is open gets the rest.
+const LIST: f32 = 0.3334
+const LEAST: f32 = 290.0
+/// The line between the two.
+const SEAM: f32 = 1.0
 
 /// Half open like a laptop there is a page on each side of the hinge, whatever the width.
 pub fn Room.split(r: Room) -> Split {
@@ -47,8 +50,16 @@ pub fn Room.split(r: Room) -> Split {
 /// Whether the bar with the pages goes down the right edge instead of across the bottom.
 pub fn Room.on_edge(r: Room) -> bool { r.rail > 0.0 && r.right > 60.0 }
 
-/// Where pages end on the right. The bar has room to spare on their side.
-priv fn Room.end(r: Room) -> f32 { r.w - r.right + (if r.on_edge() { 6.0 } else { 0.0 }) }
+/// Whether the phone is held like a book, partly open. Only then does the hinge divide the screen: flat, it is
+/// one screen, and the page is worth more than an even split.
+pub fn Room.is_book(r: Room) -> bool { r.crease is .Some(c) && c.upright && c.bent }
+
+/// Where pages end on the right.
+priv fn Room.end(r: Room) -> f32 { r.w - r.right }
+
+/// The middle of what stands along the right edge: straight under the clock, which iOS puts a little to the left
+/// of the middle of the strip it keeps free.
+pub fn Room.column(r: Room) -> f32 { r.w - r.right / 2.0 - 6.0 }
 
 /// The pane for the list and the one for what is open. With one page, both are that.
 pub fn Room.panes(r: Room) -> (Frame, Frame) {
@@ -59,9 +70,10 @@ pub fn Room.panes(r: Room) -> (Frame, Frame) {
             (Frame { x: r.left, y: to, w: r.end() - r.left, h: r.h - to }, Frame { x: r.left, y: 0.0, w: r.end() - r.left, h: from })
         },
         .Beside => {
-            let cut: f32 = r.left + std.f32.round((r.end() - r.left) * LIST)
+            let third: f32 = std.f32.round((r.w - r.left) * LIST)
+            let cut: f32 = r.left + (if third > LEAST { third } else { LEAST })
             // A page has a margin of its own, which may lie in the strip by the hinge.
-            let (a, b): (f32, f32) = if r.crease is .Some(c) && c.upright { (c.from + SIDE, c.to - SIDE) } else { (cut, cut) }
+            let (a, b): (f32, f32) = if r.crease is .Some(c) && r.is_book() { (c.from + SIDE, c.to - SIDE) } else { (cut, cut + SEAM) }
             (Frame { x: r.left, y: 0.0, w: a - r.left, h: r.h }, Frame { x: b, y: 0.0, w: r.end() - b, h: r.h })
         },
     }
@@ -70,6 +82,11 @@ pub fn Room.panes(r: Room) -> (Frame, Frame) {
 /// Whether signing in uses both halves. Only a hinge down the middle or one that is bent makes two of the screen;
 /// without either the form is a column of its own.
 pub fn Room.signs_in_halves(r: Room) -> bool { r.split() == .Above || (r.split() == .Beside && r.crease is .Some(c) && c.upright) }
+
+/// The two halves for that, on either side of the hinge even when it is flat.
+pub fn Room.halves(r: Room) -> (Frame, Frame) {
+    match r.crease { .Some(c) => Room { crease: .Some(Crease { bent: true, ..c }), ..r }.panes(), .None => r.panes() }
+}
 
 /// How the button that leaves a page looks and where it leads.
 @derive(Copy, Eq, Show)
@@ -81,17 +98,20 @@ pub fn Phone.pen(ph: Phone, f: Frame, at: Place) -> Pen {
     let under: f32 = r.h - f.y - f.h
     let two: bool = r.split() != .One
     // Next to the clock there is room, and by a hinge there is none to keep.
-    let top: f32 = if f.y > 0.0 { 4.0 } else if r.top <= 12.0 || (r.clock > 0.0 && f.x + f.w <= r.clock) { 12.0 } else { r.top }
+    let lead: f32 = if f.y > 0.0 { 4.0 } else if r.top <= 12.0 || (r.clock > 0.0 && f.x + f.w <= r.clock) { 12.0 } else { r.top }
+    // The page that reaches the top right corner has the bar along that edge.
+    let corner: bool = f.y == 0.0 && f.x + f.w >= r.end() - 1.0
+    let aside: Option<muster.app.Page> = if two && !corner && is_root(at) && at.page != .SignIn { .Some(at.page) } else { .None }
     Pen {
-        l: look(ph.s.dark, ph.sharp), glass: ph.glass, sharp: ph.sharp, w: f.w, h: f.h, top,
+        l: look(ph.s.dark, ph.sharp), glass: ph.glass, sharp: ph.sharp, w: f.w, h: f.h, top: if aside is .Some(_) { lead + HEAD } else { lead }, lead, aside,
         // Nothing shows under what stands at the end of a page that ends at the hinge.
         bottom: if under > 0.0 { 1.0 } else { r.bottom },
         keyboard: if r.keyboard > under { r.keyboard - under } else { 0.0 },
         scale: ph.scale, live: ph.live && !is_covered(ph.s),
         x: f.x, y: f.y, under, two,
         past: if f.x + f.w >= r.end() - 1.0 { r.w - f.x - f.w } else { 0.0 },
-        foot: !r.on_edge() && is_root(at) && at.page != .SignIn,
-        edge: if r.on_edge() && !two { r.w - r.right / 2.0 - f.x } else { 0.0 },
+        foot: !two && !r.on_edge() && is_root(at) && at.page != .SignIn,
+        edge: if r.on_edge() && corner { r.column() - f.x } else { 0.0 },
         rail: r.rail,
         leave: ph.leave(at),
     }

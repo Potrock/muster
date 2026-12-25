@@ -1,0 +1,296 @@
+/// Draws what agents write: the blocks of a message one under the other.
+///
+/// The words of a block are painted on one box. A box for each word would be hundreds of them in a long thread.
+namespace muster.app
+
+/// A block with its place for everything worked out, but not drawn yet, so that its height is known before.
+pub struct Sheet {
+    pub h: f32 = 0.0,
+    rects: Vec<ui.PaintRect> = [],
+    words: Vec<(str, ui.PaintText)> = [],
+    presses: Vec<Press> = [],
+    /// What a screen reader says, since it does not see what is painted.
+    said: Vec<Said> = [],
+}
+
+/// Something in a block that can be pressed. A `glyph` is drawn in its middle. A link that goes on in the next
+/// row is one more place to press, but nothing more to `say`.
+struct Press { x: f32, y: f32, w: f32, h: f32, msg: Msg, say: str, glyph: Option<Glyph> = .None }
+
+struct Said { y: f32, h: f32, words: str }
+
+/// How a block is set. What is not `live` is only looked at: a card that is pressed as a whole.
+@derive(Copy)
+pub struct Hand { pub l: Look, pub size: f32, pub color: ui.Color, pub w: f32, pub live: bool }
+
+/// Columns narrower than this are on a phone.
+pub const NARROW: f32 = 480.0
+
+/// A size that stands to this text as `of` stands to the size for reading, on half a point.
+pub fn Hand.step(h: Hand, of: f32) -> f32 { std.f32.round(h.size * of / READ * 2.0) / 2.0 }
+
+/// From one line to the next.
+priv fn Hand.lead(h: Hand) -> f32 { std.f32.round(h.size * 1.55) }
+
+/// A message an agent wrote. It is only worked out again when something about it has changed.
+pub fn markdown(mut v: ui.View<Msg>, l: Look, key: str, source: str, size: f32, color: ui.Color, width: f32) {
+    let h: Hand = Hand { l, size, color, w: width, live: true }
+    v.memo(key, h.stamp(source)) { mut v => {
+        let list: Vec<Block> = blocks(source)
+        let sheets: Vec<Sheet> = []
+        for i in 0..list.len() { sheets.push(set_block(mut v, h, list, i)) }
+        draw_sheets(mut v, l, key, sheets, width)
+    } }
+}
+
+/// A number that differs when anything does that a message is drawn from.
+priv fn Hand.stamp(h: Hand, source: str) -> u64 {
+    let x: std.hash.Xxh64 = std.hash.Xxh64.new(1)
+    x.update(source)
+    let l: Look = h.l
+    for c in [h.color, l.text, l.soft, l.faint, l.accent, l.line, l.sunken, l.pane] { for part in [c.r, c.g, c.b, c.a] { x.update("$part ") } }
+    x.update("${h.size} ${h.w}")
+    x.finish()
+}
+
+fn draw_sheets(mut v: ui.View<Msg>, l: Look, key: str, sheets: [Sheet], width: f32) {
+    v.col(key, ui.Box { w: pt(width) }) { mut v => for i in 0..sheets.len() { draw_sheet(mut v, l, i, sheets[i], width) } }
+}
+
+priv fn draw_sheet(mut v: ui.View<Msg>, l: Look, ix: u64, p: Sheet, width: f32) {
+    v.stack_ix(ix, ui.Box { w: pt(width), h: pt(p.h) }) { mut v =>
+        for r in p.rects { let _ = v.paint_rect(r) }
+        for (text, mark) in p.words { let _ = v.paint_text(text, mark) }
+        let unseen: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.clear()), skip_text_measure: true })
+        for i in 0..p.said.len() {
+            let s: Said = p.said[i]
+            v.col_at("s", i, ui.Box { w: pt(width), h: pt(s.y + s.h), pad: ui.Insets { top: s.y } }) { mut v => v.text_box("t", s.words, pt(width), pt(s.h), unseen) }
+        }
+        for i in 0..p.presses.len() {
+            let b: Press = p.presses[i]
+            v.row_at("p", i, ui.Box { w: pt(b.x + b.w), h: pt(b.y + b.h), pad: ui.Insets { left: b.x, top: b.y } }) { mut v =>
+                v.row("b", ui.Box { w: pt(b.w), h: pt(b.h), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, hover_bg: .Some(l.tint(0.07)), pressed_bg: .Some(l.tint(0.12)) }) }) { mut v =>
+                    v.on_click(b.msg.clone())
+                    if b.glyph is .Some(g) { icon(mut v, "g", g, 14.0, l.faint) }
+                }
+                if b.say.len() > 0 { v.describe(0, b.say) } else { v.decorative() }
+            }
+        }
+    }
+}
+
+/// Paints rows from `x`, `y` on. A row that is not at its `side` of `width` by itself is moved there.
+pub fn Sheet.put_rows(mut p: Sheet, h: Hand, rows: [Row], size: f32, lead: f32, x: f32, y: f32, width: f32, side: ui.Align) {
+    let last: str = ""
+    for i in 0..rows.len() {
+        let top: f32 = y + lead * i.to_f32()
+        let over: f32 = width - rows[i].end()
+        let from: f32 = x + (if over <= 0.0 { 0.0 } else { match side { .End => over, .Center => over / 2.0, _ => 0.0 } })
+        for q in rows[i].pieces {
+            let text: str = q.text.trim_end().clone()
+            if text.len() == 0 { continue }
+            let ink: ui.Color = if q.aside { h.l.faint } else if q.link.len() > 0 && h.live { h.l.accent } else { h.color }
+            let at: f32 = from + q.x
+            if q.ink == .Code {
+                let tall: f32 = std.f32.round(size * 1.3)
+                p.rects.push(ui.PaintRect { at: ui.Rect.new(at - WASH, top + (lead - tall) / 2.0, q.solid + 2.0 * WASH, tall), fill: h.l.sunken, radius: 4.0 })
+            }
+            if q.struck { p.rects.push(ui.PaintRect { at: ui.Rect.new(at, top + std.f32.round(lead * 0.54), q.solid, 1.0), fill: ink }) }
+            // Fixed-width letters sit a little higher in their line than the others.
+            let down: f32 = if q.ink == .Code { std.f32.round(size * 0.1) / 2.0 } else { 0.0 }
+            p.words.push((text.clone(), ui.PaintText { at: ui.Rect.new(at, top + down, q.solid + 4.0, lead), color: ink, font: ink_font(q.ink, size) }))
+            if q.link.len() > 0 && h.live {
+                p.presses.push(Press { x: at - 1.0, y: top, w: q.solid + 2.0, h: lead, msg: .Visit(q.link.clone()), say: if q.link == last { "" } else { "$text, opens ${host_of(q.link)}" } })
+                last = q.link.clone()
+            }
+        }
+    }
+}
+
+/// One short line of small, quiet words.
+pub fn Sheet.put_note(mut p: Sheet, mut v: ui.View<Msg>, h: Hand, text: str, x: f32, y: f32, tall: f32) {
+    let font: ui.Font = ui.Font.sized(h.step(LABEL), REGULAR)
+    let said: str = elide(mut v, text, font, h.w - x)
+    // In a box taller than two lines the library starts at its top.
+    let high: f32 = std.f32.round(font.effective_pt() * 1.5)
+    p.words.push((said, ui.PaintText { at: ui.Rect.new(x, y + (tall - high) / 2.0, h.w - x + 4.0, high), color: h.l.faint, font }))
+}
+
+pub fn Sheet.say(mut p: Sheet, y: f32, h: f32, move words: str) { if words.trim().len() > 0 && h > 0.0 { p.said.push(Said { y, h, words }) } }
+
+/// Moves everything `x` to the right and `y` down.
+priv fn Sheet.shift(mut p: Sheet, x: f32, y: f32) {
+    for r in mut p.rects { r.at.x += x; r.at.y += y }
+    for t in mut p.words { t.1.at.x += x; t.1.at.y += y }
+    for b in mut p.presses { b.x += x; b.y += y }
+    for s in mut p.said { s.y += y }
+    p.h += y
+}
+
+/// The space between two blocks, as a part of the type's size. The lines of a list belong together, and
+/// a heading belongs to what it stands over.
+priv fn between(above: Block, below: Block) -> f32 {
+    if below.shape == .Head { return 1.3 }
+    if above.shape == .Head { return 0.45 }
+    let listed: bool = below.nest.len() > 0 && below.nest[below.nest.len() - 1] is .Item(_)
+    if listed && below.bead != .None && (above.nest.len() > 0 && above.nest[above.nest.len() - 1] is .Item(_) || above.nest.len() < below.nest.len() && below.nest.len() > 1) { return if below.snug { 0.27 } else { 0.5 } }
+    if listed && below.bead == .None { 0.5 } else { 0.7 }
+}
+
+/// Sets the block at `ix`, with the space above it and what it is inside of.
+pub fn set_block(mut v: ui.View<Msg>, h: Hand, list: [Block], ix: u64) -> Sheet {
+    let b: Block = list[ix]
+    let gap: f32 = if ix == 0 { 0.0 } else { std.f32.round(h.size * between(list[ix - 1], b)) }
+    let x: f32 = 0.0
+    let bars: Vec<(f32, f32)> = []
+    let gutter: f32 = 0.0
+    for i in 0..b.nest.len() {
+        match b.nest[i] {
+            .Quote => {
+                let goes_on: bool = ix > 0 && list[ix - 1].nest.len() > i && list[ix - 1].nest[0..i + 1] == b.nest[0..i + 1]
+                bars.push((x, if goes_on { 0.0 } else { gap }))
+                x += 14.0
+            },
+            .Item(digits) => {
+                gutter = std.f32.round(h.size * 1.34)
+                if digits > 1 { let wide: f32 = std.f32.ceil(v.measure_text("00000000000000000000"[0..std.num.min(digits, 20)], ui.Font.sized(h.size, REGULAR))) + 11.0; if wide > gutter { gutter = wide } }
+                x += gutter
+            },
+        }
+    }
+    let inner: Hand = Hand { w: if h.w - x < 60.0 { 60.0 } else { h.w - x }, color: if bars.len() > 0 { h.l.soft } else { h.color }, ..h }
+    let p: Sheet = match b.shape {
+        .Para | .Head => set_words(mut v, inner, b),
+        .Rule => Sheet { h: 9.0, rects: [ui.PaintRect { at: ui.Rect.new(0.0, 4.0, inner.w, 1.0), fill: h.l.line }] },
+        .Code => set_code(mut v, inner, b),
+        .Table => set_table(mut v, inner, b),
+    }
+    p.shift(x, gap)
+    let deep: u64 = b.nest.filter({ n => n is .Item(_) }).len()
+    if b.bead != .None { p.put_bead(mut v, h, b.bead, deep, x - gutter, gap, gutter) }
+    for (at, from) in bars { p.rects.push(ui.PaintRect { at: ui.Rect.new(at, from, 2.0, p.h - from), fill: h.l.text.with_alpha(if h.l.dark { 0.09 } else { 0.2 }), radius: 1.0 }) }
+    p
+}
+
+priv fn set_words(mut v: ui.View<Msg>, h: Hand, b: Block) -> Sheet {
+    let (size, ink): (f32, Ink) = if b.shape != .Head { (h.size, .Plain) } else if b.level < 3 { (h.step(TITLE), .Strong) } else if b.level == 3 { (h.size, .Strong) } else { (h.size, .Firm) }
+    let lead: f32 = if size > h.size { std.f32.round(size * 1.35) } else { h.lead() }
+    let runs: Vec<Run> = in_ink(b.runs, ink)
+    let rows: Vec<Row> = set_rows(mut v, runs, size, h.w)
+    let p: Sheet = Sheet { h: lead * rows.len().to_f32() }
+    p.put_rows(h, rows, size, lead, 0.0, 0.0, h.w, .Start)
+    let before: str = match b.bead { .None => "", .Dot => "• ", .Number(n) => "$n. ", .Todo => "To do: ", .Done => "Done: " }
+    p.say(0.0, p.h, "$before${bare(b)}")
+    p
+}
+
+/// `runs` with `ink` for what is plain.
+pub fn in_ink(runs: [Run], ink: Ink) -> Vec<Run> { [Run { ink: if r.ink == .Plain { ink } else { r.ink }, ..r.clone() } for r in runs] }
+
+/// What stands before an item. Its middle is that of the item's first line.
+priv fn Sheet.put_bead(mut p: Sheet, mut v: ui.View<Msg>, h: Hand, bead: Bead, deep: u64, x: f32, y: f32, gutter: f32) {
+    let mid: f32 = y + h.lead() / 2.0
+    match bead {
+        .None => {},
+        .Number(n) => {
+            let text: str = "$n."
+            let font: ui.Font = ui.Font.sized(h.size, REGULAR)
+            let w: f32 = v.measure_text(text, font)
+            p.words.push((text, ui.PaintText { at: ui.Rect.new(x + gutter - 6.0 - w, y, w + 4.0, h.lead()), color: h.l.soft, font }))
+        },
+        .Dot => {
+            let d: f32 = if deep < 3 { 5.0 } else { 4.5 }
+            let hollow: bool = deep == 2
+            p.rects.push(ui.PaintRect { at: ui.Rect.new(x + gutter - 9.0 - d, mid - d / 2.0, d, d), fill: if hollow { ui.Color.clear() } else { h.l.soft }, radius: if deep > 2 { 0.5 } else { d / 2.0 }, border_w: if hollow { 1.0 } else { 0.0 }, border_color: h.l.soft })
+        },
+        .Todo | .Done => {
+            let d: f32 = std.f32.round(h.size * 0.94)
+            let at: ui.Rect = ui.Rect.new(x, std.f32.round(mid - d / 2.0), d, d)
+            p.rects.push(ui.PaintRect { at, fill: if bead == .Done { h.l.soft } else { ui.Color.clear() }, radius: 4.0, border_w: 1.5, border_color: h.l.soft })
+            if bead == .Done {
+                let font: ui.Font = ui.Font.sized(h.size * 0.7, SEMIBOLD)
+                let w: f32 = v.measure_text("✓", font)
+                p.words.push(("✓", ui.PaintText { at: ui.Rect.new(at.x + (d - w) / 2.0, at.y, w + 2.0, d), color: h.l.pane, font }))
+            }
+        },
+    }
+}
+
+/// Code, whole: a line too long for the box goes on in the next row. Above it stand its language and a button that copies it.
+priv fn set_code(mut v: ui.View<Msg>, h: Hand, b: Block) -> Sheet {
+    let narrow: bool = h.w < NARROW
+    let size: f32 = if narrow { h.size - 2.5 } else { h.step(ROW) }
+    let (side, lead): (f32, f32) = (if narrow { 12.0 } else { 14.0 }, std.f32.round(size * 1.5))
+    // One line has its button beside it.
+    let one: bool = h.live && b.language.len() == 0 && !b.text.contains("\n")
+    let head: f32 = if !h.live || one { 0.0 } else if narrow { 34.0 } else { 30.0 }
+    let rows: Vec<MonoRow> = mono_rows(mut v, b.text, size, h.w - 2.0 * side - (if one { 26.0 } else { 0.0 }), false)
+    let top: f32 = if head > 0.0 { head + 2.0 } else { 10.0 }
+    let foot: f32 = if b.left > 0 { lead } else { 0.0 }
+    let p: Sheet = Sheet { h: top + lead * rows.len().to_f32() + foot + 10.0 }
+    p.rects.push(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, h.w, p.h), fill: h.l.sunken, radius: 10.0 })
+    for i in 0..rows.len() { if rows[i].text.trim().len() > 0 { p.words.push((rows[i].text.trim_end().clone(), ui.PaintText { at: ui.Rect.new(side, top + lead * i.to_f32(), h.w - side, lead), color: h.l.text, font: ui.Font.sized(size, MONO) })) } }
+    if b.left > 0 { p.put_note(mut v, h, "${b.left} more ${if b.left == 1 { "line" } else { "lines" }}", side, p.h - 10.0 - lead, lead) }
+    if head > 0.0 { p.put_note(mut v, Hand { w: h.w - 44.0, ..h }, b.language, side, 2.0, head) }
+    if h.live {
+        let d: f32 = if narrow { 34.0 } else { 30.0 }
+        p.presses.push(Press { x: h.w - d - 3.0, y: if one { (p.h - d) / 2.0 } else { 2.0 }, w: d, h: d, msg: .CopyText(b.text.clone()), say: "Copy code", glyph: .Some(.Copy) })
+    }
+    p.say(top, p.h - top, b.text.clone())
+    p
+}
+
+// ---- the opening of a message ----
+
+/// The opening of a message, about `most` lines of it, for a card. Returns whether there is more. Of a table or of code
+/// that is too long it shows the start, and says how much is left out.
+pub fn preview(mut v: ui.View<Msg>, l: Look, key: str, source: str, size: f32, color: ui.Color, width: f32, most: u64) -> bool {
+    let h: Hand = Hand { l, size, color, w: width, live: false }
+    let all: Vec<Block> = blocks(source)
+    let room: f32 = h.lead() * most.to_f32() + 1.0
+    let kept: Vec<Sheet> = []
+    let used: f32 = 0.0
+    let begun: bool = false
+    for i in 0..all.len() {
+        // How many rows or lines it could be cut down to.
+        let long: u64 = if all[i].shape == .Table { all[i].rows.len() - 1 } else if all[i].shape == .Code { all[i].text.split("\n").len() } else { 0 }
+        let p: Sheet = if long > most { Sheet { h: room + 1.0 } } else { set_block(mut v, h, all, i) }
+        if used + p.h > room && (long > 1 || i > 0) {
+            if long > 1 { p = set_start(mut v, h, all, i, long, if long < most { long } else { most }, room - used) }
+            // Rather than half a row, which would not say what the numbers are, it says that there is a table.
+            if all[i].shape == .Table && i > 0 && used + p.h > room { p = note_of(mut v, h, all, i) }
+            begun = (long > 1 || all[i].shape == .Table) && (i == 0 || used + p.h <= room + h.lead())
+            if begun { kept.push(move p) }
+            break
+        }
+        used += p.h
+        kept.push(move p)
+    }
+    // A heading or a line that introduces a list says nothing without what follows it.
+    while !begun && kept.len() > 1 && kept.len() < all.len() && (all[kept.len() - 1].shape == .Head || bare(all[kept.len() - 1]).ends_with(":")) { let _ = kept.pop() ?? Sheet {} }
+    draw_sheets(mut v, l, key, kept, width)
+    begun || kept.len() < all.len()
+}
+
+/// A line in place of a table.
+priv fn note_of(mut v: ui.View<Msg>, h: Hand, all: [Block], ix: u64) -> Sheet {
+    let n: u64 = all[ix].rows.len() - 1
+    let text: str = "A table with $n ${if n == 1 { "row" } else { "rows" }}"
+    set_block(mut v, h, [all[ix - 1].clone(), Block { shape: .Para, runs: [Run { text, aside: true }], nest: all[ix].nest.clone() }], 1)
+}
+
+/// Sets as many rows or lines from the start of the block at `ix` as fit in `room`, and one at least.
+priv fn set_start(mut v: ui.View<Msg>, h: Hand, all: [Block], ix: u64, long: u64, first: u64, room: f32) -> Sheet {
+    let list: Vec<Block> = [all[i].clone() for i in (if ix == 0 { 0 } else { ix - 1 })..ix]
+    let n: u64 = first
+    loop {
+        let b: Block = Block { rows: [], text: "", ..all[ix].clone() }
+        if b.shape == .Table { b.rows = all[ix].rows[0..n + 1].to_vec() } else { b.text = std.text.join(all[ix].text.split("\n")[0..n].to_vec(), "\n") }
+        b.left = long - n
+        list.push(move b)
+        let p: Sheet = set_block(mut v, h, list, list.len() - 1)
+        if p.h <= room || n < 2 { return p }
+        let _ = list.pop() ?? Block { shape: .Rule }
+        n -= 1
+    }
+}

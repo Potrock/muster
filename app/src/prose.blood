@@ -1,137 +1,27 @@
-/// Setting text: line breaking, one-line trimming, and the little Markdown agents write.
+/// Setting text: line breaking, one-line trimming and fixed-width text.
 namespace muster.app
 
-/// A stretch of one line in one face, `x` points from the line's start.
-pub struct Piece { pub text: str, pub kind: Ink, pub x: f32, pub w: f32 }
-
-@derive(Copy, Eq, Show)
-pub enum Ink { Plain, Strong, Code }
+/// A stretch of one line that looks the same all through, `x` points from the line's start. `solid` is its
+/// width without the space it may end with.
+pub struct Piece { pub text: str, pub ink: Ink, pub x: f32, pub w: f32, pub solid: f32, pub struck: bool = false, pub link: str = "", pub aside: bool = false }
 
 pub struct Row { pub pieces: Vec<Piece> }
 
-@derive(Copy, Eq, Show)
-pub enum Shape { Para, Head, Bullet, Code, Rule }
+/// How far a row goes, without the space it may end with.
+pub fn Row.end(r: Row) -> f32 { if r.pieces.len() == 0 { 0.0 } else { r.pieces[r.pieces.len() - 1].x + r.pieces[r.pieces.len() - 1].solid } }
 
-/// One block of a message. `mark` is a list item's bullet or number, `depth` how far it is indented.
-@derive(Eq, Show)
-pub struct Block { pub shape: Shape, pub text: str, pub mark: str = "", pub depth: u64 = 0 }
+/// The slot for a slanted face, which the library does not have by itself. Each app fills it when it starts, and
+/// words in an empty one are upright.
+pub const SLANT: u8 = ui.FACE_USER
+/// The system's own slanted face. `Screen.m` asks for the same one on the iPhone.
+pub const SLANTED: str = ".AppleSystemUIFontItalic"
 
-/// Splits a message into blocks. Lines that belong together in a paragraph are joined.
-pub fn blocks(source: str) -> Vec<Block> {
-    let out: Vec<Block> = []
-    let fenced: bool = false
-    let open: bool = false
-    for raw in source.split("\n") {
-        let line: str = raw.trim().clone()
-        if line.starts_with("```") {
-            fenced = !fenced
-            if fenced { out.push(Block { shape: .Code, text: "" }) }
-            open = false
-            continue
-        }
-        let last: u64 = out.len()
-        if fenced {
-            if out[last - 1].text.len() > 0 { out[last - 1].text.push("\n") }
-            out[last - 1].text.push(raw)
-            continue
-        }
-        if line.len() == 0 { open = false; continue }
-        if line == "---" || line == "***" { out.push(Block { shape: .Rule, text: "" }); open = false; continue }
-        if line.starts_with("#") {
-            out.push(Block { shape: .Head, text: heading_text(line) })
-            open = false
-            continue
-        }
-        let depth: u64 = indent(raw) / 2
-        if line.starts_with("- ") || line.starts_with("* ") {
-            out.push(Block { shape: .Bullet, text: line[2..].trim().clone(), mark: "•", depth })
-            open = true
-            continue
-        }
-        let digits: u64 = leading_digits(line)
-        if digits > 0 && digits < 4 && line[digits..].starts_with(". ") {
-            out.push(Block { shape: .Bullet, text: line[digits + 2..].trim().clone(), mark: "${line[0..digits]}.", depth })
-            open = true
-            continue
-        }
-        if open { out[last - 1].text.push(" $line") } else { out.push(Block { shape: .Para, text: line }); open = true }
-    }
-    out
-}
-
-priv fn heading_text(line: str) -> str {
-    let bytes: [u8] = line
-    let n: u64 = 0
-    while n < bytes.len() && bytes[n] == '#' { n += 1 }
-    line[n..].trim().clone()
-}
-
-priv fn indent(line: str) -> u64 {
-    let bytes: [u8] = line
-    let n: u64 = 0
-    while n < bytes.len() && bytes[n] == ' ' { n += 1 }
-    n
-}
-
-priv fn leading_digits(line: str) -> u64 {
-    let bytes: [u8] = line
-    let n: u64 = 0
-    while n < bytes.len() && bytes[n] >= '0' && bytes[n] <= '9' { n += 1 }
-    n
-}
-
-/// The spans of a paragraph: `**strong**`, `` `code` `` and `[label](address)`, which keeps its label.
-pub fn spans(source: str) -> Vec<(str, Ink)> {
-    let out: Vec<(str, Ink)> = []
-    let bytes: [u8] = source
-    let from: u64 = 0
-    let i: u64 = 0
-    let strong: bool = false
-    while i < bytes.len() {
-        if bytes[i] == '`' {
-            if closing(source, i + 1, "`") is .Some(end) {
-                if i > from { out.push((source[from..i].clone(), if strong { .Strong } else { .Plain })) }
-                out.push((source[i + 1..end].clone(), .Code))
-                i = end + 1
-                from = i
-                continue
-            }
-        }
-        if i + 1 < bytes.len() && bytes[i] == '*' && bytes[i + 1] == '*' && (strong || closing(source, i + 2, "**") is .Some(_)) {
-            if i > from { out.push((source[from..i].clone(), if strong { .Strong } else { .Plain })) }
-            strong = !strong
-            i += 2
-            from = i
-            continue
-        }
-        if bytes[i] == '[' {
-            if closing(source, i + 1, "](") is .Some(label) {
-                if closing(source, label + 2, ")") is .Some(end) {
-                    if i > from { out.push((source[from..i].clone(), if strong { .Strong } else { .Plain })) }
-                    out.push((source[i + 1..label].clone(), if strong { .Strong } else { .Plain }))
-                    i = end + 1
-                    from = i
-                    continue
-                }
-            }
-        }
-        i += 1
-    }
-    if from < bytes.len() { out.push((source[from..].clone(), if strong { .Strong } else { .Plain })) }
-    out
-}
-
-/// Where `needle` next starts at or after `from`.
-priv fn closing(source: str, from: u64, needle: str) -> Option<u64> {
-    if from >= source.len() { return .None }
-    let found: u64 = source[from..].find(needle) catch { _ => return .None }
-    .Some(from + found)
-}
-
-pub fn ink_font(kind: Ink, size: f32) -> ui.Font {
-    match kind {
+pub fn ink_font(ink: Ink, size: f32) -> ui.Font {
+    match ink {
         .Plain => ui.Font.sized(size, REGULAR),
+        .Firm => ui.Font.sized(size, MEDIUM),
         .Strong => ui.Font.sized(size, SEMIBOLD),
+        .Slant => ui.Font.sized(size, SLANT),
         .Code => ui.Font.sized(size - 1.0, MONO),
     }
 }
@@ -145,43 +35,109 @@ pub fn add_all<T>(mut to: Vec<T>, move from: Vec<T>) {
     }
 }
 
-/// Breaks spans into rows no wider than `width`. Words longer than a row are split.
-pub fn set_rows(mut v: ui.View<Msg>, parts: [(str, Ink)], size: f32, width: f32) -> Vec<Row> {
+/// Part of a word: what of it lies in one run.
+priv struct Bit { run: u64, text: str, w: f32, solid: f32, before: f32, after: f32 }
+
+/// What stays together at the end of a line: a word with the comma after it, whatever faces they are in, and the
+/// space that follows. `solid` is its width without that space. After the `last` one a new line begins.
+@derive(std.Default)
+pub struct Chunk { bits: Vec<Bit> = [], pub w: f32 = 0.0, pub solid: f32 = 0.0, pub last: bool = false }
+
+/// The room around code in a line, between its words and the edge of what is behind them.
+const WASH: f32 = 3.0
+
+/// Measures the words of `runs`.
+pub fn words_of(mut v: ui.View<Msg>, runs: [Run], size: f32) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    let now: Chunk = Chunk {}
+    for i in 0..runs.len() {
+        if runs[i].text == BREAK { now.last = true; out.push(std.mem.take(mut now)); continue }
+        let font: ui.Font = ink_font(runs[i].ink, size)
+        let around: f32 = if runs[i].ink == .Code { WASH } else { 0.0 }
+        let list: Vec<str> = tokens(runs[i].text)
+        for n in 0..list.len() {
+            let open: bool = !list[n].ends_with(" ")
+            let w: f32 = v.measure_text(list[n], font)
+            let bit: Bit = Bit { run: i, w, solid: if open { w } else { v.measure_text(list[n].trim_end(), font) }, before: if n == 0 { around } else { 0.0 }, after: if n + 1 == list.len() { around } else { 0.0 }, text: list[n].clone() }
+            now.solid = now.w + bit.before + bit.solid + bit.after
+            now.w += bit.before + bit.w + bit.after
+            now.bits.push(move bit)
+            if !open { out.push(std.mem.take(mut now)) }
+        }
+    }
+    if now.bits.len() > 0 { out.push(move now) }
+    out
+}
+
+/// Breaks `runs` into rows no wider than `width`. Words longer than a row are split.
+pub fn set_rows(mut v: ui.View<Msg>, runs: [Run], size: f32, width: f32) -> Vec<Row> { rows_of(mut v, runs, words_of(mut v, runs, size), size, width) }
+
+/// Sets words that were measured before.
+pub fn rows_of(mut v: ui.View<Msg>, runs: [Run], list: [Chunk], size: f32, width: f32) -> Vec<Row> {
     let rows: Vec<Row> = [Row { pieces: [] }]
     let x: f32 = 0.0
-    for (text, kind) in parts {
-        let font: ui.Font = ink_font(kind, size)
-        for word in tokens(text) {
-            let rest: str = word.clone()
-            while rest.len() > 0 {
-                let w: f32 = v.measure_text(rest, font)
-                let solid: f32 = v.measure_text(rest.trim_end(), font)
-                let room: f32 = width - x
-                if solid <= room || (x == 0.0 && solid <= width) {
-                    add_piece(mut rows, rest, kind, x, w)
-                    x += w
-                    break
-                }
-                if x > 0.0 { rows.push(Row { pieces: [] }); x = 0.0; continue }
-                let cut: u64 = fitting(mut v, rest, font, width)
-                add_piece(mut rows, rest[0..cut].clone(), kind, 0.0, width)
-                rows.push(Row { pieces: [] })
-                rest = rest[cut..].clone()
-            }
+    for word in list {
+        // What a table gives a column is a sum of just these numbers, and may be a hair less.
+        if x > 0.0 && x + word.solid > width + 0.1 { rows.push(Row { pieces: [] }); x = 0.0 }
+        let long: bool = word.solid > width + 0.1
+        for b in word.bits {
+            // Code that goes on in a new row has the same room before it there.
+            let from: f32 = if x == 0.0 && runs[b.run].ink == .Code { WASH } else { x + b.before }
+            x = if long { split_bit(mut v, mut rows, runs[b.run], b, from, size, width) } else { add_piece(mut rows, runs[b.run], b.text, from, b.w, b.solid) + b.after }
         }
+        if word.last { rows.push(Row { pieces: [] }); x = 0.0 }
     }
     rows
 }
 
-priv fn add_piece(mut rows: Vec<Row>, text: str, kind: Ink, x: f32, w: f32) {
+/// Sets a part of a word that is too long for any row, from `at` on. Returns how far the last row goes.
+priv fn split_bit(mut v: ui.View<Msg>, mut rows: Vec<Row>, run: Run, b: Bit, at: f32, size: f32, width: f32) -> f32 {
+    let font: ui.Font = ink_font(run.ink, size)
+    let edge: f32 = if run.ink == .Code { WASH } else { 0.0 }
+    let rest: str = b.text.clone()
+    let x: f32 = at
+    if x > edge && width - x < size { rows.push(Row { pieces: [] }); x = edge }
+    loop {
+        let cut: u64 = fitting(mut v, rest, font, width - x - edge)
+        if cut < rest.len() { cut = seam(rest, cut) }
+        let part: str = rest[0..cut].clone()
+        let end: f32 = add_piece(mut rows, run, part, x, v.measure_text(part, font), v.measure_text(part.trim_end(), font))
+        if cut >= rest.len() { return end + b.after }
+        rows.push(Row { pieces: [] })
+        rest = rest[cut..].clone()
+        x = edge
+    }
+}
+
+/// Where to split a long path or name that has room for `cut` bytes: after a sign in it, if that does not
+/// waste half the row.
+priv fn seam(text: str, cut: u64) -> u64 {
+    let bytes: [u8] = text
+    let n: u64 = cut
+    while n > cut / 2 && n > 1 {
+        let b: u8 = bytes[n - 1]
+        if b == '/' || b == '-' || b == '_' || b == '.' || b == ',' || b == '&' || b == '?' { return n }
+        n -= 1
+    }
+    cut
+}
+
+/// Returns where the piece ends.
+priv fn add_piece(mut rows: Vec<Row>, run: Run, text: str, x: f32, w: f32, solid: f32) -> f32 {
     let row: u64 = rows.len() - 1
     let n: u64 = rows[row].pieces.len()
-    if n > 0 && rows[row].pieces[n - 1].kind == kind {
-        rows[row].pieces[n - 1].text.push(text)
-        rows[row].pieces[n - 1].w += w
-    } else {
-        rows[row].pieces.push(Piece { text: text.clone(), kind, x, w })
+    if n > 0 {
+        let p: Piece = rows[row].pieces[n - 1].clone()
+        // Two pieces of code next to each other were written as two.
+        if p.ink == run.ink && p.struck == run.struck && p.link == run.link && p.aside == run.aside && x - p.x - p.w < 0.01 {
+            rows[row].pieces[n - 1].text.push(text)
+            rows[row].pieces[n - 1].w = x + w - p.x
+            rows[row].pieces[n - 1].solid = x + solid - p.x
+            return x + w
+        }
     }
+    rows[row].pieces.push(Piece { text: text.clone(), ink: run.ink, x, w, solid, struck: run.struck, link: run.link.clone(), aside: run.aside })
+    x + w
 }
 
 /// Words with the spaces that follow them.
@@ -225,15 +181,14 @@ pub fn line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color
     v.text_box(key, shown, pt(width), .Hug, v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) }))
 }
 
-/// Draws rows with `lead` points from one to the next.
-priv fn draw_rows(mut v: ui.View<Msg>, l: Look, key: str, rows: [Row], size: f32, lead: f32, color: ui.Color) {
+/// Draws rows of plain words with `lead` points from one to the next.
+priv fn draw_rows(mut v: ui.View<Msg>, key: str, rows: [Row], size: f32, lead: f32, color: ui.Color) {
     v.col(key, ui.Box { w: .Hug }) { mut v =>
         for i in 0..rows.len() {
             v.row_ix(i, ui.Box { w: .Hug, h: pt(lead), align: .Center }) { mut v =>
                 for n in 0..rows[i].pieces.len() {
                     let p: Piece = rows[i].pieces[n]
-                    let style: ui.Style = ui.Style { font: ink_font(p.kind, size), color: .Some(color) }
-                    if p.kind == .Code { style = ui.Style { bg: .Some(l.sunken), radius: 4.0, ..style } }
+                    let style: ui.Style = ui.Style { font: ink_font(p.ink, size), color: .Some(color) }
                     // The space a row ends with has no room set aside, and would squeeze what comes before it.
                     v.text("p$n", if n + 1 == rows[i].pieces.len() { p.text.trim_end() } else { p.text }, v.style(style))
                 }
@@ -245,68 +200,8 @@ priv fn draw_rows(mut v: ui.View<Msg>, l: Look, key: str, rows: [Row], size: f32
 /// Plain text, wrapped, keeping its own line breaks.
 pub fn plain(mut v: ui.View<Msg>, l: Look, key: str, text: str, size: f32, lead: f32, color: ui.Color, width: f32) {
     let rows: Vec<Row> = []
-    for part in text.split("\n") { add_all(mut rows, set_rows(mut v, [(part.clone(), .Plain)], size, width)) }
-    draw_rows(mut v, l, key, rows, size, lead, color)
-}
-
-/// The opening of a message, about `most` lines of it. Returns whether there is more.
-pub fn preview(mut v: ui.View<Msg>, l: Look, key: str, source: str, size: f32, color: ui.Color, width: f32, most: u64) -> bool {
-    let kept: Vec<Block> = []
-    let used: u64 = 0
-    let all: Vec<Block> = blocks(source)
-    for b in all {
-        let need: u64 = if b.shape == .Code { b.text.split("\n").len() + 1 } else { set_rows(mut v, spans(b.text), size, width).len() }
-        if used > 0 && used + need > most { break }
-        used += need
-        kept.push(b.clone())
-    }
-    // A heading or a line that introduces a list says nothing without what follows it.
-    while kept.len() > 1 && kept.len() < all.len() && (kept[kept.len() - 1].shape == .Head || kept[kept.len() - 1].text.ends_with(":")) { let _ = kept.pop() ?? Block { shape: .Rule, text: "" } }
-    draw_blocks(mut v, l, key, kept, size, color, width)
-    kept.len() < all.len()
-}
-
-/// Columns narrower than this are on a phone.
-pub const NARROW: f32 = 480.0
-
-/// A message an agent wrote.
-pub fn markdown(mut v: ui.View<Msg>, l: Look, key: str, source: str, size: f32, color: ui.Color, width: f32) {
-    draw_blocks(mut v, l, key, blocks(source), size, color, width)
-}
-
-/// The space between two blocks, as a part of the type's size. The lines of a list belong together, and
-/// a heading belongs to what it stands over.
-priv fn between(above: Shape, below: Shape) -> f32 {
-    if above == .Bullet && below == .Bullet { 0.27 } else if below == .Head { 1.2 } else if above == .Head { 0.4 } else { 0.7 }
-}
-
-fn draw_blocks(mut v: ui.View<Msg>, l: Look, key: str, list: [Block], size: f32, color: ui.Color, width: f32) {
-    let lead: f32 = std.f32.round(size * 1.55)
-    v.col(key, ui.Box { w: pt(width) }) { mut v =>
-        for i in 0..list.len() {
-            let b: Block = list[i]
-            if i > 0 { v.spacer("s$i", pt(1.0), pt(std.f32.round(size * between(list[i - 1].shape, b.shape)))) }
-            match b.shape {
-                .Para => draw_rows(mut v, l, "b$i", set_rows(mut v, spans(b.text), size, width), size, lead, color),
-                .Head => draw_rows(mut v, l, "b$i", set_rows(mut v, [(b.text.clone(), .Strong)], size + 1.0, width), size + 1.0, lead, color),
-                .Rule => v.rect("b$i", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }),
-                .Code => {
-                    let box: ui.StyleId = v.style(ui.Style { pad: ui.Insets.xy(14.0, 10.0), ..l.quote(10.0) })
-                    v.col("b$i", ui.Box { style: box }) { mut v =>
-                        // A phone has no room for a whole line of code, and no other place to read it.
-                        if width < NARROW { listing(mut v, l, "t", b.text, size - 2.5, l.text, width - 28.0, false) } else { mono(mut v, "t", b.text, size - 1.5, l.text, width - 28.0) }
-                    }
-                },
-                .Bullet => {
-                    let inset: f32 = 20.0 * b.depth.to_f32()
-                    v.row("b$i", ui.Box { pad: ui.Insets { left: inset } }) { mut v =>
-                        v.row("m", ui.Box { w: pt(20.0), h: pt(lead), align: .Center }) { mut v => words(mut v, "t", b.mark, size, REGULAR, l.soft) }
-                        draw_rows(mut v, l, "t", set_rows(mut v, spans(b.text), size, width - 20.0 - inset), size, lead, color)
-                    }
-                },
-            }
-        }
-    }
+    for part in text.split("\n") { add_all(mut rows, set_rows(mut v, [Run { text: part.clone() }], size, width)) }
+    draw_rows(mut v, key, rows, size, lead, color)
 }
 
 /// Terminal output: fixed-width, each line cut at the edge rather than wrapped.
@@ -324,7 +219,7 @@ pub fn mono(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: ui.Color
 
 /// Plain text in bold, wrapped.
 pub fn title(mut v: ui.View<Msg>, l: Look, key: str, text: str, size: f32, lead: f32, color: ui.Color, width: f32) {
-    draw_rows(mut v, l, key, set_rows(mut v, [(text.clone(), .Strong)], size, width), size, lead, color)
+    draw_rows(mut v, key, set_rows(mut v, [Run { text: text.clone(), ink: .Strong }], size, width), size, lead, color)
 }
 
 /// `text` with every character that would not show, or that turns the ones around it about, replaced
@@ -384,7 +279,7 @@ pub fn mono_rows(mut v: ui.View<Msg>, text: str, size: f32, width: f32, change: 
             let cut: u64 = fitting(mut v, rest, font, width)
             // Between words where there is a space to break at, unless that wastes half the line.
             let space: u64 = if cut < rest.len() { rest[0..cut].rfind(" ") ?? 0 } else { 0 }
-            if space > cut / 2 { cut = space + 1 }
+            cut = if space > cut / 2 { space + 1 } else if cut < rest.len() { seam(rest, cut) } else { cut }
             out.push(MonoRow { text: rest[0..cut].clone(), mark })
             if cut >= rest.len() { break }
             rest = rest[cut..].clone()

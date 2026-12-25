@@ -56,7 +56,7 @@ pub fn Grounds.folder(g: Grounds, thread: i64) -> Option<str> needs { std.sys.Fs
 /// Why there can be no terminal and no port for this thread, or empty.
 pub fn Grounds.objection(g: Grounds, thread: i64) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     if g.away || sql"SELECT count(*) FROM sandboxes WHERE thread_id = $thread".scalar<i64>()? > 0 && g.folder(thread) is .None {
-        return "This thread works in a sandbox. Muster cannot open a terminal there yet, or what it serves."
+        return muster.wire.IN_SANDBOX.clone()
     }
     if g.folder(thread) is .None { return "This thread has no folder yet. It gets one when an agent starts working in it." }
     ""

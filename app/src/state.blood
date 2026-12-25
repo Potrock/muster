@@ -57,6 +57,8 @@ pub enum Msg {
     ProjectForm(bool),
     AddProject,
     CopyText(str),
+    /// Opens a page that an agent wrote the address of.
+    Visit(str),
     /// Looks into the open thread's folder.
     Peek(Glance),
     /// Shows a channel of the board, or everything under one when it ends in `/`, or all of them when empty.
@@ -87,6 +89,8 @@ pub enum Msg {
     Door(DoorMsg),
     /// Something about terminals and ports.
     Place(PlaceMsg),
+    /// Something about connecting a phone.
+    Pair(PairMsg),
     Dismiss,
     Tick,
     /// Nothing happened, but the window should take another turn.
@@ -158,6 +162,7 @@ pub struct State {
     pub watch_form: bool = false,
     pub watch_prompt: str = "",
     pub doors: DoorState = DoorState {},
+    pub pairing: Pairing = Pairing {},
     pub place: Place = Place {},
     /// Something that went wrong, shown until it is read.
     pub notice: str = "",
@@ -461,13 +466,14 @@ pub fn slug_of(name: str) -> str {
 
 priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
     match move news {
-        .Stranger { address } => { s.move_place("", ""); s.peek = Peek {}; s.keep = .Some(""); s.starting = false; s.signing_in = false; s.address = address; s.turn_to(.SignIn); s.desk = nothing(); s.thread = .None; s.open = 0 },
+        .Stranger { address } => { s.pairing = Pairing {}; s.move_place("", ""); s.peek = Peek {}; s.keep = .Some(""); s.starting = false; s.signing_in = false; s.address = address; s.turn_to(.SignIn); s.desk = nothing(); s.thread = .None; s.open = 0 },
         .SignedIn { address, token } => { s.move_place(address, token); s.keep = .Some("$address\n$token"); s.starting = false; s.signing_in = false; s.offline = false; s.address = address; s.key = ""; s.notice = ""; if s.page == .SignIn { s.turn_to(.Inbox) } },
-        .SignedOut { why } => { s.move_place("", ""); s.peek = Peek {}; s.keep = .Some(""); s.starting = false; s.signing_in = false; s.notice = why; s.turn_to(.SignIn); s.desk = nothing(); s.thread = .None; s.open = 0 },
+        .SignedOut { why } => { s.pairing = Pairing {}; s.move_place("", ""); s.peek = Peek {}; s.keep = .Some(""); s.starting = false; s.signing_in = false; s.notice = why; s.turn_to(.SignIn); s.desk = nothing(); s.thread = .None; s.open = 0 },
         .Offline { yes } => s.offline = yes,
         .Sighted { ask, sight } => s.sighted(ask, move sight),
         .Dark { yes } => s.dark = yes,
         .Doors { logins } => s.hear_doors(logins),
+        .Pair { what } => s.hear_pair(move what),
         .Found { text, found } => if text == s.find.trim() { s.found = found; s.found_for = text },
         .Opened { thread } => { s.turn_to(.Thread); s.draft.focused = false; s.keep_typing = true; s.open = thread; s.writing_to = thread; s.thread = .None; s.unfolded = []; s.to_end = true; },
         .Refused { why, deed } => {
@@ -678,6 +684,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.watch_form = false
         },
         .CopyText(text) => s.wish = .Copy { text },
+        .Visit(link) => if address(link) is .Some(page) { s.wish = .Open { link: page, copy: "" } },
         .Peek(what) => s.glance(move what),
         .SignIn => if s.key.trim().len() > 0 && !s.signing_in { s.signing_in = true; s.notice = ""; s.jobs.push(.SignIn { address: s.address.clone(), key: s.key.clone() }) },
         .SignOut => {
@@ -702,6 +709,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.whose = ""
             s.as_task = false
             s.doors = DoorState {}
+            s.pairing = Pairing {}
             s.close_forms()
         },
         .Window(info) => {
@@ -709,6 +717,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.active = info.focused
         },
         .Door(what) => s.door(what),
+        .Pair(what) => s.pair(what),
         .Place(what) => s.about_place(move what, mut cmds),
         .Dismiss => s.notice = "",
         .Tick => s.now_ms += 1000,

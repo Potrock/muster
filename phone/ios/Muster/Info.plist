@@ -17,6 +17,13 @@
   <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
   <key>UIBackgroundModes</key><array><string>fetch</string></array>
   <key>BGTaskSchedulerPermittedIdentifiers</key><array><string>app.muster.news</string></array>
+  <key>NSCameraUsageDescription</key><string>Muster reads the code your Mac shows, to connect this iPhone.</string>
+  <key>CFBundleURLTypes</key>
+  <array><dict>
+    <key>CFBundleURLName</key><string>app.muster.join</string>
+    <key>CFBundleTypeRole</key><string>Editor</string>
+    <key>CFBundleURLSchemes</key><array><string>muster</string></array>
+  </dict></array>
   <key>NSLocalNetworkUsageDescription</key><string>Muster connects to your team’s server, which may be on this network.</string>
   <key>ITSAppUsesNonExemptEncryption</key><false/>
   <key>UIApplicationSceneManifest</key>

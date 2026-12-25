@@ -1,0 +1,76 @@
+/// Signing in with a code from a Mac.
+namespace muster.phone.tests
+
+const CODE: str = "0123456789abcdef0123456789abcdef"
+fn link_to(server: str) -> str { muster.wire.invite_link(server, CODE) }
+fn follow(mut p: muster.phone.Phone, link: str) { let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>(); p.follow(link, mut cmds) }
+fn scan(mut p: muster.phone.Phone, link: str) { let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>(); p.scanned(link, mut cmds) }
+
+/// The addresses and keys the app wants to sign in with.
+fn tries(mut p: muster.phone.Phone) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for j in p.s.jobs { if j is .SignIn { address, key } { out.push((address.clone(), key.clone())) } }
+    p.s.jobs.clear()
+    out
+}
+
+fn stranger() -> muster.phone.Phone { let p: muster.phone.Phone = muster.phone.Phone {}; hear(mut p, .Stranger { address: "" }); p }
+
+test "a code scanned in Muster signs in right away" {
+    let p: muster.phone.Phone = stranger()
+    hand(mut p, .Pair(.Scan))
+    assert p.scan
+    scan(mut p, link_to("http://mac.tail1.ts.net:4242"))
+    assert tries(mut p) == [("http://mac.tail1.ts.net:4242", CODE)]
+}
+
+test "a link from elsewhere asks first, and only signs in after a yes" {
+    let p: muster.phone.Phone = stranger()
+    follow(mut p, link_to("https://muster.example.com"))
+    assert p.offer_in is .Some(_) && tries(mut p).len() == 0
+    hand(mut p, .Pair(.Refuse))
+    assert p.offer_in is .None && tries(mut p).len() == 0
+    hand(mut p, .Pair(.Join))
+    assert tries(mut p).len() == 0
+    follow(mut p, link_to("https://muster.example.com"))
+    hand(mut p, .Pair(.Join))
+    assert tries(mut p) == [("https://muster.example.com", CODE)]
+}
+
+test "a link that starts the app waits until it is known whether somebody is signed in" {
+    let p: muster.phone.Phone = muster.phone.Phone {}
+    follow(mut p, link_to("https://muster.example.com"))
+    hear(mut p, .Stranger { address: "" })
+    assert p.offer_in is .Some(_)
+    let q: muster.phone.Phone = muster.phone.Phone {}
+    follow(mut q, link_to("https://muster.example.com"))
+    hear(mut q, .SignedIn { address: "https://mine.example.com", token: "t" })
+    assert q.offer_in is .None && q.s.address == "https://mine.example.com" && q.s.notice.contains("connected already")
+}
+
+test "a phone that is signed in is not moved to another server by a link" {
+    let p: muster.phone.Phone = muster.phone.Phone {}
+    hear(mut p, .SignedIn { address: "https://mine.example.com", token: "t" })
+    p.s.jobs.clear()
+    follow(mut p, link_to("https://other.example.com"))
+    scan(mut p, link_to("https://other.example.com"))
+    hand(mut p, .Pair(.Join))
+    assert tries(mut p).len() == 0 && p.s.address == "https://mine.example.com" && p.s.notice.contains("Sign out first")
+}
+
+test "a code is not sent in the clear over the internet, and rubbish is turned down" {
+    for bad in [link_to("http://muster.example.com"), link_to("muster.example.com"), link_to("ftp://10.0.0.1"), "muster://", "muster://thread-12"] {
+        let p: muster.phone.Phone = stranger()
+        follow(mut p, bad)
+        scan(mut p, bad)
+        hand(mut p, .Pair(.Join))
+        assert p.offer_in is .None && tries(mut p).len() == 0 && p.s.notice.len() > 0
+    }
+}
+
+test "a code that did not work does not stay in the box for the access key" {
+    let p: muster.phone.Phone = stranger()
+    scan(mut p, link_to("https://muster.example.com"))
+    hear(mut p, .SignedOut { why: "That code has been used or is too old." })
+    assert p.s.key.len() == 0 && p.s.address == "https://muster.example.com" && p.s.notice.contains("too old")
+}

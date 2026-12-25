@@ -1,0 +1,37 @@
+/// The code a phone's camera reads. Every size was read back with Apple's own reader when this was
+/// written. Here the pictures only have to stay what they were then.
+namespace muster.app.tests
+
+fn squares(q: muster.app.Qr) -> str {
+    let out: str = ""
+    for y in 0..q.size { for x in 0..q.size { out.push(if q.is_dark(x, y) { "#" } else { "." }) }; out.push("\n") }
+    out
+}
+
+fn text_of(n: u64) -> str {
+    let text: str = ""
+    for i in 0..n { let at: u64 = i % 38; text.push("abcdefghijklmnopqrstuvwxyz0123456789:/"[at..at + 1]) }
+    text
+}
+
+test "a short text gives the smallest code, with its three large squares" {
+    let .Some(q) = muster.app.qr_of("a") else { assert false; return }
+    assert q.size == 21
+    let rows: Vec<str> = squares(q).split("\n")
+    assert rows[0].starts_with("#######.") && rows[0].ends_with(".#######")
+    assert rows[3].starts_with("#.###.#.") && rows[20].starts_with("#######.")
+}
+
+test "a code grows with its text, and says when that is too long" {
+    let sizes: Vec<u64> = []
+    let sum: str = ""
+    for n in [1u64, 14, 15, 60, 106, 107, 122, 150, 180, 181, 212, 213] {
+        let .Some(q) = muster.app.qr_of(text_of(n)) else { assert false; return }
+        sizes.push(q.size)
+        sum.push(squares(q))
+    }
+    assert sizes == [21, 21, 25, 33, 41, 45, 45, 49, 53, 57, 57, 57]
+    assert std.enc.hex_str(std.hash.blake3(std.bytes.of_str(sum))) == "98a6bff54db5301aaf9d2e4aab4a85a7c31a4693ecaf94358db97bb27f3a433f"
+    assert muster.app.qr_of(text_of(214)) is .None
+    assert muster.app.qr_of("") is .Some(_)
+}

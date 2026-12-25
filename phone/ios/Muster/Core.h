@@ -27,6 +27,8 @@ enum { RoomWidth, RoomHeight, RoomTop, RoomBottom, RoomLeft, RoomRight, RoomKeyb
 /// Asks the server once, and calls back when the answer is in.
 - (void)look:(void (^)(void))done;
 - (void)follow:(NSString *)link;
+/// The camera in Muster saw this code.
+- (void)scanned:(NSString *)link;
 /// iOS said where Apple finds this phone.
 - (void)foundBy:(NSData *)token;
 /// Does what somebody chose on a notification, and calls back once the server knows.

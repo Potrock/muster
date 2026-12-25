@@ -5,7 +5,7 @@
 @interface Glass : UIView
 /// Whether there is glass: iOS has it since 26, and nobody asked for less of what shows through.
 @property(class, readonly) BOOL wanted;
-/// Puts glass at `count` places. Each has its left, top, width, height and corner radius in `at`.
+/// Puts glass at `count` places. Each has its left, top, width, height, corner radius and strength in `at`.
 /// Returns whether any of them is new or moved.
 - (BOOL)lay:(const float *)at count:(NSUInteger)count;
 @end

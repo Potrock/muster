@@ -66,7 +66,8 @@ fn call_row(mut v: ui.View<Msg>, l: Look, key: str, w: f32, move msg: Msg, name:
 pub fn first_line(text: str) -> str {
     let out: str = ""
     for b in blocks(text) {
-        for (part, _) in spans(b.text) { out.push(part) }
+        // A table says nothing on one line.
+        if b.shape != .Table { out = bare(b).trim().clone() }
         if out.len() > 0 { break }
     }
     out
@@ -275,7 +276,7 @@ fn entry(mut v: ui.View<Msg>, l: Look, s: State, e: muster.wire.Entry, w: f32) {
                 }
             }
             // The agent does not hear a note, so it looks like paper and not like something said to it.
-            let bubble: ui.Style = ui.Style { radius: 18.0, corners: .Squircle, pad: ui.Insets.xy(15.0, 10.0), border_w: 1.0, border: .Some(if note { l.rim } else { ui.Color.clear() }), bg: .Some(if note { l.raised } else if mine { l.accent_wash } else { l.tint(if l.dark { 0.07 } else { 0.05 }) }) }
+            let bubble: ui.Style = ui.Style { radius: 18.0, corners: .Squircle, pad: ui.Insets.xy(15.0, 10.0), border_w: 1.0, border: .Some(if note { l.rim } else { ui.Color.clear() }), bg: .Some(if note { l.raised } else if mine { l.mine } else { l.tint(if l.dark { 0.07 } else { 0.05 }) }) }
             v.col("b", ui.Box { w: .Hug, style: v.style(bubble) }) { mut v => plain(mut v, l, "t", e.body, READ, 22.0, l.text, most) }
         }
     }
@@ -367,7 +368,7 @@ pub fn around(text: str, needle: str) -> str {
     let flat: str = ""
     for b in blocks(text) {
         if flat.len() > 0 { flat.push(" ") }
-        for (part, _) in spans(b.text) { flat.push(part.replace("\n", " ")) }
+        flat.push(bare(b).trim().replace("\n", " "))
     }
     let at: u64 = std.text.ascii_lower_str(flat).find(std.text.ascii_lower_str(needle)) catch { _ => return flat }
     if at < 40 { return flat }

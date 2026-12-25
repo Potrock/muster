@@ -1,0 +1,252 @@
+/// Connecting a phone: a QR code with the server's address and a code that works once.
+///
+/// The app mostly talks to a server on the same Mac, at an address that means nothing on a phone. So it
+/// looks for one that does: the Mac's name in the person's Tailscale network, or on the network at home.
+namespace muster.app
+
+/// What the network thread is asked to do about it.
+@derive(Copy, Eq, Show)
+pub enum PairAsk { Begin, Share, Stop }
+
+/// What came of that.
+@derive(Eq, Show)
+pub enum PairNews {
+    Ready { server: str, code: str },
+    /// Tailscale is on, but does not lead to the server yet.
+    Unshared { port: u64 },
+    /// Nothing leads to the server from anywhere but this Mac.
+    Alone,
+    Failed { why: str },
+    Late,
+    Joined,
+}
+
+/// A press on something about it. The last three are the phone's: opening its camera, and saying yes or no
+/// to a server that a link named.
+@derive(Copy, Eq, Show)
+pub enum PairMsg { Open, Again, Share, Close, Scan, Join, Refuse }
+
+pub struct Pairing {
+    pub on: bool = false,
+    /// Nothing while the network thread is busy with it.
+    pub known: Option<PairNews> = Option.None,
+    pub code: Option<Qr> = Option.None,
+}
+
+// ---- the network thread ----
+
+/// The part of an address between `http://` and the port.
+pub fn host_in(address: str) -> str {
+    let t: str = address.replace("http://", "").replace("https://", "")
+    if t.starts_with("[") { return t[0..(t.find("]") ?? t.len() - 1) + 1].clone() }
+    let end: u64 = 0
+    let at: [u8] = t
+    while end < at.len() && at[end] != '/' && at[end] != ':' { end += 1 }
+    t[0..end].clone()
+}
+
+/// The port an address names, or the usual one.
+pub fn port_in(address: str) -> u64 {
+    let t: str = address.replace("http://", "").replace("https://", "")
+    let host: str = host_in(address)
+    let usual: u64 = if address.starts_with("https://") { 443 } else { 80 }
+    let rest: str = t[host.len()..].clone()
+    if !rest.starts_with(":") { return usual }
+    let end: u64 = rest.find("/") ?? rest.len()
+    std.num.parse_u64(rest[1..end]) catch { _ => usual }
+}
+
+/// Whether an address only means something on the machine it is used on.
+pub fn is_here(address: str) -> bool {
+    let host: str = host_in(address)
+    host == "localhost" || host.starts_with("127.") || host == "[::1]" || host == "0.0.0.0"
+}
+
+/// Tailscale's program, wherever it was installed from. The last is the app itself.
+const TAILSCALES: [str; 3] = ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+
+/// Runs Tailscale with these words. Nothing when it is not on this Mac.
+priv fn tailscale(args: [str], seconds: u64) -> Option<(bool, str)> needs { std.sys.Process } {
+    for program in TAILSCALES {
+        let cmd: std.sys.Command = std.sys.command(program)
+        for a in args { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+        let out: std.sys.BytesOutput = std.sys.run_bytes(cmd, 60_000) catch { _ => continue }
+        let ok: bool = out.status is .Code { code: 0 }
+        return .Some((ok, std.sys.decode_utf8_lossy(if ok { out.stdout } else { out.stderr }).trim().clone()))
+    }
+    .None
+}
+
+/// This machine's name in the person's Tailscale network, from what `tailscale status --json` says.
+pub fn tailscale_name(status: str) -> Option<str> {
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(status)
+        if c.field("BackendState")?.as_str()? != "Running" { return .None }
+        let name: str = c.field("Self")?.field("DNSName")?.as_str()?
+        let bare: str = (name.strip_suffix(".") ?? name.clone()).clone()
+        if bare.len() == 0 { .None } else { .Some(bare) }
+    } catch { _ => .None }
+}
+
+/// Whether Tailscale already leads this port somewhere, from what `tailscale serve status --json` says.
+pub fn is_served(status: str, port: u64) -> bool {
+    try {
+        let .Some(all) = std.json.Cursor.new(status).get_field("TCP")? else { return false }
+        all.get_field("$port")? is .Some(_)
+    } catch { _ => false }
+}
+
+/// Whether Muster answers at an address. It is asked without the session, which is not for sending around.
+priv fn answers(address: str) -> bool needs { http.Call } {
+    let _ = muster.wire.Api.Client { base: address.clone() }.beat("Bearer ") catch { e => return reason(e).0 == 401 }
+    false
+}
+
+priv fn name_here() -> str needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/usr/sbin/scutil")
+    std.sys.arg(mut cmd, "--get")
+    std.sys.arg(mut cmd, "LocalHostName")
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    let out: std.sys.BytesOutput = std.sys.run_bytes(cmd, 256) catch { _ => return "" }
+    (std.bytes.to_str(out.stdout.view_of()) ?? "").trim().clone()
+}
+
+/// An address of the server that a phone can use, or what stands in the way of one.
+priv fn road_to(l: Line) -> Result<str, PairNews> needs { http.Call, std.sys.Process } {
+    if !is_here(l.address) { return .Ok(l.address.clone()) }
+    let port: u64 = port_in(l.address)
+    let named: Option<str> = if tailscale(["status", "--json", "--peers=false"], 5) is .Some((true, said)) { tailscale_name(said) } else { .None }
+    if named is .Some(name) { for a in ["http://$name:$port", "https://$name"] { if answers(a) { return .Ok(a.clone()) } } }
+    let near: str = name_here()
+    if near.len() > 0 && answers("http://$near.local:$port") { return .Ok("http://$near.local:$port") }
+    .Err(if named is .Some(_) { .Unshared { port } } else { .Alone })
+}
+
+/// Lets Tailscale lead to the server. Only devices in the person's own network can use that.
+priv fn open_road(l: Line) -> Option<PairNews> needs { std.sys.Process } {
+    let port: u64 = port_in(l.address)
+    if tailscale(["serve", "status", "--json"], 5) is .Some((true, said)) && is_served(said, port) { return .Some(.Failed { why: "Tailscale already uses port $port on this Mac for something else." }) }
+    let .Some(done) = tailscale(["serve", "--bg", "--tcp=$port", "tcp://127.0.0.1:$port"], 15) else { return .Some(.Alone) }
+    if done.0 { return .None }
+    .Some(.Failed { why: "Tailscale did not allow it.${if done.1.len() > 0 { " It said: ${first_line(done.1)}" } else { "" }}" })
+}
+
+/// Does what was asked, for the window that asked.
+fn pair(mut l: Line, ask: PairAsk) -> Vec<News> needs { http.Call, std.sys.Process } {
+    l.inviting = false
+    if l.token.len() == 0 { return [] }
+    if ask == .Stop { l.api().uninvite(l.pass()) ?? (); return [] }
+    if ask == .Share && open_road(l) is .Some(why) { return [.Pair { what: why }] }
+    let server: str = match road_to(l) { .Ok(a) => a, .Err(why) => return [.Pair { what: why }] }
+    let made: muster.wire.Invite = l.api().invite(l.pass()) catch {
+        e => {
+            let (status, why): (u16, str) = reason(e)
+            return [.Pair { what: .Failed { why: if status == 404 || status == 405 { "Your server is older than this app and cannot do this yet. Update it first." } else { why } } }]
+        },
+    }
+    l.inviting = true
+    [.Pair { what: .Ready { server, code: made.code.clone() } }]
+}
+
+/// Whether a phone has used the code that is on screen.
+fn Line.look_at_invite(mut l: Line) -> Vec<News> needs { http.Call } fails { http.ClientError } {
+    if !l.inviting { return [] }
+    let now: muster.wire.Invite = l.api().invited(l.pass())?
+    if !now.used && now.left_ms > 0 { return [] }
+    l.inviting = false
+    [.Pair { what: if now.used { .Joined } else { .Late } }]
+}
+
+// ---- what the window knows ----
+
+fn State.pair(mut s: State, msg: PairMsg) {
+    if msg == .Scan || msg == .Join || msg == .Refuse { return }
+    if msg == .Close {
+        // Nobody needs the code any more, whether it was used or not.
+        if s.pairing.on { s.jobs.push(.Pair { ask: .Stop }) }
+        s.pairing = Pairing {}
+        return
+    }
+    s.pairing = Pairing { on: true }
+    s.jobs.push(.Pair { ask: if msg == .Share { .Share } else { .Begin } })
+}
+
+fn State.hear_pair(mut s: State, move what: PairNews) {
+    // It may have been closed while the network thread was busy.
+    if !s.pairing.on { return }
+    s.pairing.code = if what is .Ready { server, code } { qr_of(muster.wire.invite_link(server, code)) } else { .None }
+    s.pairing.known = .Some(if what is .Ready { .. } && s.pairing.code is .None { .Failed { why: "Your server’s address is too long for a code." } } else { what })
+}
+
+// ---- the sheet ----
+
+const PAIR_W: f32 = 372.0
+const CODE_W: f32 = 265.0
+
+fn pair_sheet(mut v: ui.View<Msg>, l: Look, s: State) {
+    let whole: f32 = if s.pairing.code is .Some(_) { 480.0 } else { 260.0 }
+    let veil: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, if l.dark { 0.4 } else { 0.12 })), fade_enter: true })
+    v.col("pairing", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top: std.f32.floor((v.vp().h - whole) * 0.42) }, style: veil }) { mut v =>
+        v.on_click(.Pair(.Close))
+        v.key(.Escape, ui.Mods {}, .Pair(.Close))
+        let card: ui.StyleId = v.style(ui.Style { pad: ui.Insets.all(24.0), blocks_input: true, bg: .Some(l.dense()), ..l.sheet(22.0) })
+        v.col("card", ui.Box { w: pt(PAIR_W), align: .Center, gap: 16.0, style: card }) { mut v =>
+            v.on_click(.Again)
+            pair_words(mut v, l, s, PAIR_W - 48.0)
+        }
+    }
+}
+
+/// What the sheet says, and what can be done about it.
+priv fn pair_words(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let .Some(now) = s.pairing.known else {
+        pair_title(mut v, l, "Connect a phone", "Looking for a way to your server.", w)
+        v.row("wait", ui.Box { h: pt(60.0), align: .Center }) { mut v => spinner(mut v, "spin", 20.0, l.faint) }
+        return
+    }
+    match now {
+        .Ready { server, .. } => {
+            pair_title(mut v, l, "Connect a phone", "Point the iPhone’s camera at this code, or press Scan code in Muster on the phone.", w)
+            if s.pairing.code is .Some(q) { draw_qr(mut v, "qr", q, CODE_W); v.describe(0, "The code to scan") }
+            let host: str = host_in(server)
+            v.col("where", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                line(mut v, "h", host, LABEL, REGULAR, l.soft, if wide(mut v, host, LABEL, REGULAR) < w { wide(mut v, host, LABEL, REGULAR) } else { w })
+                centred(mut v, "t", if host.ends_with(".ts.net") { "The phone needs Tailscale turned on. The code works once, for five minutes." } else if host.ends_with(".local") { "The phone has to be on the same network. The code works once, for five minutes." } else { "The code works once, for five minutes." }, LABEL, 17.0, l.faint, w)
+            }
+            push_button(mut v, l, "done", "Cancel", "", .Plain, .Pair(.Close))
+        },
+        .Unshared { port } => {
+            pair_title(mut v, l, "Let your phone reach this Mac", "Your server only answers on this Mac. Tailscale can lead your phone to it. Only devices in your Tailscale network get that far, and they still need a code or an access key.", w)
+            v.row("go", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                push_button(mut v, l, "no", "Cancel", "", .Plain, .Pair(.Close))
+                push_button(mut v, l, "yes", "Share with Tailscale", "", .Primary, .Pair(.Share))
+            }
+            centred(mut v, "undo", "To undo it later: tailscale serve --tcp=$port off", LABEL, 17.0, l.faint, w)
+        },
+        .Alone => pair_trouble(mut v, l, "Your phone cannot reach this Mac yet", "Your server only answers on this Mac. Turn on Tailscale here and on your phone, then try again.", "Try again", w),
+        .Failed { why } => pair_trouble(mut v, l, "That did not work", why, "Try again", w),
+        .Late => pair_trouble(mut v, l, "That code is too old", "Codes work for five minutes.", "New code", w),
+        .Joined => {
+            v.row("dish", ui.Box { w: pt(48.0), h: pt(48.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(l.tint(0.07)) }) }) { mut v => icon(mut v, "g", .Check, 24.0, l.green) }
+            pair_title(mut v, l, "Your phone is connected", "It is signed in as ${s.desk.me.name}.", w)
+            push_button(mut v, l, "done", "Done", "", .Primary, .Pair(.Close))
+            v.key(.Enter, ui.Mods {}, .Pair(.Close))
+        },
+    }
+}
+
+priv fn pair_title(mut v: ui.View<Msg>, l: Look, title: str, about: str, w: f32) {
+    v.col("title", ui.Box { w: pt(w), align: .Center, gap: 6.0 }) { mut v =>
+        words(mut v, "t", title, READ, SEMIBOLD, l.text)
+        centred(mut v, "a", about, ROW, 19.0, l.soft, w)
+    }
+}
+
+priv fn pair_trouble(mut v: ui.View<Msg>, l: Look, title: str, why: str, again: str, w: f32) {
+    pair_title(mut v, l, title, why, w)
+    v.row("go", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+        push_button(mut v, l, "no", "Cancel", "", .Plain, .Pair(.Close))
+        push_button(mut v, l, "yes", again, "", .Primary, .Pair(.Again))
+    }
+}

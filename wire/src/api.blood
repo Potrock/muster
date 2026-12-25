@@ -15,6 +15,21 @@ pub service Api {
     @http.headers(pass: "Authorization")
     fn sign_out(pass: str) -> () fails { http.Answered }
 
+    /// Makes a code that lets one phone sign in as whoever asks. It replaces the one before it.
+    @http.post(path: "/invite")
+    @http.headers(pass: "Authorization")
+    fn invite(pass: str) -> Invite fails { http.Answered }
+
+    /// How that code stands, without saying it again.
+    @http.get(path: "/invite")
+    @http.headers(pass: "Authorization")
+    fn invited(pass: str) -> Invite fails { http.Answered }
+
+    /// Takes it back.
+    @http.delete(path: "/invite")
+    @http.headers(pass: "Authorization")
+    fn uninvite(pass: str) -> () fails { http.Answered }
+
     /// Asks for notifications on the phone that is signed in with `pass`, until it signs out.
     @http.post(path: "/device")
     @http.headers(pass: "Authorization")

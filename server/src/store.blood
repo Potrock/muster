@@ -101,15 +101,53 @@ pub fn rekey_member(handle: str) -> str needs { sql.Db, std.sys.Random } fails {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let _ = tx.exec(sql"UPDATE members SET key_hash = $hashed WHERE id = $id")?
         let _ = tx.exec(sql"DELETE FROM sessions WHERE member_id = $id")?
+        let _ = tx.exec(sql"DELETE FROM invites WHERE member_id = $id")?
     })?
     forget_devices()?
     key
 }
 
-/// Trades an access key for a session id, or `.None` when nobody holds that key.
+/// How long a phone has to sign in with a code: long enough to find the phone and unlock it.
+pub const INVITE_MS: i64 = 5 * 60_000
+
+/// Makes the code that lets this member's next phone in. Any code before it stops working.
+pub fn invite(member: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let code: str = std.enc.hex_str(std.sys.Random.bytes(muster.wire.CODE_LEN / 2)?)
+    let hashed: str = key_hash(code)
+    let until: i64 = now_ms() + INVITE_MS
+    let _ = sql"INSERT INTO invites(member_id, code_hash, until_ms) VALUES($member, $hashed, $until) ON CONFLICT(member_id) DO UPDATE SET code_hash = excluded.code_hash, until_ms = excluded.until_ms, used = 0".exec()?
+    code
+}
+
+@derive(sql.Row, Eq, Show)
+struct Invited { until_ms: i64, used: bool }
+
+/// How this member's last code stands.
+pub fn invited(member: i64) -> muster.wire.Invite needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(i) = sql"SELECT until_ms, used FROM invites WHERE member_id = $member".query_opt<Invited>()? else { return muster.wire.Invite {} }
+    let left: i64 = i.until_ms - now_ms()
+    muster.wire.Invite { left_ms: if left > 0 { left } else { 0 }, used: i.used }
+}
+
+pub fn uninvite(member: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM invites WHERE member_id = $member".exec()? }
+
+/// Who a code lets in. It is used up in the same step, so two phones cannot share one.
+priv fn redeem(hashed: str) -> Option<i64> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at: i64 = now_ms()
+    sql.tx_write(|mut tx: sql.Tx| -> Option<i64> {
+        let member: Option<i64> = tx.scalar_opt<i64>(sql"SELECT member_id FROM invites WHERE code_hash = $hashed AND used = 0 AND until_ms > $at")?
+        if member is .Some(id) { let _ = tx.exec(sql"UPDATE invites SET used = 1 WHERE member_id = $id")? }
+        member
+    })?
+}
+
+/// Trades an access key, or the code from an invite, for a session id. `.None` when it is neither.
 pub fn sign_in(key: str) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let hashed: str = key_hash(key.trim())
-    let .Some(member) = sql.scalar_opt<i64>("SELECT id FROM members WHERE key_hash = ?", [sql.text(hashed)])? else { return .None }
+    let known: Option<i64> = sql.scalar_opt<i64>("SELECT id FROM members WHERE key_hash = ?", [sql.text(hashed)])?
+    // Looking for a code takes the database's only pen, so only what could be one gets that far.
+    if known is .None && key.trim().len() == muster.wire.CODE_LEN { known = redeem(hashed)? }
+    let .Some(member) = known else { return .None }
     let session: str = fresh_key()?
     let session_hash: str = key_hash(session)
     let at: i64 = now_ms()

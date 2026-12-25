@@ -147,6 +147,7 @@ priv fn settle(mut r: ui.app.Runner<Win, Msg>, mut s: State, jobs: std.sync.Sink
     }
     // The desktop shows through the whole window, blurred. The Mac's newer glass only takes in what is inside a
     // window, so behind one it is the same white or black over every desktop.
+    if s.glazed is .None { let _ = r.with_window(.Main) { mut w => { let _ = w.font(SLANT, SLANTED, 0) } } }
     if s.glazed is .None || s.glazed != .Some(s.dark) {
         s.glazed = .Some(s.dark)
         let _ = r.with_window(.Main) { mut w => { let _ = w.set_glass(ui.GlassKnobs { appearance: if s.dark { .Dark } else { .Light }, glass_opacity: 0.0, frost_opacity: 1.0, ..ui.GlassKnobs.glass(.Regular, 0.0) }) } }

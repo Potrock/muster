@@ -1,0 +1,63 @@
+/// Letting a phone in with a code instead of an access key.
+namespace muster.tests
+
+fn turned_away(key: str) -> (u16, str) needs { http.Call } {
+    try { let _ = api().sign_in(muster.wire.SignIn { key: key.clone() })?; (200, "") } catch { e => refusal(e) }
+}
+
+test "a code lets one phone in as whoever made it, and the Mac hears of it" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.App, http.Call.Loopback } {
+        let _ = crew()?
+        let ana: str = pass_for("ana")?
+        assert api().invited(ana)? == muster.wire.Invite {}
+        let made: muster.wire.Invite = api().invite(ana)?
+        assert made.code.len() == muster.wire.CODE_LEN && made.left_ms == muster.INVITE_MS && !made.used
+        // Nobody can read it back, and it is not in the database.
+        let after: muster.wire.Invite = api().invited(ana)?
+        assert after.code.len() == 0 && after.left_ms > 0 && !after.used
+        assert sql.scalar<str>("SELECT code_hash FROM invites", [])? != made.code
+        let phone: str = "Bearer ${api().sign_in(muster.wire.SignIn { key: made.code.clone() })?.token}"
+        assert api().desk(phone, 0)?.me.handle == "ana"
+        assert api().invited(ana)?.used
+        assert turned_away(made.code).0 == 403
+        // The Mac stays signed in, and each signs out for itself.
+        api().sign_out(phone)?
+        assert api().desk(ana, 0)?.me.handle == "ana"
+    }
+}
+
+test "a code stops working when it is old, replaced, taken back, or its member gets a new key" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.App, http.Call.Loopback } {
+        let c: Crew = crew()?
+        let ana: str = pass_for("ana")?
+        let first: str = api().invite(ana)?.code
+        let second: str = api().invite(ana)?.code
+        assert turned_away(first).0 == 403
+        let now: i64 = muster.now_ms()
+        let _ = sql"UPDATE invites SET until_ms = $now".exec()?
+        assert turned_away(second).0 == 403 && turned_away(second).1.contains("too old")
+        assert api().invited(ana)? == muster.wire.Invite {}
+        let third: str = api().invite(ana)?.code
+        api().uninvite(ana)?
+        assert turned_away(third).0 == 403
+        let fourth: str = muster.invite(c.ana)?
+        let _ = muster.rekey_member("ana")?
+        assert turned_away(fourth).0 == 403
+        // One member's code leaves another's alone.
+        let ben: str = pass_for("ben")?
+        let bens: str = api().invite(ben)?.code
+        let _ = muster.invite(c.ana)?
+        assert turned_away(bens).0 == 200
+    }
+}
+
+test "only somebody who is signed in can make a code, see it or take it back" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.App, http.Call.Loopback } {
+        let _ = crew()?
+        for pass in ["", "Bearer ", "Bearer nope"] {
+            assert (try { let _ = api().invite(pass)?; 200 } catch { e => refusal(e).0 }) == 401
+            assert (try { let _ = api().invited(pass)?; 200 } catch { e => refusal(e).0 }) == 401
+            assert (try { api().uninvite(pass)?; 200 } catch { e => refusal(e).0 }) == 401
+        }
+    }
+}

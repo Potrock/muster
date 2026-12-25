@@ -1,0 +1,235 @@
+/// That what an agent writes is read as it was meant, whatever is in it and wherever it stops.
+namespace muster.app.answers.tests
+
+fn shapes(text: str) -> Vec<muster.app.Shape> { [b.shape for b in muster.app.blocks(text)] }
+
+/// The words of every cell of the first table in `text`.
+fn cells(text: str) -> Vec<Vec<str>> {
+    for b in muster.app.blocks(text) { if b.shape == .Table { return [[muster.app.words_in(c) for c in row] for row in b.rows] } }
+    []
+}
+
+/// Each stretch of the first block, with its face.
+fn inks(text: str) -> Vec<(str, muster.app.Ink)> {
+    let b: Vec<muster.app.Block> = muster.app.blocks(text)
+    if b.len() == 0 { [] } else { [(r.text.clone(), r.ink) for r in b[0].runs] }
+}
+
+fn links(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for b in muster.app.blocks(text) { for r in b.runs { if r.link.len() > 0 || r.aside { out.push((r.text.clone(), r.link.clone())) } } }
+    out
+}
+
+test "replies are split into paragraphs, lists and code, with code left as written" {
+    let b: Vec<muster.app.Block> = muster.app.blocks("## Done\nTwo lines\nmake one.\n\n- first\n- second\n\n```sh\na  = 1\n\n**b**\n```")
+    assert [x.shape for x in b] == [muster.app.Shape.Head, .Para, .Para, .Para, .Code]
+    assert b[0].level == 2 && muster.app.bare(b[1]) == "Two lines make one."
+    assert b[2].bead == .Dot && b[3].bead == .Dot && b[1].bead == .None
+    assert b[4].text == "a  = 1\n\n**b**" && b[4].language == "sh"
+}
+
+test "marks in a line are read, and signs that are none stay as they are" {
+    assert inks("run `a_b` **now**") == [("run ", muster.app.Ink.Plain), ("a_b", .Code), (" ", .Plain), ("now", .Strong)]
+    assert inks("*so* and _so_") == [("so", muster.app.Ink.Slant), (" and ", .Plain), ("so", .Slant)]
+    assert inks("2 * 3 ** 4 `x") == [("2 * 3 ** 4 `x", muster.app.Ink.Plain)]
+    assert inks("snake_case_name and \\*this\\*") == [("snake_case_name and *this*", muster.app.Ink.Plain)]
+    let b: Vec<muster.app.Block> = muster.app.blocks("~~old~~ new  \nnext")
+    assert b[0].runs[0].struck && !b[0].runs[1].struck
+    assert b[0].runs[2].text == muster.app.BREAK
+}
+
+test "lists keep their depth, their numbers and what belongs to an item" {
+    let b: Vec<muster.app.Block> = muster.app.blocks("- a\n\t- b\n\n  more\n- [x] done\n- [ ] open\n\n9. nine\n10. ten\n\n    ```\n    code\n    ```\n")
+    assert [x.nest.len() for x in b] == [1, 2, 1, 1, 1, 1, 1, 1]
+    assert [x.bead for x in b] == [muster.app.Bead.Dot, .Dot, .None, .Done, .Todo, .Number(9), .Number(10), .None]
+    // Both numbers leave the same room.
+    assert b[5].nest == [muster.app.Nest.Item(2)] && b[6].nest == b[5].nest
+    assert b[7].shape == .Code && b[7].text == "code"
+}
+
+test "quotes, rules and longer fences are blocks of their own" {
+    let b: Vec<muster.app.Block> = muster.app.blocks("> one\n> two\n\n---\n\n~~~py\n```\n~~~\n\n````\n```\n````")
+    assert [x.shape for x in b] == [muster.app.Shape.Para, .Rule, .Code, .Code]
+    assert b[0].nest == [muster.app.Nest.Quote] && b[1].nest.len() == 0
+    assert b[2].text == "```" && b[2].language == "py" && b[3].text == "```"
+}
+
+test "a table has a head, sides, and rows with as many cells as there are columns" {
+    let b: Vec<muster.app.Block> = muster.app.blocks("Before:\n\n| a | b | c |\n|:--|:-:|--:|\n| 1 | **2** | `x \\| y` |\n| 4 |\n| 5 | 6 | 7 | 8 |\n\nafter")
+    assert [x.shape for x in b] == [muster.app.Shape.Para, .Table, .Para]
+    assert b[1].sides == [ui.Align.Start, .Center, .End]
+    assert b[1].rows[1][1][0].ink == .Strong && b[1].rows[1][2][0] == muster.app.Run { text: "x | y", ink: .Code }
+    assert [r.len() for r in b[1].rows] == [3, 3, 1, 3]
+    assert cells("a | b\n--|--\n1 | 2") == [["a", "b"], ["1", "2"]]
+    // Letters of more than one byte right next to the bars.
+    assert cells("|é|🙂|\n|-|-|\n|日本|👩‍👩‍👧|\n|\\||‮x|") == [["é", "🙂"], ["日本", "👩‍👩‍👧"], ["|", "‮x"]]
+}
+
+test "a line break in a cell is one, and other tags are shown as they are" {
+    let b: Vec<muster.app.Block> = muster.app.blocks("|a|\n|-|\n|x<br>y|")
+    assert [r.text.clone() for r in b[0].rows[1][0]] == ["x", muster.app.BREAK, "y"]
+    assert muster.app.bare(muster.app.blocks("a <b>c</b>")[0]) == "a <b>c</b>"
+    assert muster.app.bare(muster.app.blocks("<script>alert(1)</script>")[0]) == "<script>alert(1)</script>"
+}
+
+test "a table that is still being written is one from its first line" {
+    let whole: str = "The numbers:\n\n| Region | Orders |\n|:--|--:|\n| eu | 1 |\n| us | 2 |"
+    let from: u64 = "The numbers:\n\n| R".len()
+    let most: u64 = 0
+    for n in from..whole.len() + 1 {
+        let b: Vec<muster.app.Block> = muster.app.blocks(whole[0..n])
+        assert (n, [x.shape for x in b]) == (n, [muster.app.Shape.Para, .Table])
+        // It only ever grows.
+        assert b[1].rows.len() >= most
+        most = b[1].rows.len()
+        let last: str = muster.app.bare(b[1])
+        assert !last.contains("--") && !last.contains("|")
+    }
+    assert most == 3
+}
+
+test "a half-written mark does not turn what is above it into something else" {
+    assert shapes("Words\n-") == [muster.app.Shape.Para]
+    assert shapes("Words\n--") == [muster.app.Shape.Para]
+    assert shapes("Words\n=") == [muster.app.Shape.Para]
+    assert shapes("Words\n\n---") == [muster.app.Shape.Para, .Rule]
+    assert shapes("Words\n\n``") == [muster.app.Shape.Para]
+    assert shapes("Words\n\n#") == [muster.app.Shape.Para]
+    assert shapes("Words\n\n```sh\nmake") == [muster.app.Shape.Para, .Code]
+    // Inside code nothing is mended.
+    assert muster.app.blocks("```\n| a |\n-")[0].text == "| a |\n-"
+    assert muster.app.mend("a **bold") == "a **bold"
+}
+
+test "links lead to pages only, and say so when their words name another" {
+    assert links("[the issue](https://a.example/1)") == [("the issue", "https://a.example/1")]
+    assert links("see https://a.example/x.") == [("https://a.example/x", "https://a.example/x")]
+    assert links("www.a.example") == [("www.a.example", "https://www.a.example")]
+    for bad in ["javascript:alert(1)", "file:///etc/passwd", "ssh://a.example", "https://", "https://a.example@evil.example/", "https://exаmple.com/", "//evil.example", "muster://x", "https:/\\evil.example"] { assert "$bad ${links("[x]($bad)").len()}" == "$bad 0" }
+    assert links("[a.example](https://evil.example/login)") == [("a.example", "https://evil.example/login"), (" (evil.example)", "")]
+    assert links("[https://a.example/one](https://a.example/two)") == [("https://a.example/one", "https://a.example/two"), (" (a.example/two)", "")]
+    assert links("[a.exa**mple**](https://evil.example)")[2].0 == " (evil.example)"
+    assert links("[a.example](https://www.a.example/x)").len() == 1
+    assert links("[Release 4.2](https://a.example/x)").len() == 1
+    // What turns letters about is left out of a link's words.
+    assert links("[moc.‮elpmaxe](https://evil.example)")[0].0 == "moc.elpmaxe"
+    assert links("[](https://a.example/x)") == [("a.example", "https://a.example/x")]
+}
+
+test "an address is written the way it is shown" {
+    assert muster.app.address("HTTPS://A.Example/B") == .Some("https://a.example/B")
+    assert muster.app.address("http://a.example:8080/é \"") == .Some("http://a.example:8080/%C3%A9%20%22")
+    assert muster.app.address("é") is .None
+    assert muster.app.address("https://a.example\n.evil.example") is .None
+    assert muster.app.host_of("https://a.example:1/x") == "a.example"
+}
+
+test "a press on a link opens a page and nothing else" {
+    let s: muster.app.State = muster.app.State {}
+    let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+    muster.app.update(mut s, .Visit("file:///etc/passwd"), mut cmds)
+    assert s.wish == muster.app.Wish.Nothing
+    muster.app.update(mut s, .Visit("https://a.example/"), mut cmds)
+    assert s.wish == muster.app.Wish.Open { link: "https://a.example/", copy: "" }
+}
+
+test "columns get what they need, and the long ones share the rest" {
+    assert muster.app.columns([40.0, 60.0], [40.0, 60.0], 300.0) == [40.0, 60.0]
+    assert muster.app.columns([40.0, 500.0], [40.0, 90.0], 300.0) == [40.0, 260.0]
+    // A long head on a short column gives way before the table falls apart.
+    assert muster.app.columns([100.0, 90.0, 500.0], [40.0, 40.0, 150.0], 300.0).len() == 3
+    assert muster.app.columns([200.0, 200.0, 200.0], [120.0, 120.0, 120.0], 300.0).len() == 0
+    assert muster.app.columns([400.0, 400.0], [200.0, 200.0], 300.0) == [150.0, 150.0]
+    assert muster.app.columns([], [], 300.0).len() == 0
+}
+
+struct Page { text: str, w: f32 }
+
+fn draw(p: Page, mut v: ui.View<muster.app.Msg>) {
+    let l: muster.app.Look = muster.app.Look.of(false, false)
+    v.col("page", ui.Box { w: muster.app.pt(p.w) }) { mut v =>
+        muster.app.markdown(mut v, l, "a", p.text, 15.0, l.text, p.w)
+        let _ = muster.app.preview(mut v, l, "b", p.text, 15.0, l.text, p.w, 5)
+    }
+}
+
+/// `text` once as a message and once in a card, `w` wide.
+fn drawn(text: str, w: f32) -> ui.Scene<muster.app.Msg> {
+    let s: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, w + 20.0, 800.0)
+    let shell: ui.FakeShell = ui.FakeShell {}
+    let _ = s.step_with(Page { text: text.clone(), w }, mut shell, ui.OutlineText {}, draw)
+    s
+}
+
+/// Everything painted: each stretch of words and where it ends.
+fn painted(w: ui.Scene<muster.app.Msg>) -> Vec<(str, f32)> {
+    let d: ui.engine.Decl = w.slab.v.decl
+    [(std.bytes.to_str(d.bytes.view_of()[p.byte_off.to_u64()..(p.byte_off + p.byte_len).to_u64()]) ?? "?", p.x + p.w) for p in d.paint_texts]
+}
+
+test "nothing somebody writes can bring it down or paint outside its column" {
+    let wide: str = ""
+    for i in 0..1000 { wide.push("|🙂 cell $i|é|`a \\| b`|x|\n") }
+    let signs: str = ""
+    for _ in 0..3000 { signs.push("[*`_~|<!") }
+    let deep: str = ""
+    for i in 0..60 { for _ in 0..i { deep.push("  ") }; deep.push("- > x\n") }
+    let nasty: Vec<str> = [
+        "", "\n", "|", "||", "|\n|", "|-|", "||\n|-|", "|||\n|-|-|\n|", "```", "~~~", "- ", "-", "1.", "> ", ">>>>>>>>>>>>>>>>", "#", "\u{0}|\u{0}", "\r\n|a|\r\n|-|\r\n|b|\r\n",
+        "| 🙂", "|🙂|\n|-", "|é\\|", "[", "[](", "![](x)", "**", "**é", "~~é", "`é", "<", "&", "\\", "[a]: b", "* * *", "=", "99999999999999999999. x", "999999999. x\n- [ ]", "- [x]",
+        "|a|b|\n|-|-|\n$wide", signs, deep, "|$signs|\n|-|\n|$signs|",
+    ]
+    for text in nasty {
+        for w in [720.0f32, 340.0, 60.0] {
+            for (said, end) in painted(drawn(text, w)) { assert end <= (if w < 100.0 { 200.0 } else { w + 12.0 }) || said.len() < 4 }
+        }
+    }
+    let long: str = "é"
+    for _ in 0..12 { long = "$long$long" }
+    for (_, end) in painted(drawn("$long `$long` [$long](https://a.example/$long)\n\n|$long|b|c|\n|-|-|-|\n|`$long`|$long|$long|", 340.0)) { assert end <= 352.0 }
+}
+
+test "a table of thousands of cells is all there" {
+    let text: str = "|a|b|c|d|e|\n|-|-|-|-|-|\n"
+    for i in 0..1000 { text.push("|$i|🙂|`x`|y|z$i|\n") }
+    assert cells(text).len() == 1001 && cells(text)[1000][4] == "z999"
+    let last: bool = false
+    for (said, _) in painted(drawn(text, 720.0)) { if said == "z999" { last = true } }
+    assert last
+}
+
+test "a card shows the start of a table and says how much is missing" {
+    let text: str = "|a|b|\n|-|-|\n|r1|x|\n|r2|x|\n|r3|x|\n|r4|x|\n|r5|x|\n|r6|x|\n"
+    let shown: Vec<str> = [p.0.clone() for p in painted(drawn(text, 720.0))]
+    let card: Vec<str> = shown[14..].to_vec()
+    assert card[0] == "a" && card.contains("r1") && !card.contains("r6")
+    let rows: u64 = card.filter({ x => x.starts_with("r") && x.len() == 2 }).len()
+    assert card.contains("${6 - rows} more rows")
+    // On one line, a table is passed over for what is said around it.
+    assert muster.app.first_line("|a|b|\n|-|-|\n|1|2|\n\nIt works.") == "It works."
+}
+
+test "only a press opens anything, and a card is pressed as a whole" {
+    let w: ui.Scene<muster.app.Msg> = drawn("[a](https://a.example) and\n\n```\nmake\n```", 720.0)
+    let (pages, copies): (Vec<str>, Vec<str>) = ([], [])
+    for b in w.bindings { for m in b.msgs { match m { .Visit(link) => pages.push(link.clone()), .CopyText(code) => copies.push(code.clone()), _ => assert false } } }
+    assert std.text.join(pages, " ") == "https://a.example"
+    assert std.text.join(copies, " ") == "make"
+}
+
+const EVERYTHING: str = "# One\n#### Four\n*a* ~~b~~ `c` [d](https://a.example) [b.example](https://a.example)\n\n> quoted `code`\n\n- [x] done\n- [ ] open\n  1. deep\n\n|a|b|\n|-|-|\n|`c`|[d](https://a.example)|\n\n```sh\nmake\n```"
+
+test "every word of an answer can be read, in light and in dark" {
+    for dark in [false, true] {
+        let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, 740.0, 1400.0)
+        let shell: ui.FakeShell = ui.FakeShell {}
+        let _ = w.step_with(dark, mut shell, ui.OutlineText {}, { dark, mut v =>
+            let l: muster.app.Look = muster.app.Look.of(dark, false)
+            v.col("page", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(l.pane) }) }) { mut v => muster.app.markdown(mut v, l, "a", EVERYTHING, 15.0, l.text, 720.0) }
+        })
+        let found: Vec<ui.LayoutFinding> = []
+        ui.lint_contrast(w, ui.ContrastConfig { theme: if dark { .Dark } else { .Light } }, mut found)
+        assert std.text.join(["${f.detail} ${f.measured}" for f in found], "\n") == ""
+    }
+}

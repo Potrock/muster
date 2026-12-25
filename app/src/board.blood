@@ -225,7 +225,7 @@ fn topic_card(mut v: ui.View<Msg>, l: Look, s: State, t: muster.wire.Topic, w: f
 fn titled(mut v: ui.View<Msg>, body: str, w: f32) -> Option<u64> {
     let at: u64 = body.find("\n\n") catch { NotFound => return .None }
     let first: Vec<Block> = blocks(body[0..at])
-    if first.len() != 1 || first[0].shape != .Para || body[0..at].contains("\n") || body[at..].trim().len() == 0 { return .None }
+    if first.len() != 1 || first[0].shape != .Para || first[0].nest.len() > 0 || body[0..at].contains("\n") || body[at..].trim().len() == 0 { return .None }
     if wide(mut v, first_line(body), READ, MEDIUM) > w { return .None }
     .Some(at)
 }

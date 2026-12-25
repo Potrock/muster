@@ -1,0 +1,305 @@
+/// What a message says: the blocks and marks of the Markdown agents write. The `md` package reads it; here
+/// it becomes a flat list that can be drawn, counted and cut.
+///
+/// The text is somebody else's. Whatever is in it, reading it takes time in step with its length, and an
+/// address in it is only ever offered, never followed.
+namespace muster.app
+
+/// The face a stretch of text is set in. `Firm` is one step more than plain, for the head of a table.
+@derive(Copy, Eq, Show)
+pub enum Ink { Plain, Firm, Strong, Slant, Code }
+
+/// A stretch of text in one face. A `link` is where a press on it leads, or empty. An `aside` was not
+/// written by the agent: it says where a link leads whose words say something else.
+@derive(Eq, Show)
+pub struct Run { pub text: str, pub ink: Ink = .Plain, pub struck: bool = false, pub link: str = "", pub aside: bool = false }
+
+/// What a run holds where the line ends although there is room left.
+pub const BREAK: str = "\n"
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Para, Head, Code, Rule, Table }
+
+/// What stands before an item of a list.
+@derive(Copy, Eq, Show)
+pub enum Bead { None, Dot, Number(u64), Todo, Done }
+
+/// What a block is inside of, outermost first. An item knows how many digits the longest number of its
+/// list has, so that all of the list starts at the same place.
+@derive(Copy, Eq, Show)
+pub enum Nest { Quote, Item(u64) }
+
+@derive(Eq, Show)
+pub struct Block {
+    pub shape: Shape,
+    pub runs: Vec<Run> = [],
+    /// Code, exactly as it was written, and the language it says it is in.
+    pub text: str = "",
+    pub language: str = "",
+    pub level: u64 = 0,
+    /// Set for the first block of an item.
+    pub bead: Bead = .None,
+    pub nest: Vec<Nest> = [],
+    /// Whether its list has no empty lines between the items.
+    pub snug: bool = false,
+    /// A table's rows, the head first. A row can have fewer cells than there are `sides`, never more.
+    pub rows: Vec<Vec<Vec<Run>>> = [],
+    pub sides: Vec<ui.Align> = [],
+    /// How many lines of code or rows of a table a preview leaves out.
+    pub left: u64 = 0,
+}
+
+/// How deep quotes and lists are shown inside each other. What is deeper stays at this depth, where there
+/// is still room for words.
+const DEEP: u64 = 6
+
+/// Splits a message into blocks.
+pub fn blocks(source: str) -> Vec<Block> {
+    let r: Reader = Reader {}
+    md.parse_events(mend(source), .Gfm) { batch, mut inlines => r.take(batch, mut inlines) }
+    r.out
+}
+
+/// The words of a block without their marks. The cells of a table are set apart by spaces.
+pub fn bare(b: Block) -> str {
+    if b.shape == .Code { return b.text.clone() }
+    let out: str = ""
+    for r in b.runs { out.push(if r.text == BREAK { " " } else { r.text }) }
+    for row in b.rows { for cell in row { for r in cell { out.push(if r.text == BREAK { " " } else { r.text }) }; out.push("  ") } }
+    out
+}
+
+/// A list that is still open: its first block, how deep it is and the digits of its longest number.
+@derive(Copy)
+priv struct Listing { first: u64, depth: u64, digits: u64 }
+
+priv struct Reader {
+    out: Vec<Block> = [],
+    nest: Vec<Nest> = [],
+    lists: Vec<Listing> = [],
+    /// The item that has begun and has no block yet.
+    bead: Bead = .None,
+}
+
+priv fn Reader.take(mut r: Reader, batch: md.Batch, mut inlines: md.Inlines) {
+    for i in 0..batch.events.len() {
+        match batch.events[i] {
+            .Quote { count } => { r.settle(); for _ in 0..count { r.nest.push(.Quote) } },
+            .EndQuote { count } => { r.settle(); for _ in 0..count { let _ = r.nest.pop() ?? Nest.Quote } },
+            .Item { kind, position, task } => {
+                r.settle()
+                if position is .First { .. } { r.lists.push(Listing { first: r.out.len(), depth: r.nest.len(), digits: 0 }); r.nest.push(.Item(0)) }
+                let last: u64 = r.lists.len() - 1
+                r.bead = match task { .Checked => .Done, .Unchecked => .Todo, .None => if kind is .Ordered { start } { .Number(start) } else { .Dot } }
+                if r.bead is .Number(n) { r.lists[last].digits = "$n".len() }
+            },
+            .EndItem => r.settle(),
+            .EndList { count, .. } => { r.settle(); for _ in 0..count { r.end_list() } },
+            .Heading { level, text } => { let runs: Vec<Run> = runs_of(mut inlines, text.slice(batch.text), false); r.add(Block { shape: .Head, level, runs }) },
+            .Para { text, .. } => { let runs: Vec<Run> = runs_of(mut inlines, text.slice(batch.text), false); r.add(Block { shape: .Para, runs, snug: md.is_tight_para(batch.events, i) }) },
+            .Rule => r.add(Block { shape: .Rule }),
+            .Code { info, text } => {
+                let language: str = said(info.slice(batch.text)).trim().split(" ")[0].clone()
+                r.add(Block { shape: .Code, text: said(text.slice(batch.text)).trim_end().clone(), language })
+            },
+            // Tags mean nothing here, and leaving them out could hide something.
+            .Raw { text } => {
+                let runs: Vec<Run> = []
+                for line in said(text.slice(batch.text)).trim().split("\n") { if runs.len() > 0 { runs.push(Run { text: BREAK }) }; runs.push(Run { text: line.clone() }) }
+                r.add(Block { shape: .Para, runs })
+            },
+            .Table { text, layout } => {
+                let whole: [u8] = text.slice(batch.text)
+                let head: Vec<Vec<Run>> = []
+                let sides: Vec<ui.Align> = []
+                for c in batch.columns[layout.start..layout.end] {
+                    head.push(runs_of(mut inlines, c.cell.slice(whole), true))
+                    sides.push(match c.align { .Right => .End, .Center => .Center, _ => .Start })
+                }
+                let rows: Vec<Vec<Vec<Run>>> = [move head]
+                for line in said(whole[layout.body..]).split("\n") { if line.trim().len() > 0 { rows.push(cells_of(mut inlines, line, sides.len())) } }
+                r.add(Block { shape: .Table, rows, sides })
+            },
+        }
+    }
+}
+
+/// An item with nothing in it still has its bead.
+priv fn Reader.settle(mut r: Reader) { if r.bead != .None { r.add(Block { shape: .Para, snug: true }) } }
+
+priv fn Reader.add(mut r: Reader, move b: Block) {
+    b.bead = r.bead
+    r.bead = .None
+    b.nest = r.nest[0..if r.nest.len() < DEEP { r.nest.len() } else { DEEP }].to_vec()
+    r.out.push(move b)
+}
+
+/// Only now is it known how long the numbers got.
+priv fn Reader.end_list(mut r: Reader) {
+    let list: Listing = r.lists.pop() catch { NotFound => return }
+    let _ = r.nest.pop() ?? Nest.Quote
+    if list.depth >= DEEP || list.digits == 0 { return }
+    for i in list.first..r.out.len() { r.out[i].nest[list.depth] = .Item(list.digits) }
+}
+
+priv fn cells_of(mut inlines: md.Inlines, line: str, most: u64) -> Vec<Vec<Run>> {
+    let spans: Vec<md.Span> = []
+    md.split_table_row(line, mut spans)
+    let out: Vec<Vec<Run>> = []
+    for s in spans { if out.len() < most { out.push(runs_of(mut inlines, s.slice(line), true)) } }
+    out
+}
+
+/// Bytes that were cut out of a text between its characters. If that is ever wrong, they are not shown.
+priv fn said(bytes: [u8]) -> str { std.bytes.to_str(bytes) ?? "" }
+
+// ---- marks in a line ----
+
+priv struct Strand {
+    out: Vec<Run> = [],
+    strong: u64 = 0,
+    slant: u64 = 0,
+    struck: u64 = 0,
+    /// Where the open link leads, or nothing when that is no page, and its first run.
+    link: str = "",
+    linked: u64 = 0,
+    /// How many links and pictures are open. A picture in a link belongs to the link.
+    open: u64 = 0,
+}
+
+/// The marks in a paragraph, or in a cell of a table, where `\|` stands for a bar.
+priv fn runs_of(mut inlines: md.Inlines, text: [u8], cell: bool) -> Vec<Run> {
+    let n: Strand = Strand {}
+    if cell { inlines.parse_cell(text) { e => n.take(e) } } else { inlines.parse(text) { e => n.take(e) } }
+    n.out
+}
+
+priv fn Strand.take(mut n: Strand, e: md.Inline) {
+    match e {
+        .Text { text } => n.add(said(text), false),
+        .Code { text } => n.add(said(text), true),
+        .Html { text } => {
+            let tag: str = std.text.ascii_lower_str(said(text)).replace(" ", "")
+            if tag == "<br>" || tag == "<br/>" { n.out.push(Run { text: BREAK }) } else if !tag.starts_with("<!--") { n.add(said(text), false) }
+        },
+        .Autolink { kind, text, .. } => {
+            let words: str = said(text).clone()
+            let to: str = match kind { .Uri => address(words) ?? "", .Www => address("https://$words") ?? "", _ => "" }
+            if n.open == 0 { n.link = to }
+            n.add(words, false)
+            if n.open == 0 { n.link = "" }
+        },
+        .Open { tag } => match tag { .Strong => n.strong += 1, .Em => n.slant += 1, .Del => n.struck += 1 },
+        .Close { tag } => match tag { .Strong => n.strong -= 1, .Em => n.slant -= 1, .Del => n.struck -= 1 },
+        .Link { dest, .. } | .Image { dest, .. } => {
+            if n.open == 0 { n.link = address(said(dest)) ?? ""; n.linked = n.out.len() }
+            n.open += 1
+        },
+        .EndLink | .EndImage => {
+            n.open -= 1
+            if n.open == 0 { n.end_link(e is .EndImage) }
+        },
+        .Break { kind } => if kind is .Hard { n.out.push(Run { text: BREAK }) } else { n.add(" ", false) },
+    }
+}
+
+priv fn Strand.add(mut n: Strand, text: str, code: bool) {
+    let ink: Ink = if code { .Code } else if n.strong > 0 { .Strong } else if n.slant > 0 { .Slant } else { .Plain }
+    // Words that turn the ones around them about could make a link read as another.
+    let words: str = if n.link.len() > 0 { unturned(text) } else { text.clone() }
+    if words.len() == 0 { return }
+    let last: u64 = n.out.len()
+    if last > 0 && !code && last > n.linked {
+        let same: bool = n.out[last - 1].ink == ink && n.out[last - 1].struck == (n.struck > 0) && n.out[last - 1].link == n.link && n.out[last - 1].text != BREAK
+        if same { n.out[last - 1].text.push(words); return }
+    }
+    n.out.push(Run { text: words, ink, struck: n.struck > 0, link: n.link.clone() })
+}
+
+/// Closes a link or a picture. One without words goes by where it leads.
+priv fn Strand.end_link(mut n: Strand, picture: bool) {
+    let words: str = ""
+    for i in n.linked..n.out.len() { words.push(n.out[i].text) }
+    if words.trim().len() == 0 {
+        if n.link.len() > 0 { n.add(host_of(n.link), false) } else if picture { n.add("(picture)", false) }
+    } else if n.link.len() > 0 {
+        let to: str = elsewhere(words, n.link)
+        if to.len() > 0 { n.out.push(Run { text: " ($to)", aside: true }) }
+    }
+    n.link = ""
+    n.linked = n.out.len()
+}
+
+// ---- a message that is not all there ----
+
+/// A message can stop anywhere: while it is being written, or where the server cut it. Its last line is
+/// then read as what it is about to be, so that the start of a table is a table from its first bar and
+/// a lone sign does not turn what is above it into something else.
+pub fn mend(written: str) -> str {
+    let source: str = written[0..written.len() - (if written.ends_with("\n") { 1 } else { 0 })].clone()
+    let from: u64 = (source.rfind("\n") ?? 0) + (if source.contains("\n") { 1 } else { 0 })
+    let last: str = source[from..].trim()
+    if last.len() == 0 || in_code(source[0..from]) { return source }
+    let above: Vec<str> = rows_above(source[0..from])
+    let quiet: bool = only(last, "|:- ")
+    if last.starts_with("|") && above.len() == 0 && !quiet { return "$source\n${divider(last, "")}" }
+    if quiet && above.len() == 1 && above[0].contains("|") { return "${source[0..from]}${divider(above[0], last)}" }
+    let bars: bool = only(last, "| ") && above.len() > 1
+    let sign: bool = last == "-" || last == "*" || last == "+" || last == "=" || last == "`" || last == "``" || last == "~" || last == "~~" || last == "|" || only(last, "#") || only(last, ">")
+    // Under a paragraph, a rule in the making would make it a heading first.
+    let under: bool = (only(last, "-") || only(last, "=")) && source[0..from].trim_end().len() + 1 == from
+    if bars || sign || under { source[0..from].clone() } else { source }
+}
+
+/// Whether `text` has only characters from `set`.
+priv fn only(text: str, set: str) -> bool {
+    let bytes: [u8] = text
+    let allowed: [u8] = set
+    for b in bytes { let ok: bool = false; for a in allowed { if a == b { ok = true } }; if !ok { return false } }
+    true
+}
+
+/// The last lines of `text` up to an empty one, but no more than two, which is all that has to be known.
+priv fn rows_above(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let to: u64 = text.len()
+    while to > 0 && out.len() < 2 {
+        let end: u64 = to - 1
+        let from: u64 = if (try text[0..end].rfind("\n")).ok() is .Some(n) { n + 1 } else { 0 }
+        if text[from..end].trim().len() == 0 { break }
+        out.push(text[from..end].clone())
+        to = from
+    }
+    out
+}
+
+/// The line under a table's head, with as much of it as is there already.
+priv fn divider(head: str, begun: str) -> str {
+    let (cells, have): (Vec<md.Span>, Vec<md.Span>) = ([], [])
+    md.split_table_row(head.trim(), mut cells)
+    md.split_table_row(begun, mut have)
+    let out: str = "|"
+    for i in 0..cells.len() {
+        let c: str = if i < have.len() { said(have[i].slice(begun)).clone() } else { "" }
+        out.push(if c.starts_with(":") && c.len() > 1 && c.ends_with(":") { ":-:|" } else if c.len() > 1 && c.ends_with(":") { "--:|" } else { "---|" })
+    }
+    out
+}
+
+/// Whether `text` ends inside a block of code.
+priv fn in_code(text: str) -> bool {
+    let fence: u8 = 0
+    let long: u64 = 0
+    for raw in text.split("\n") {
+        let line: str = raw.trim_start()
+        if line.len() < 3 { continue }
+        let sign: u8 = line.byte(0)
+        if sign != '`' && sign != '~' { continue }
+        let n: u64 = 0
+        while n < line.len() && line.byte(n) == sign { n += 1 }
+        if n < 3 { continue }
+        if long == 0 { if sign == '~' || !line[n..].contains("`") { fence = sign; long = n } }
+        else if sign == fence && n >= long && line[n..].trim().len() == 0 { long = 0 }
+    }
+    long > 0
+}

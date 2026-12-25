@@ -1,0 +1,181 @@
+/// Tables in what agents write. Every column gets the room its words need. Where that is more than there is,
+/// the long ones are wrapped, and where even that would leave slivers, on a phone, each row becomes a small
+/// group of its own: what it is about, and under it every other cell next to the name of its column.
+namespace muster.app
+
+/// A cell that was measured: how wide it is on one line, and its longest word.
+priv struct Cell { runs: Vec<Run>, words: Vec<Chunk>, most: f32, least: f32 }
+
+priv fn cell_of(mut v: ui.View<Msg>, runs: [Run], ink: Ink, size: f32) -> Cell {
+    let set: Vec<Run> = in_ink(runs, ink)
+    let words: Vec<Chunk> = words_of(mut v, set, size)
+    let (most, least, x): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for w in words {
+        if x + w.solid > most { most = x + w.solid }
+        if w.solid > least { least = w.solid }
+        x = if w.last { 0.0 } else { x + w.w }
+    }
+    Cell { runs: set, words, most, least }
+}
+
+/// How wide each column is, of columns that need `most` on one line and at least `need`, when they share `room`.
+/// Empty when there is not even that for each.
+pub fn columns(most: [f32], need: [f32], room: f32) -> Vec<f32> {
+    let n: u64 = most.len()
+    let sum: f32 = 0.0
+    for w in most { sum += w }
+    let out: Vec<f32> = most.to_vec()
+    if sum <= room { return out }
+    // The short ones stay whole.
+    let left: f32 = room
+    let wide: Vec<u64> = [i for i in 0..n]
+    loop {
+        let fair: f32 = left / wide.len().to_f32()
+        let still: Vec<u64> = [i for i in wide if most[i] > fair]
+        if still.len() == wide.len() || still.len() == 0 { break }
+        for i in wide { if most[i] <= fair { left -= most[i] } }
+        wide = still
+    }
+    // The others start from what they need at least, and share the rest by how much more they have to say.
+    let (base, more): (f32, f32) = (0.0, 0.0)
+    for i in wide {
+        out[i] = if need[i] < most[i] { need[i] } else { most[i] }
+        base += out[i]
+        more += most[i] - out[i]
+    }
+    if base > left {
+        // A short column may have kept a long head whole, at the cost of the others.
+        if wide.len() < n {
+            let (all, spare): (f32, f32) = (0.0, 0.0)
+            for i in 0..n { out[i] = if need[i] < most[i] { need[i] } else { most[i] }; all += out[i]; spare += most[i] - out[i] }
+            if all <= room { for i in 0..n { out[i] += (room - all) * (most[i] - out[i]) / spare }; return out }
+        }
+        // Two columns are read best next to each other, however narrow.
+        if n > 2 { return [] }
+        for i in wide { out[i] = left / wide.len().to_f32() }
+        return out
+    }
+    for i in wide { if more > 0.0 { out[i] += (left - base) * (most[i] - out[i]) / more } }
+    out
+}
+
+/// The most room the longest word of a column can ask for, as a part of the type's size. A longer one is split.
+const WORD: f32 = 11.0
+
+fn set_table(mut v: ui.View<Msg>, h: Hand, b: Block) -> Sheet {
+    let n: u64 = b.sides.len()
+    if n == 0 || b.rows.len() == 0 { return Sheet {} }
+    let size: f32 = h.step(ROW)
+    let narrow: bool = h.w < NARROW
+    // What is said in a cell is not broken into less than this, where it has more to say.
+    let decent: f32 = size * (if narrow { 7.0 } else { 4.5 })
+    let cells: Vec<Vec<Cell>> = []
+    let (most, need): (Vec<f32>, Vec<f32>) = ([0.0 for _ in 0..n], [0.0 for _ in 0..n])
+    for r in 0..b.rows.len() {
+        let row: Vec<Cell> = [cell_of(mut v, c, if r == 0 { .Firm } else { .Plain }, size) for c in b.rows[r]]
+        for i in 0..row.len() {
+            if row[i].most > most[i] { most[i] = row[i].most }
+            // The name of a column may take a line for every word.
+            let least: f32 = if r > 0 && row[i].least < decent { if row[i].most < decent { row[i].most } else { decent } } else if row[i].least > WORD * size { WORD * size } else { row[i].least }
+            if least > need[i] { need[i] = least }
+        }
+        cells.push(move row)
+    }
+    // With many columns they stand closer together.
+    let gaps: Vec<f32> = if narrow { [16.0, 12.0] } else { [24.0, 16.0, 12.0] }
+    for gap in gaps {
+        let widths: Vec<f32> = columns(most, need, h.w - gap * (n - 1).to_f32())
+        if widths.len() > 0 { return side_by_side(mut v, h, b, cells, widths, size, gap) }
+    }
+    stacked(mut v, h, b, cells, size)
+}
+
+priv fn side_by_side(mut v: ui.View<Msg>, h: Hand, b: Block, cells: [Vec<Cell>], widths: [f32], size: f32, gap: f32) -> Sheet {
+    let p: Sheet = Sheet {}
+    let (lead, pad): (f32, f32) = (std.f32.round(size * 1.5), std.f32.round(size * 0.5))
+    let whole: f32 = gap * (widths.len() - 1).to_f32()
+    for w in widths { whole += w }
+    if whole > h.w { whole = h.w }
+    let y: f32 = 0.0
+    for r in 0..cells.len() {
+        let top: f32 = if r == 0 { 0.0 } else { pad }
+        let (tall, x): (f32, f32) = (lead, 0.0)
+        for i in 0..cells[r].len() {
+            let rows: Vec<Row> = rows_of(mut v, cells[r][i].runs, cells[r][i].words, size, widths[i])
+            if lead * rows.len().to_f32() > tall { tall = lead * rows.len().to_f32() }
+            p.put_rows(h, rows, size, lead, x, y + top, widths[i], b.sides[i])
+            x += widths[i] + gap
+        }
+        // Rows that touch would be read as one.
+        p.say(y, top + tall - 1.0, aloud(b, r))
+        y += top + tall + pad
+        if r == 0 || r + 1 < cells.len() || b.left > 0 { p.rects.push(ui.PaintRect { at: ui.Rect.new(0.0, y, whole, 1.0), fill: h.l.line }); y += 1.0 }
+    }
+    p.h = y
+    p.put_left(mut v, h, b, pad, lead)
+    p
+}
+
+/// A table with too many columns for its room.
+priv fn stacked(mut v: ui.View<Msg>, h: Hand, b: Block, cells: [Vec<Cell>], size: f32) -> Sheet {
+    let p: Sheet = Sheet {}
+    let (lead, pad): (f32, f32) = (std.f32.round(size * 1.5), std.f32.round(size * 0.65))
+    let names: f32 = 0.0
+    for i in 1..cells[0].len() { if cells[0][i].most > names { names = cells[0][i].most } }
+    if names > h.w * 0.38 { names = h.w * 0.38 }
+    let quiet: Hand = Hand { color: h.l.faint, ..h }
+    let y: f32 = 0.0
+    // While only its head is there, that is all there is to show.
+    if cells.len() == 1 {
+        for c in cells[0] { let rows: Vec<Row> = rows_of(mut v, c.runs, c.words, size, h.w); p.put_rows(h, rows, size, lead, 0.0, y, h.w, .Start); y += lead * rows.len().to_f32() }
+        p.say(0.0, y, aloud(b, 0))
+    }
+    for r in 1..cells.len() {
+        let from: f32 = y
+        for i in 0..cells[r].len() {
+            if cells[r][i].words.len() == 0 { continue }
+            let named: bool = i > 0 && cells[0][i].words.len() > 0
+            let x: f32 = if named { names + 14.0 } else { 0.0 }
+            let c: Cell = if i == 0 { cell_of(mut v, b.rows[r][0], .Strong, size) } else { cells[r][i].clone() }
+            let rows: Vec<Row> = rows_of(mut v, c.runs, c.words, size, h.w - x)
+            let tall: f32 = lead * rows.len().to_f32()
+            if named {
+                let name: Vec<Run> = [Run { ink: if q.ink == .Code { .Code } else { .Plain }, link: "", ..q.clone() } for q in cells[0][i].runs]
+                let set: Vec<Row> = set_rows(mut v, name, size, names)
+                p.put_rows(quiet, set, size, lead, 0.0, y, names, .Start)
+                if lead * set.len().to_f32() > tall { tall = lead * set.len().to_f32() }
+            }
+            p.put_rows(h, rows, size, lead, x, y, h.w - x, .Start)
+            y += tall + 2.0
+        }
+        p.say(from, y - from, aloud(b, r))
+        y += pad - 2.0
+        if r + 1 < cells.len() || b.left > 0 { p.rects.push(ui.PaintRect { at: ui.Rect.new(0.0, y, h.w, 1.0), fill: h.l.line }); y += 1.0 + pad }
+    }
+    p.h = if cells.len() > 1 && b.left == 0 { y - pad } else { y }
+    p.put_left(mut v, h, b, 0.0, lead)
+    p
+}
+
+/// Says how many rows are left out, if any are.
+priv fn Sheet.put_left(mut p: Sheet, mut v: ui.View<Msg>, h: Hand, b: Block, pad: f32, lead: f32) {
+    if b.left == 0 { return }
+    p.put_note(mut v, h, "${b.left} more ${if b.left == 1 { "row" } else { "rows" }}", 0.0, p.h + pad, lead)
+    p.h += pad + lead
+}
+
+/// A row as it is said: every cell after the name of its column.
+priv fn aloud(b: Block, r: u64) -> str {
+    let out: Vec<str> = []
+    for i in 0..b.rows[r].len() {
+        let (name, said): (str, str) = (words_in(b.rows[0][i]), words_in(b.rows[r][i]))
+        if said.len() > 0 { out.push(if r == 0 || name.len() == 0 { said } else { "$name: $said" }) }
+    }
+    std.text.join(out, ", ")
+}
+
+pub fn words_in(runs: [Run]) -> str {
+    let out: str = ""
+    for r in runs { out.push(if r.text == BREAK { " " } else { r.text }) }
+    out.trim().clone()
+}

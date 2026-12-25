@@ -54,7 +54,7 @@ fn channel(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
     }
     if !writes { return }
     dock(mut v, p, ph.dock_tall(p, mut v) + extra(s)) { mut v =>
-        composer(mut v, p, ph, if s.as_task { "What has to be done?" } else { "Start a topic" }, 1.0, p.dock_w(), true, "Post", { mut v => if s.as_task { givers(mut v, p, s, s.whose, p.dock_w() - 32.0) { who => .Whose(who.clone()) } } else if s.draft.focused { callers(mut v, p, s) } }) { mut v =>
+        composer(mut v, p, ph, if s.as_task { "What has to be done?" } else { "Start a topic" }, 1.0, p.dock_w(), true, "Post", 0, { mut v => if s.as_task { givers(mut v, p, s, s.whose, p.dock_w() - 32.0) { who => .Whose(who.clone()) } } else if s.draft.focused { callers(mut v, p, s) } }) { mut v =>
             tool(mut v, p, "message", "Message", .Note, !s.as_task, .AsTask(false))
             tool(mut v, p, "task", "Task", .Tasks, s.as_task, .AsTask(true))
         }
@@ -107,9 +107,10 @@ fn watchers(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
 fn topic_card(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, t: muster.wire.Topic, channel: bool) {
     let s: muster.app.State = ph.s
     let l: muster.app.Look = p.l
-    let w: f32 = p.col() - 32.0
+    let side: f32 = p.inset() ?? 16.0
+    let w: f32 = p.col() - 2.0 * side
     let lit: bool = ph.is_open(Place { page: .Topic, topic: t.id })
-    v.col("t${t.id}", ui.Box { w: muster.app.pt(p.col()), gap: 10.0, style: v.style(chosen(p, lit)) }) { mut v =>
+    v.col("t${t.id}", ui.Box { w: muster.app.pt(p.col()), gap: 10.0, style: v.style(ui.Style { pad: ui.Insets.xy(side, 16.0), ..chosen(p, lit) }) }) { mut v =>
         v.on_click(.OpenTopic(t.id))
         if lit { v.describe(ui.SELECTED, "") }
         v.row("by", ui.Box { w: muster.app.pt(w), align: .Center, gap: 9.0 }) { mut v =>
@@ -176,7 +177,7 @@ fn topic(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
     }
     let asked: bool = t.task.any({ k => k.state == "blocked" })
     dock(mut v, p, ph.dock_tall(p, mut v) + callers_tall(s)) { mut v =>
-        composer(mut v, p, ph, if s.editing != 0 { "Change your post" } else if asked { "Answer, and the task goes on" } else { "Write a reply" }, 1.0, p.dock_w(), true, if s.editing != 0 { "Save" } else { "Post" }, { mut v => if s.draft.focused && s.editing == 0 { callers(mut v, p, s) } }) { mut v =>
+        composer(mut v, p, ph, if s.editing != 0 { "Change your post" } else if asked { "Answer, and the task goes on" } else { "Write a reply" }, 1.0, p.dock_w(), true, if s.editing != 0 { "Save" } else { "Post" }, 0, { mut v => if s.draft.focused && s.editing == 0 { callers(mut v, p, s) } }) { mut v =>
             if s.editing != 0 { tool(mut v, p, "stop", "Cancel", .Close, false, .Escape) } else { tool(mut v, p, "channel", "#${muster.app.first_line(t.channel)}", .Board, false, .Channel(t.channel.clone())) }
         }
     }
@@ -281,7 +282,7 @@ fn tasks(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
         chips(mut v, p, "channels", list, p.col())
         if one && s.page != .Tasks { button(mut v, p, "add", "Add a task to #${s.channel}", .Plain, p.col(), .Go(.Tasks)) }
         else if one {
-            composer(mut v, p, ph, "What has to be done, and how will you know that it is?", 2.0, p.col(), false, "Add task", { mut _v => }) { mut v => muster.app.line(mut v, "n", "In #${s.channel}", 14.0, muster.app.REGULAR, l.faint, p.col() - 110.0) }
+            composer(mut v, p, ph, "What has to be done, and how will you know that it is?", 2.0, p.col(), false, "Add task", 0, { mut _v => }) { mut v => muster.app.line(mut v, "n", "In #${s.channel}", 14.0, muster.app.REGULAR, l.faint, p.col() - 110.0) }
             givers(mut v, p, s, s.whose, p.col()) { who => .Whose(who.clone()) }
         }
         let .Some(b) = ph.list_board() else { waiting(mut v, p); return }

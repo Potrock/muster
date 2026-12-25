@@ -1,0 +1,40 @@
+/// Letting a phone in by showing it a code. The Mac asks the server for a [[Invite]] and draws a link to
+/// it as a QR code. The phone reads the link and signs in with the code in place of an access key. The
+/// code works once and only for a few minutes, so a picture of the screen is worth nothing afterwards.
+namespace muster.wire
+
+@derive(Eq, Show, std.Json)
+pub struct Invite {
+    /// What the phone signs in with. Only said when the invite is made.
+    pub code: str = "",
+    /// How long it still works.
+    pub left_ms: i64 = 0,
+    /// Whether a phone has signed in with it.
+    pub used: bool = false,
+}
+
+const JOIN: str = "muster://join?code="
+const AT: str = "&server="
+/// How long a code is: 128 random bits, which nobody guesses in a few minutes.
+pub const CODE_LEN: u64 = 32
+
+/// The link a phone's camera opens Muster with.
+pub fn invite_link(server: str, code: str) -> str { "$JOIN$code$AT$server" }
+
+/// The server's address and the code in such a link, or nothing when it is no such link. Anyone can make
+/// one, so what it names is shown to the person before it is used.
+pub fn read_invite(link: str) -> Option<(str, str)> {
+    if link.len() > 400 { return .None }
+    let rest: str = (link.trim().strip_prefix(JOIN) catch { _ => return .None }).clone()
+    let at: u64 = rest.find(AT) catch { _ => return .None }
+    let code: str = rest[0..at].clone()
+    let server: str = rest[at + AT.len()..].clone()
+    if code.len() != CODE_LEN || server.len() == 0 { return .None }
+    for i in 0..code.len() { let c: u8 = code.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return .None } }
+    // Only what an address is made of, so that it cannot show itself as something else.
+    for i in 0..server.len() {
+        let c: u8 = server.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == ':' || c == '/' || c == '[' || c == ']') { return .None }
+    }
+    .Some((server, code))
+}

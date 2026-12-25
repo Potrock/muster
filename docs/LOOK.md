@@ -13,7 +13,7 @@ The values live in `app/src/theme.blood` and nowhere else. `look_tests` in `app`
 |---|---|---|
 | Behind the sidebar | The desktop, blurred by the system, under our own colour at 88% light, 84% dark | Solid |
 | Pages, cards, code, diffs, requests for permission | Solid, always | Solid, always |
-| Composer, bars, round buttons in a header | 92% light, 94% dark, blurred | iOS's own Liquid Glass, clear in light, 70% `afloat` in dark |
+| Composer, bars, round buttons in a header | 92% light, 94% dark, blurred | iOS's own Liquid Glass, without a colour. The composer's is tinted in dark to within a shade of the page |
 | Menus, sheets | 92% light, 94% dark, blurred | Solid |
 | Under what floats | The page fades out over 28 points, then a solid floor | It fades over 26 points and on under the upper 45% of the glass, then the same floor |
 
@@ -25,7 +25,8 @@ The values live in `app/src/theme.blood` and nowhere else. `look_tests` in `app`
   colours came out white; `beyond` in `theme.blood` makes up for it. Check a change here over a real desktop,
   because pictures cannot show it.
 - Glass on the phone is neutral: no colour of ours, no rim, no ring in teal while somebody types. What is
-  chosen on it is a wash of ink at 7%. A hint on glass is in `soft`, since what passes beneath takes a little.
+  chosen on it is a wash of ink at 10%. Plain glass turns something as wide as the composer into a light slab,
+  so in dark that one has `frost: 0.5`, for which `Glass.m` tints it. A hint on glass is in `soft`, since what passes beneath takes a little.
 - The page has to fade under the glass. Left whole, its words could be read behind the labels, and a teal
   bubble coloured the composer.
 - Before iOS 26, and in the drawn pictures of `phone/pictures`, all of this is solid.
@@ -34,14 +35,18 @@ The values live in `app/src/theme.blood` and nowhere else. `look_tests` in `app`
 
 ## Colour
 
+Greys are plain greys. Colour is kept for what means something: teal for what you can do and a breath of it
+behind what you said yourself, amber for what needs you, red and green for what failed or passed.
+
 | Role | Light | Dark | For |
 |---|---|---|---|
-| `ground` | F0F3F4 | 0E1315 | Behind everything |
-| `pane` | FFFFFF | 15191B | Where pages are read |
-| `raised` | FFFFFF | 1B2022 | A card, with a hairline |
-| `afloat` | FFFFFF | 20272A | What floats |
+| `ground` | F3F3F3 | 131313 | Behind everything |
+| `pane` | FFFFFF | 191919 | Where pages are read |
+| `raised` | FFFFFF | 202020 | A card, with a hairline. In dark also the list beside a page on the phone |
+| `afloat` | FFFFFF | 272727 | What floats |
 | `sunken` | a wash | a wash | Code, fields, choices |
-| `text`, `soft`, `faint` | 122023, 45555A, 526166 | E9EEEF, B0BBBE, A2ADB0 | Reading, second, least |
+| `mine` | EAF2F4 | 1D292C | What you said, and the step the agent recommends |
+| `text`, `soft`, `faint` | 1A1A1A, 4E4E4E, 5C5C5C | EDEDED, B9B9B9, A9A9A9 | Reading, second, least |
 | `accent` | 006E83 | 4FCAD6 | What you can do |
 | `amber` | 8A5200 | F0B95A | What needs you, and nothing else |
 | `red`, `green` | C02439, 086E4D | FF8A90, 58D3A2 | Failed or removed, passed or added |
@@ -57,9 +62,21 @@ worked out with a middle grey behind it, which is about what the system's blur m
 - **Space:** 4 within a group, 8 between parts, 16 to 20 inside a card, 28 or more between groups.
 - **Radii nest:** an inner corner is the outer one less the space between. Window pane 12, rows 8,
   quotes 10 to 12, cards 16 to 20, sheets 18, composer 23 (27 on the phone) around a round button.
+  On the phone it is a capsule of one line until somebody writes in it.
 - **Height:** only what floats has a real shadow (28 blur, 8 down, 13% light, 45% dark). The inbox card
   in hand has a small one.
 - **Icons:** one line, 1.65 on a grid of 24, with round corners, in `soft`; in `text` when chosen.
+
+## What agents write
+
+- **Headings** use the sizes there are: 18 semibold for the first two levels, 15 semibold for the third, 15 medium below.
+- **Tables** have no box, only a hairline between rows, in 13 with the head in medium. The first column stands
+  flush with the text. Columns are as wide as their words; too wide a table wraps its long cells, and where that
+  would leave slivers each row becomes a small group: its first cell, then every other cell next to the name of its column.
+- **Code** is all there: a line too long for the box goes on in the next row. Above it are its language and a button that copies it.
+- **Links** are teal, since they can be pressed. One whose words name another address says where it leads.
+- A card only shows the start. It says how many rows or lines are missing, and nothing in it can be pressed by itself.
+- What stops in the middle, because it is still being written or was cut, is shown as what it was about to be.
 
 ## When there is little room, or nothing
 
@@ -69,6 +86,17 @@ worked out with a middle grey behind it, which is about what the system's blur m
   leave the box they are in.
 - **An empty page** says what would be there: an icon in a quiet circle, a few words, one sentence.
 - A window too narrow for the list and the text of a file shows one of them at a time.
+
+## The iPhone Duo
+
+- **Closed**, all that floats makes one column on the right, 48 wide and straight under the clock: how to leave,
+  what can be done here, and the pages at the bottom. That bar ends where the composer does. Its icons have no
+  names. VoiceOver says them.
+- **Open**, the list has a third of the width and at least 290 points, a shade apart from the page and with a
+  hairline between. There is no bar with pages. The list has a menu for them, and search and a new thread below.
+- In that list a name begins where the headings do and has the line to itself. How the thread stands is at the end.
+- The page beside it has 32 points of air on both sides, its name in the middle and nothing around the name.
+- **Half open** the hinge divides the screen, and nothing lies on it. Flat, it doesn't count.
 
 ## Motion
 

@@ -109,6 +109,12 @@ static NSString *const Permission = @"permission", *const Allow = @"allow", *con
     if (![_screen refresh]) [self tend];
 }
 
+- (void)scanned:(NSString *)link {
+    NSData *to = [link dataUsingEncoding:NSUTF8StringEncoding];
+    muster_scanned(_app, to.bytes, to.length);
+    if (![_screen refresh]) [self tend];
+}
+
 // ---- notifications from the server ----
 
 /// Asks iOS where Apple finds this phone, and readies the two answers a question can have. They need the
@@ -271,7 +277,7 @@ static BOOL fromXcode(void) {
     NSString *page = wants[@"open"];
     NSURL *link = [page isKindOfClass:NSString.class] ? [NSURL URLWithString:page] : nil;
     // Only a web page, so that no server can start another app with an address of its own.
-    if ([link.scheme isEqualToString:@"https"]) [UIApplication.sharedApplication openURL:link options:@{} completionHandler:nil];
+    if ([@[@"https", @"http"] containsObject:link.scheme.lowercaseString ?: @""]) [UIApplication.sharedApplication openURL:link options:@{} completionHandler:nil];
     if (![_marks isEqual:wants[@"marks"]]) {
         _marks = wants[@"marks"];
         [NSUserDefaults.standardUserDefaults setObject:_marks forKey:Marks];

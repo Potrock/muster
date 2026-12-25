@@ -1,6 +1,7 @@
 #import "Screen.h"
 #import "BloodApp.h"
 #import "Glass.h"
+#import "Scan.h"
 #import "ui_abi.h"
 #import <QuartzCore/CAMetalLayer.h>
 
@@ -158,6 +159,7 @@ static __unsafe_unretained Screen *drawing;
     if (!_metal) {
         _metal = ui_metal_create((__bridge void *)self.layer, size.width, size.height, scale, false);
         if (!_metal) { NSLog(@"Muster: this device cannot draw with Metal"); return; }
+        [self slant];
     } else if (!CGSizeEqualToSize(size, _size) || scale != _scale) {
         ui_metal_resize(_metal, size.width, size.height, scale);
     }
@@ -238,8 +240,8 @@ static __unsafe_unretained Screen *drawing;
 
 /// Moves the glass to where the picture that was just drawn has it.
 - (void)settle {
-    float at[16 * 5];
-    _shifting = !_glass.hidden && [_glass lay:at count:muster_glass(Core.shared.app, at, 16 * 5)];
+    float at[16 * 6];
+    _shifting = !_glass.hidden && [_glass lay:at count:muster_glass(Core.shared.app, at, 16 * 6)];
 }
 
 - (BOOL)shifting { return _shifting || _followUntil; }
@@ -532,6 +534,7 @@ static __unsafe_unretained Screen *drawing;
     }
     if (keys == -1) [self endEditing:YES];
     [CATransaction commit];
+    if ([wants[@"scan"] boolValue]) [Scan over:self.window.rootViewController found:^(NSString *link) { [Core.shared scanned:link]; }];
     if ([wants[@"buzz"] boolValue]) [[UIImpactFeedbackGenerator new] impactOccurred];
 }
 
@@ -573,6 +576,14 @@ static __unsafe_unretained Screen *drawing;
         UITextField *line = (UITextField *)field;
         if (line.font.pointSize != size) line.font = [UIFont systemFontOfSize:size];
         if (text) line.text = text;
+    }
+}
+
+// Gives the slot for slanted words, SLANT in prose.blood, the system's own face. Without one they are upright.
+- (void)slant {
+    for (NSString *name in @[@".AppleSystemUIFontItalic", @"HelveticaNeue-Italic"]) {
+        const char *spec = name.UTF8String;
+        if (ui_metal_register_face(_metal, 16, (const uint8_t *)spec, strlen(spec), 0)) return;
     }
 }
 

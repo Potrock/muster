@@ -1,0 +1,20 @@
+/// The link in a QR code.
+namespace muster.wire.tests
+
+test "a link leads back to the server and the code it was made from" {
+    let code: str = "0123456789abcdef0123456789abcdef"
+    for server in ["http://mac.tail1234.ts.net:4242", "https://muster.example.com", "http://100.73.1.2:4242", "http://[fd7a::1]:4242"] {
+        assert muster.wire.read_invite(muster.wire.invite_link(server, code)) == .Some((server.clone(), code.clone()))
+    }
+}
+
+test "nothing else is taken for one" {
+    let code: str = "0123456789abcdef0123456789abcdef"
+    for bad in ["", "muster://", "muster://join?code=", "https://example.com", "muster://join?code=$code", "muster://join?code=$code&server=", "muster://join?code=short&server=https://a.b", "muster://join?code=${code}0&server=https://a.b",
+        "muster://join?code=0123456789ABCDEF0123456789abcdef&server=https://a.b", "muster://join?code=$code&server=https://a.b?x=1", "muster://join?code=$code&server=https://good.com@bad.com", "muster://join?code=$code&server=https://a.b\nhttps://c.d", "muster://join?code=$code&server=https://аpple.com", "muster://join?code=éééééééééééééééé&server=https://a.b"] {
+        assert muster.wire.read_invite(bad) is .None
+    }
+    let long: str = "https://"
+    for _ in 0..500 { long.push("a") }
+    assert muster.wire.read_invite(muster.wire.invite_link(long, code)) is .None
+}

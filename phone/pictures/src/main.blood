@@ -28,6 +28,8 @@ fn scene(name: str, shape: str, dark: bool) -> muster.phone.Phone {
     let base: str = match name {
         n if n == "typing" || n == "thread-menu" || n == "snooze" || n == "large" => "thread",
         n if n == "threads" || n == "you" || n == "schedule-form" || n == "inbox-typing" || n == "inbox-large" => "inbox",
+        n if n == "joining" => "sign-in",
+        n if n == "pages" => "working",
         n if n == "post-menu" || n == "topic-task" => "topic",
         _ => name.clone(),
     }
@@ -40,6 +42,8 @@ fn scene(name: str, shape: str, dark: bool) -> muster.phone.Phone {
     if name == "snooze" { p.s.snoozing = 1 }
     if name == "threads" { p.s.page = .Threads }
     if name == "you" { p.s.page = .You }
+    if name == "pages" { p.s.post_menu = muster.phone.MENU }
+    if name == "joining" { p.offered(muster.wire.invite_link("http://miras-macbook-pro.tail1a2b3c.ts.net:4242", "0123456789abcdef0123456789abcdef")) }
     if name == "diff" { p.trail = [muster.phone.Place { page: .Changes, thread: 1 }] }
     if name == "file" { p.trail = [muster.phone.Place { page: .Files, thread: 1, path: p.s.peek.folder.clone() }] }
     if name == "schedule-form" { p.s.page = .Schedules; p.s.schedule_form = true }
@@ -52,7 +56,7 @@ pub fn main() -> u8 {
         let only: str = std.sys.Env.arg(1) ?? ""
         let shape: str = std.sys.Env.arg(2) ?? ""
         let shapes: Vec<str> = if shape == "duo" { [x.clone() for x in SHAPES] } else { [shape] }
-        for name in ["inbox", "inbox-board", "approval", "clear", "threads", "thread", "unfolded", "working", "asking", "wondering", "told", "running", "finished", "stopped", "steps", "output", "change", "asks", "typing", "inbox-typing", "large", "inbox-large", "thread-menu", "snooze", "new", "models", "permission", "changing", "search", "schedules", "schedule-form", "you", "sign-in", "board", "channel", "topic", "post-menu", "tasks", "agents", "signing-in", "signed-out", "way-in", "back-in", "ask", "changes", "diff", "files", "file", "no-changes"] {
+        for name in ["inbox", "inbox-board", "approval", "clear", "threads", "thread", "unfolded", "working", "asking", "wondering", "told", "running", "finished", "stopped", "steps", "output", "change", "asks", "typing", "inbox-typing", "large", "inbox-large", "thread-menu", "snooze", "new", "models", "permission", "changing", "search", "schedules", "schedule-form", "you", "sign-in", "joining", "pages", "board", "channel", "topic", "post-menu", "tasks", "agents", "signing-in", "signed-out", "way-in", "back-in", "ask", "changes", "diff", "files", "file", "no-changes", "answer", "answer-marks", "answer-links", "answer-wide", "answer-half", "answer-draft", "inbox-answer"] {
             if only.len() > 0 && only != "all" && only != name { continue }
             for x in shapes { for dark in [false, true] { shoot(scene(name, x, dark), "$folder/$name${if x.len() > 0 { "-$x" } else { "" }}-${if dark { "dark" } else { "light" }}.png") } }
         }
@@ -63,6 +67,8 @@ pub fn main() -> u8 {
 fn shoot(move p: muster.phone.Phone, path: str) needs { ui.WindowHost } {
     let r: ui.app.Runner<muster.app.Win, muster.app.Msg> = ui.app.Runner.open_headless<muster.app.Win, muster.app.Msg>()
     defer r.close()
+    let _ = r.next(mut p, shell, { _, p, mut v => muster.phone.screen(p, mut v) }, update)
+    let _ = r.with_window(.Main) { mut w => { let _ = w.font(muster.app.SLANT, muster.app.SLANTED, 0) } }
     for _ in 0..4 { let _ = r.next(mut p, shell, { _, p, mut v => muster.phone.screen(p, mut v) }, update); r.invalidate(.Main); r.wake_now() }
     let _ = r.with_window(.Main) { mut w => { let _ = w.screenshot(path) } }
 }

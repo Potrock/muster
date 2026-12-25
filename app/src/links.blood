@@ -1,0 +1,129 @@
+/// Addresses in what agents write. Only pages on the web can be opened, only by a press, and a link whose
+/// words name another place than the one it leads to says so.
+namespace muster.app
+
+/// The page `text` is the address of, written so that a browser reads it the way it is shown here. There is
+/// none for anything but `http` and `https`, and none where the server's name is hidden behind another.
+pub fn address(text: str) -> Option<str> {
+    if text.len() > 4_096 { return .None }
+    let scheme: str = if starts(text, "https://") { "https://" } else if starts(text, "http://") { "http://" } else { return .None }
+    let rest: str = text[scheme.len()..]
+    let end: u64 = first_of(rest, "/?#")
+    if !is_host(rest[0..end]) { return .None }
+    .Some("$scheme${std.text.ascii_lower_str(rest[0..end].clone())}${escaped(rest[end..])}")
+}
+
+/// Whether `text` starts with `what`, in small or capital letters.
+priv fn starts(text: str, what: str) -> bool {
+    if text.len() < what.len() || !text.is_char_boundary(what.len()) { return false }
+    std.text.ascii_lower_str(text[0..what.len()].clone()) == what
+}
+
+/// Where the first of `signs` is in `text`, or its end.
+priv fn first_of(text: str, signs: str) -> u64 {
+    let bytes: [u8] = text
+    let ends: [u8] = signs
+    for i in 0..bytes.len() { for e in ends { if bytes[i] == e { return i } } }
+    bytes.len()
+}
+
+/// A server's name, with a port if there is one. A name before an `@`, as in `bank.example@evil.example`, or
+/// letters that only look like others are not taken.
+priv fn is_host(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len() == 0 || !is_word(bytes[0]) && bytes[0] != '[' { return false }
+    for b in bytes { if !is_word(b) && b != '.' && b != '-' && b != '_' && b != ':' && b != '[' && b != ']' { return false } }
+    true
+}
+
+priv fn is_word(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// The part after the server's name with everything written out that may not stand in an address.
+priv fn escaped(path: str) -> str {
+    let bytes: [u8] = path
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let digits: [u8] = "0123456789ABCDEF"
+    for b in bytes {
+        if b <= ' ' || b >= 0x7f || b == '"' || b == '<' || b == '>' || b == '\\' || b == '^' || b == '`' || b == '{' || b == '|' || b == '}' {
+            out.push_byte('%')
+            out.push_byte(digits[(b / 16).to_u64()])
+            out.push_byte(digits[(b % 16).to_u64()])
+        } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// The server's name in an address, without the port.
+pub fn host_of(link: str) -> str {
+    let at: u64 = link.find("://") catch { NotFound => return "" }
+    let rest: str = link[at + 3..]
+    let name: str = rest[0..first_of(rest, "/?#")]
+    if name.starts_with("[") { name.clone() } else { name[0..first_of(name, ":")].clone() }
+}
+
+/// Where `link` leads, when `words` read like the address of another place. Empty when they do not.
+pub fn elsewhere(words: str, link: str) -> str {
+    let real: str = host_of(link)
+    for word in words.replace("\n", " ").split(" ") {
+        let named: str = named_host(word)
+        if named.len() == 0 { continue }
+        let same: bool = bald(named) == bald(real) || bald(real).ends_with(".${bald(named)}")
+        if !same { return real }
+        // The whole address of another page on the same server.
+        if word.contains("://") && address(word) is .Some(whole) && unslashed(whole) != unslashed(link) { return short_of(link) }
+    }
+    ""
+}
+
+priv fn unslashed(link: str) -> str { if link.ends_with("/") { link[0..link.len() - 1].clone() } else { link.clone() } }
+
+/// How many bytes of brackets and quotes `word` begins with.
+priv fn opened(word: str) -> u64 {
+    let n: u64 = 0
+    loop {
+        let rest: str = word[n..].clone()
+        n += if rest.starts_with("(") || rest.starts_with("<") || rest.starts_with("\"") || rest.starts_with("[") { 1 } else if rest.starts_with("“") { 3 } else { return n }
+    }
+}
+
+priv fn bald(host: str) -> str { if host.starts_with("www.") { host[4..].clone() } else { host.clone() } }
+
+/// An address without what every one begins with, and not much of it.
+priv fn short_of(link: str) -> str {
+    let at: u64 = (link.find("://") ?? 0) + 3
+    let rest: str = link[at..]
+    if rest.len() > 60 { "${rest[0..rest.floor_char_boundary(60)]}…" } else { rest.clone() }
+}
+
+/// The server a word names, when it looks like an address: `example.com/a`, or anything with a scheme.
+priv fn named_host(word: str) -> str {
+    let low: str = std.text.ascii_lower_str(word)
+    let schemed: Option<u64> = (try low.find("://")).ok()
+    let rest: str = if schemed is .Some(n) { low[n + 3..].clone() } else { low[opened(low)..].clone() }
+    let name: str = rest[0..first_of(rest, "/?#:),>")].clone()
+    if (try name.rfind("@")).ok() is .Some(n) { name = name[n + 1..].clone() }
+    while name.ends_with(".") { name = name[0..name.len() - 1].clone() }
+    if schemed is .Some(_) { return name }
+    let dot: u64 = name.rfind(".") catch { NotFound => return "" }
+    // Every address ends in letters, and `4.2` or `v1.10` does not.
+    let ending: [u8] = name[dot + 1..]
+    if dot == 0 || ending.len() < 2 { return "" }
+    for b in ending { if b >= '0' && b <= '9' { return "" } }
+    name
+}
+
+/// `text` without the characters that cannot be seen but turn the ones around them about.
+pub fn unturned(text: str) -> str {
+    let bytes: [u8] = text
+    // All of them begin with one of these, and most text has none.
+    if !bytes.any({ b => b == 0xE2 || b == 0xD8 || b == 0xEF }) { return text.clone() }
+    let out: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        let c: u32 = d.c
+        if !(c == 0x61C || c == 0x200B || c == 0x200E || c == 0x200F || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) || c == 0xFEFF) { out.push(text[at..at + d.len]) }
+        at += d.len
+    }
+    out
+}

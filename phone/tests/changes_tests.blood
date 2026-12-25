@@ -91,7 +91,7 @@ test "every line stays within the page at any width, and a very long file draws 
         let list: ui.Id = muster.phone.text_id(p)
         // Next to the list the lines keep to the column of their page. Alone they go from edge to edge.
         let two: bool = width > 700.0
-        let side: f32 = if two { muster.phone.SIDE } else { 0.0 }
+        let side: f32 = if two { if page.w > 480.0 { muster.phone.AIR } else { muster.phone.SIDE } } else { 0.0 }
         let column: ui.Id = list.child("column")
         let code: ui.Id = if two { column.child("lines").child("code") } else { column.child("code") }
         let .Some(whole) = w.rect_of(code) else { assert false; return }

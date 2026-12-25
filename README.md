@@ -52,17 +52,24 @@ same is `MUSTER_TEAM=ABCDE12345 phone/ios/package.sh --install`. `phone/ios/pack
 in a simulator.
 
 **On an iPhone Duo** the cover shows one page at a time, with the bar down the right edge under the clock.
-Unfolded there are two: the list, and what is open next to it, or above it while the phone stands half open
-like a laptop. Folding keeps what is open, how far it was scrolled and what is being typed. This was tried in
-the simulator, not on a real Duo.
+Unfolded there are two: the list in a third of the width, and what is open next to it, or above it while the
+phone stands half open like a laptop. Folding keeps what is open, how far it was scrolled and what is being
+typed. Folding was tried in the simulator, not yet on a real Duo.
 
 **With iOS 26 or later**, the bars, the round buttons and the box you type in are Liquid Glass. Pages and sheets
 stay solid. Before that, or with Reduce Transparency on, everything is solid. The glass was seen in the
 simulator of an iPhone Duo, not yet on a real iPhone.
 
-**The server has to be within reach.** `127.0.0.1` on the phone is the phone. Away from home, use a server
-with an `https://` address, or a private network such as Tailscale. The app accepts plain `http://` only for
-addresses on a local or private network. A server on your Mac listens to others with `MUSTER_BIND=all`.
+**To connect it, scan a code.** In the Mac app, press the phone next to your name. Point the iPhone's camera at
+the code, or press **Scan code** in Muster on the phone. The code works once, for five minutes, and stops
+working when you close the sheet. You can also type the server's address and your access key.
+
+**The server has to be within reach.** `127.0.0.1` on the phone is the phone. For a server on your own Mac,
+the easy way is Tailscale on both. The sheet with the code finds it, and offers to lead your phone to the
+server with `tailscale serve`, which only devices in your Tailscale network can use.
+`tailscale serve --tcp=4242 off` undoes that. Without Tailscale, use a server with an `https://` address, or
+let a server on your Mac listen to the network at home with `MUSTER_BIND=all`. The app accepts plain `http://`
+only for addresses on a local or private network.
 
 **Without more, notifications come from the phone itself.** While the app is open, and for about 25 seconds
 after you leave it, news arrives at once. After that, iOS decides when the app may look, which can take from

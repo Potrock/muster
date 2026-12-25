@@ -159,14 +159,6 @@ test "the composer replaces a selection, cuts, and undoes" {
     assert d.press(.Copy) == muster.app.Wish.Nothing
 }
 
-test "replies are split into paragraphs, bullets and code, with code left as written" {
-    let b: Vec<muster.app.Block> = muster.app.blocks("## Done\nTwo lines\nmake one.\n\n- first\n- second\n\n```\na  = 1\n\n**b**\n```")
-    assert [x.shape for x in b] == [muster.app.Shape.Head, .Para, .Bullet, .Bullet, .Code]
-    assert b[4].text == "a  = 1\n\n**b**"
-    assert muster.app.spans("run `a_b` **now**") == [("run ", muster.app.Ink.Plain), ("a_b", .Code), (" ", .Plain), ("now", .Strong)]
-    assert muster.app.spans("2 * 3 ** 4 `x") == [("2 * 3 ** 4 `x", muster.app.Ink.Plain)]
-}
-
 test "times, names and addresses read the way people write them" {
     assert muster.app.duration(94_000) == "1m 34s"
     assert muster.app.ago(7_200_000, 0) == "2h"

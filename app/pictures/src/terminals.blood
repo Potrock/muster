@@ -46,12 +46,12 @@ fn open_place(mut s: muster.app.State, name: str) {
     hear(mut s, .Joined { thread: 1 }, mut cmds)
     hear(mut s, .Said { thread: 1, down: .Terminals(if name == "terminal-none" { muster.wire.Terminals {} } else { two }) }, mut cmds)
     if ports {
-        let found: muster.wire.Ports = if name == "ports" { muster.wire.Ports { ports: [muster.wire.Port { port: 5173, program: "node" }, muster.wire.Port { port: 8000, program: "python3.12" }] } } else if name == "ports-sandbox" { muster.wire.Ports { why: "This thread works in a sandbox. Muster cannot open a terminal there yet, or what it serves." } } else { muster.wire.Ports {} }
+        let found: muster.wire.Ports = if name == "ports" { muster.wire.Ports { ports: [muster.wire.Port { port: 5173, program: "node" }, muster.wire.Port { port: 8000, program: "python3.12" }] } } else if name == "ports-sandbox" { muster.wire.Ports { why: muster.wire.IN_SANDBOX } } else { muster.wire.Ports {} }
         hear(mut s, .Said { thread: 1, down: .Ports(found) }, mut cmds)
         if name == "ports" { hear(mut s, .Served { thread: 1, port: 5173, here: 60418, link: "" }, mut cmds); hear(mut s, .Served { thread: 2, port: 3000, here: 51872, link: "" }, mut cmds) }
         return
     }
-    if name == "terminal-none" { hear(mut s, .Said { thread: 1, down: .No { why: "This thread works in a sandbox. Muster cannot open a terminal there yet, or what it serves." } }, mut cmds); return }
+    if name == "terminal-none" { hear(mut s, .Said { thread: 1, down: .No { why: muster.wire.IN_SANDBOX } }, mut cmds); return }
     let shape: muster.wire.Shape = muster.wire.Shape { rows: ((h - 20.0) / 17.0).to_u16(), cols: ((w - 32.0) / 7.8).to_u16(), dark: s.dark }
     let screen: str = if name == "terminal-vim" { a_editor(shape.rows.to_u64(), shape.cols.to_u64()) } else { a_session() }
     hear(mut s, .Said { thread: 1, down: .Screen { id: 7, shape, bytes: std.bytes.of_str(screen) } }, mut cmds)

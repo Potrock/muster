@@ -340,10 +340,21 @@ pub fn scene(name: str, dark: bool) -> muster.app.State {
     if name == "changing" { s.page = .Thread; s.open = 4; s.writing_to = 4; s.thread = .Some(working()); s.choosing = .Model; s.shelf = "codex" }
     if name == "changes" || name == "diff" || name == "files" || name == "file" || name == "no-changes" { s.open = 1; s.thread = .Some(talk()); look_in(mut s, name) }
     if name.starts_with("terminal") || name.starts_with("ports") { s.open = 1; s.thread = .Some(talk()); s.dark = dark; open_place(mut s, name) }
+    if name.contains("answer") && name != "answering" { show_answer(mut s, name) }
     if name == "schedules" { s.page = .Schedules }
     if name == "clear" { for i in 0..s.desk.cards.len() { s.desk.cards[i].unread = false; if s.desk.cards[i].status == "waiting" { s.desk.cards[i].status = "resting" } } }
     if name == "sign-in" { s.page = .SignIn }
     if name == "agents" || name == "signing-in" { s.page = .Agents }
+    if name.starts_with("pair") {
+        let link: str = muster.wire.invite_link("http://miras-macbook-pro.tail1a2b3c.ts.net:4242", "0123456789abcdef0123456789abcdef")
+        let known: muster.app.PairNews = match name {
+            n if n == "pair" => .Ready { server: "http://miras-macbook-pro.tail1a2b3c.ts.net:4242", code: "" },
+            n if n == "pair-share" => .Unshared { port: 4242 },
+            n if n == "pair-alone" => .Alone,
+            _ => .Joined,
+        }
+        s.pairing = muster.app.Pairing { on: true, known: .Some(known), code: if name == "pair" { muster.app.qr_of(link) } else { .None } }
+    }
     if name == "signed-out" || name == "way-in" || name == "back-in" || name == "ask" { s.page = .Thread; s.open = 1; s.thread = .Some(signed_out()) }
     if s.page == .Agents || s.stuck() is .Some(_) { s.doors = muster.app.DoorState { known: .Some(logins(name)), watching: true, leaving: if name == "signing-in" { "antigravity" } else { "" } } }
     s
@@ -355,8 +366,9 @@ pub fn main() -> u8 {
         let only: str = std.sys.Env.arg(1) ?? ""
         let shape: str = std.sys.Env.arg(2) ?? ""
         let at: (f32, f32) = (reading(std.sys.Env.arg(3) ?? ""), reading(std.sys.Env.arg(4) ?? ""))
-        let names: Vec<str> = ["inbox", "approval", "thread", "unfolded", "working", "running", "finished", "stopped", "steps", "output", "change", "asks", "asking", "wondering", "new", "search", "schedules", "clear", "sign-in", "board", "channel", "topic", "tasks", "inbox-board", "told", "models", "permission", "changing", "agents", "signing-in", "signed-out", "way-in", "back-in", "ask", "changes", "files", "file", "no-changes", "terminal", "terminal-vim", "terminal-over", "terminal-lost", "terminal-none", "terminal-end", "terminal-paste", "terminal-find", "ports", "ports-none", "ports-sandbox"]
+        let names: Vec<str> = ["inbox", "approval", "thread", "unfolded", "working", "running", "finished", "stopped", "steps", "output", "change", "asks", "asking", "wondering", "new", "search", "schedules", "clear", "sign-in", "pair", "pair-share", "pair-alone", "pair-done", "board", "channel", "topic", "tasks", "inbox-board", "told", "models", "permission", "changing", "agents", "signing-in", "signed-out", "way-in", "back-in", "ask", "changes", "files", "file", "no-changes", "terminal", "terminal-vim", "terminal-over", "terminal-lost", "terminal-none", "terminal-end", "terminal-paste", "terminal-find", "ports", "ports-none", "ports-sandbox"]
         for name in MORE { names.push(name.clone()) }
+        for name in ANSWERS { names.push(name.clone()) }
         for name in names {
             if only.len() > 0 && only != "all" && only != name { continue }
             for dark in [false, true] { shoot(Shot { s: mac_scene(name, shape, dark), size: window_of(shape), at }, "$folder/$name${if shape.len() > 0 { "-$shape" } else { "" }}-${if dark { "dark" } else { "light" }}.png") }
@@ -391,6 +403,7 @@ fn shoot(move p: Shot, path: str) needs { ui.WindowHost } {
     let r: ui.app.Runner<muster.app.Win, muster.app.Msg> = ui.app.Runner.open_headless<muster.app.Win, muster.app.Msg>()
     defer r.close()
     for i in 0..4 {
+        if i == 1 { let _ = r.with_window(.Main) { mut w => { let _ = w.font(muster.app.SLANT, muster.app.SLANTED, 0) } } }
         let _ = r.next(mut p, shell, { _, p, mut v => draw(p, mut v) }, update)
         if i > 0 && p.at.0 > 0.0 { point(mut r, mut p) }
         r.invalidate(.Main)

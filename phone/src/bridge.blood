@@ -68,6 +68,8 @@ struct Wants {
     /// What waits now, to be handed back when the app starts again.
     marks: str,
     buzz: bool,
+    /// Whether to open the camera for a code.
+    scan: bool,
     signed_in: bool,
     dark: bool,
     /// Where a finger that goes back starts, from the left, and -1 when Back leads nowhere.
@@ -139,28 +141,28 @@ pub fn muster_heed(handle: u64, glass: bool, still: bool, sharp: bool) {
     std.hot.box_put<Held>(handle, move h)
 }
 
-/// Writes where glass goes in the picture that was drawn last: for each thing its left, top, width, height
-/// and corner radius. Returns how many things there are.
+/// Writes where glass goes in the picture that was drawn last: for each thing its left, top, width, height,
+/// corner radius and strength: 1 for plain glass, less for glass that keeps to the colour of the page. Returns how many things there are.
 @export("muster_glass")
 pub fn muster_glass(handle: u64, mut out: [f32]) -> u64 {
     let .Some(h) = std.hot.try_box_take<Held>(handle) else { return 0 }
     defer { std.hot.box_put<Held>(handle, move h) }
     let n: u64 = 0
     for g in panes_of(h.surface.window) {
-        if (n + 1) * 5 > out.len() { break }
-        for k in 0..5 { out[n * 5 + k] = g[k] }
+        if (n + 1) * 6 > out.len() { break }
+        for k in 0..6 { out[n * 6 + k] = g[k] }
         n += 1
     }
     n
 }
 
 /// Everything that floats on glass: see [[Pen.afloat]].
-pub fn panes_of(w: ui.Scene<muster.app.Msg>) -> Vec<[f32; 5]> {
-    let out: Vec<[f32; 5]> = []
+pub fn panes_of(w: ui.Scene<muster.app.Msg>) -> Vec<[f32; 6]> {
+    let out: Vec<[f32; 6]> = []
     for i in 0..w.slab.v.decl.len() {
         let st: ui.Style = w.slab.shown.style[i]
         let r: ui.Rect = w.slab.shown.presented[i]
-        if st.frost > 0.0 && w.slab.shown.alpha[i] > 0.0 && r.w > 0.0 && r.h > 0.0 { out.push([r.x, r.y, r.w, r.h, st.radius]) }
+        if st.frost > 0.0 && w.slab.shown.alpha[i] > 0.0 && r.w > 0.0 && r.h > 0.0 { out.push([r.x, r.y, r.w, r.h, st.radius, st.frost]) }
     }
     out
 }
@@ -323,7 +325,7 @@ pub fn muster_wants(handle: u64, mut out: [u8]) -> u64 {
         copy: match s.wish { .Copy { text } => .Some(text.clone()), .Open { copy, .. } => if copy.len() > 0 { .Some(copy.clone()) } else { .None }, _ => .None },
         open: if s.wish is .Open { link, .. } { .Some(link.clone()) } else { .None },
         notes: [Note { link: link_of(a), title: a.title.clone(), body: muster.app.first_line(a.body) } for a in s.alerts],
-        badge: h.app.marks().len().to_i64(), marks, buzz: h.app.buzz, signed_in: s.page != .SignIn, dark: s.dark,
+        badge: h.app.marks().len().to_i64(), marks, buzz: h.app.buzz, scan: h.app.scan, signed_in: s.page != .SignIn, dark: s.dark,
         back: if h.app.back_from() is .Some(x) { x.to_f64() } else { -1.0 },
     }
     let json: [u8] = std.json.encode<Wants>(wants)
@@ -337,6 +339,7 @@ pub fn muster_wants(handle: u64, mut out: [u8]) -> u64 {
     h.app.s.wish = .Nothing
     h.app.s.alerts.clear()
     h.app.buzz = false
+    h.app.scan = false
     json.len()
 }
 
@@ -350,7 +353,7 @@ fn free(h: Held, field: Field) -> (f32, f32) {
     let pen: Pen = p.pen(if beside { list } else { main }, at)
     // The answer in the inbox has a bar over it, though the inbox itself has none.
     let bar: bool = !is_root(at) || (here.page == .Inbox && p.two() && !beside)
-    let from: f32 = pen.y + (if bar { pen.top + HEAD } else { 0.0 })
+    let from: f32 = pen.y + (if bar { pen.top + HEAD } else if pen.aside is .Some(_) { pen.top } else { 0.0 })
     if !beside && p.s.notice.len() > 0 && h.surface.window.rect_of(ui.key("phone").child("notice").child("card")) is .Some(r) { from = r.y + r.h + 4.0 }
     let to: f32 = pen.y + pen.h
     if beside == p.two() && pen.foot && p.room.keyboard <= p.room.bottom { to -= pen.tabs_up() + TABS }
@@ -417,6 +420,15 @@ pub fn muster_follow(handle: u64, link: [u8]) {
     defer { std.hot.box_put<Held>(handle, move h) }
     let to: str = words(link)
     change(mut h) { mut p, mut cmds => p.follow(to, mut cmds) }
+}
+
+/// Muster's own camera saw a code.
+@export("muster_scanned")
+pub fn muster_scanned(handle: u64, link: [u8]) {
+    let .Some(h) = std.hot.try_box_take<Held>(handle) else { return }
+    defer { std.hot.box_put<Held>(handle, move h) }
+    let to: str = words(link)
+    change(mut h) { mut p, mut cmds => p.scanned(to, mut cmds) }
 }
 
 /// Where Apple finds this phone. `dev` is for an app that came from Xcode.

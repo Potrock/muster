@@ -10,6 +10,8 @@ Package {
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
+        // Reads the Markdown agents write.
+        Dep { name: "md", source: .Blood }
         // For the line that carries terminals and ports, which waits for several things at once.
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         // What draws a terminal, and what a terminal is.

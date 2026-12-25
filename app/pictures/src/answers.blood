@@ -1,0 +1,127 @@
+/// What agents write when they have a lot to say: tables, code, lists in lists and links.
+namespace muster.pictures
+
+/// The screens that show it, on the Mac and on the phone.
+pub const ANSWERS: [str; 7] = ["answer", "answer-marks", "answer-links", "answer-wide", "answer-half", "answer-draft", "inbox-answer"]
+
+const COMPARED: str = """
+## Where the time goes
+
+I timed the nightly import on **all three** clusters. The slow part is `load_prices`, which scans the whole table for every batch:
+
+| Step | Cluster | Time | Rows | What it does |
+|:--|:-:|--:|--:|---|
+| `fetch_files` | a | 2m 10s | 1,204 | Downloads what suppliers sent since the last run |
+| `load_prices` | a | **5h 48m** | 80,331,904 | Looks up every price by `sku \\| region`, without an index |
+| `load_stock` | b | 4m 02s | 2,118,400 | Same pattern, but the index is there |
+| `publish` | c | 31s | 12 | Tells the shop about it |
+
+The index went missing in Monday’s migration. This puts it back without locking the table:
+
+```sql
+CREATE INDEX CONCURRENTLY prices_sku_region
+    ON prices (sku, region)
+    INCLUDE (amount, currency, valid_from);
+```
+
+With the index, the same batch takes 1.8 s instead of 11 minutes. Next I would:
+
+1. Build the index tonight, after the last order
+2. Run the import once by hand and compare the row counts
+3. Add a check to the migration so that this cannot happen again
+"""
+
+const MARKS: str = """
+# Release 4.2
+
+It is *nearly* ready. ~~Two~~ **One** thing is left, see [the open issue](https://github.com/storefront/shop/issues/412) or https://status.example.com/4.2?tab=checks.
+
+## What changed
+
+- Checkout is one page
+  - Saved cards come first
+    - except where the bank asks for a code
+  - Gift codes can be combined
+
+  This needs `PAYMENTS_V2=1` in every region.
+- Delivery slots load in 40 ms
+
+### Before Friday
+
+- [x] Copy the saved cards
+- [x] Run the load test
+- [ ] Switch the last region over
+
+"""
+
+const LINKS: str = """
+> The old checkout stays up for a week.
+> Nobody has to move at once.
+
+10. Tell support
+11. Take the banner down
+
+    ```sh
+    ./deploy.sh --region eu-west --drop-banner \\
+        --note "4.2 is out"
+    ```
+
+Then run `./deploy.sh --region ap-south --drop-banner --note "4.2 is out"`, or:
+
+```
+curl -sS https://status.example.com/api/v2/regions/eu-west/deployments/latest?include=checks,owners,regions&format=json
+```
+
+The guide is at [docs.example.com](https://evil.example/login), it says.
+
+---
+
+Written by hand\\*, not generated.
+"""
+
+const WIDE: str = """
+Here is every region next to the others:
+
+| Region | Orders | Refunds | Failed payments | Median checkout | Slowest 1% | Currency | Tax rules | Carrier | Owner |
+|---|--:|--:|--:|--:|--:|---|---|---|---|
+| eu-west | 48,120 | 212 | 0.4% | 1.2 s | 6.8 s | EUR | `vat_eu_oss` | PostNL, DHL | Mira Okafor |
+| us-east | 91,004 | 1,031 | 1.1% | 1.9 s | 12.4 s | USD | `sales_tax_nexus` | UPS | Tomás Rey |
+| ap-south | 12,877 | 98 | 2.3% | 3.1 s | 19.0 s | INR | `gst_split` | Delhivery | nobody yet |
+
+And two columns, the way most tables are:
+
+| Setting | Value |
+|---|---|
+| `retry_limit` | 3 |
+| `retry_after` | 30 s, doubled each time |
+"""
+
+const HALF: str = """
+The numbers for each region:
+
+| Region | Orders | Refunds |
+|---|--:|--:|
+| eu-west | 48,120 | 212 |
+| us-east | 91,
+"""
+
+/// A reply with short lines, a long one and a path that is wider than the composer of a phone.
+const DRAFT: str = "Yes, build it tonight. Two things first:\n\n- keep the old index until the counts match, and tell me when they do not\n- log to /var/log/storefront/import/2026-12-24/prices_sku_region.concurrently.log\n\nThen merge it."
+
+/// One of the answers above, as the end of a turn.
+fn answered(name: str) -> muster.wire.Thread {
+    let body: str = match name { "answer-marks" => MARKS, "answer-links" => LINKS, "answer-wide" => WIDE, "answer-half" => HALF, _ => COMPARED }
+    muster.wire.Thread {
+        id: 1, turn: 3, steps: [], approvals: [], since_ms: 0, doing: "",
+        entries: [event(1, "message", "Mira Okafor", "Why did last night’s import take six hours?", "", 0, 9), event(5, "finish", "Agent", body.trim(), "", 94_000, 4)],
+    }
+}
+
+/// The app with one of them open.
+fn show_answer(mut s: muster.app.State, name: str) {
+    if name == "inbox-answer" { for x in mut s.desk.inbox { x.word = COMPARED }; return }
+    s.page = .Thread
+    s.open = 1
+    s.thread = .Some(answered(name))
+    if name == "answer-draft" { s.draft = muster.app.Draft.new(DRAFT); s.draft.focused = true }
+}

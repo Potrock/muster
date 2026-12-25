@@ -28,10 +28,10 @@ VERSION="${MUSTER_VERSION:-0.1.0}"
 [[ "$ID" =~ ^[A-Za-z0-9.-]+$ ]] || die "invalid identifier: $ID"
 
 SET=(SYMROOT="$ROOT/build/ios" OBJROOT="$ROOT/build/ios/work" PRODUCT_BUNDLE_IDENTIFIER="$ID" MARKETING_VERSION="$VERSION")
-build() { xcodebuild -quiet -project "$HERE/Muster.xcodeproj" -target Muster -configuration Release "$@" "${SET[@]}" build; }
+build() { xcodebuild -quiet -project "$HERE/Muster.xcodeproj" -configuration Release "$@" "${SET[@]}" build; }
 
 if [[ "$MODE" != --install ]]; then
-  build -sdk iphonesimulator -arch arm64
+  build -target Muster -sdk iphonesimulator -arch arm64
   APP="$ROOT/build/ios/Release-iphonesimulator/Muster.app"
   printf '%s\n' "$APP"
   if [[ "$MODE" == --simulator ]]; then
@@ -45,17 +45,19 @@ fi
 LIST="$(mktemp)"
 trap 'rm -f "$LIST"' EXIT
 xcrun devicectl list devices --json-output "$LIST" >/dev/null
-PHONE="$(python3 -I - "$LIST" <<'PY'
+# A phone that was just plugged in does not say yet that it is a physical one.
+read -r PHONE UDID < <(python3 -I - "$LIST" <<'PY'
 import json, sys
 for d in json.load(open(sys.argv[1]))["result"]["devices"]:
-    if d["hardwareProperties"].get("deviceType") == "iPhone" and d["hardwareProperties"].get("reality") == "physical" and d["connectionProperties"].get("pairingState") == "paired":
-        print(d["identifier"]); break
+    if d["hardwareProperties"].get("deviceType") == "iPhone" and d["hardwareProperties"].get("reality") != "simulated" and d["connectionProperties"].get("pairingState") == "paired":
+        print(d["identifier"], d["hardwareProperties"]["udid"]); break
 PY
-)"
-[[ -n "$PHONE" ]] || die "no iPhone found; connect it, unlock it and trust this Mac"
+) || true
+[[ -n "${UDID:-}" ]] || die "no iPhone found; connect it, unlock it and trust this Mac"
 SET+=(DEVELOPMENT_TEAM="$MUSTER_TEAM")
 if [[ "${MUSTER_PUSH:-0}" == 1 ]]; then SET+=(CODE_SIGN_ENTITLEMENTS=Muster/Push.entitlements); fi
-build -sdk iphoneos -allowProvisioningUpdates
+# Apple only lets the app onto phones the team has registered, so this registers the one that is connected.
+build -scheme Muster -destination "id=$UDID" -allowProvisioningUpdates -allowProvisioningDeviceRegistration
 APP="$ROOT/build/ios/Release-iphoneos/Muster.app"
 xcrun devicectl device install app --device "$PHONE" "$APP"
 printf '%s\n' "$APP"

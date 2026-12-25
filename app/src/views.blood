@@ -49,6 +49,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         }
         if s.snoozing != 0 { snooze_menu(mut v, l, s) }
         if s.choosing != .Nothing { chooser_sheet(mut v, l, s) }
+        if s.pairing.on { pair_sheet(mut v, l, s) }
         if s.notice.len() > 0 && s.page != .SignIn { notice(mut v, l, s, size.w) }
     }
 }
@@ -144,8 +145,9 @@ fn sidebar(mut v: ui.View<Msg>, l: Look, s: State, h: f32) {
         v.rect("rule", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
         v.row("me", ui.Box { h: pt(46.0), align: .Center, gap: 9.0, pad: ui.Insets { left: 8.0 } }) { mut v =>
             face(mut v, l, "face", s.desk.me.name, 24.0)
-            line(mut v, "name", s.desk.me.name, ROW, REGULAR, l.text, inner - 59.0 - button_width(mut v, "Sign out", .Quiet))
+            line(mut v, "name", s.desk.me.name, ROW, REGULAR, l.text, inner - 98.0 - button_width(mut v, "Sign out", .Quiet))
             v.space()
+            icon_button(mut v, l, "phone", "Connect a phone", .Phone, s.pairing.on, .Pair(.Open))
             push_button(mut v, l, "out", "Sign out", "", .Quiet, .SignOut)
         }
     }

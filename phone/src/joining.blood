@@ -1,0 +1,68 @@
+/// Signing in with the code a Mac shows, scanned here or with the iPhone's own camera.
+namespace muster.phone
+
+/// A code that was opened from somewhere else, and waits for the person to say yes.
+@derive(Eq, Show)
+pub struct Offer { pub server: str, pub code: str }
+
+/// What a link has to say, or why it is no use.
+priv fn read_offer(link: str) -> Result<Offer, str> {
+    let .Some((server, code)) = muster.wire.read_invite(link) else { return .Err("That is not a code from Muster.") }
+    if !server.starts_with("http://") && !server.starts_with("https://") { return .Err("That is not a code from Muster.") }
+    if server.starts_with("http://") && !is_near(host_of(server)) { return .Err("That code leads to a server on the internet without https.") }
+    .Ok(Offer { server, code })
+}
+
+/// A `muster://` link was opened: by the camera, which means well, or by any web page. So it only asks.
+pub fn Phone.offered(mut p: Phone, link: str) {
+    match read_offer(link) {
+        .Err(why) => p.s.notice = why,
+        .Ok(o) => {
+            // What was kept from last time may still turn out to be a session.
+            if p.s.page == .SignIn { p.offer_in = .Some(o); p.s.notice = ""; p.keys = .Leave }
+            else { p.s.notice = ALREADY }
+        },
+    }
+}
+
+const ALREADY: str = "This iPhone is connected already. Sign out first to connect it to another server."
+
+/// Somebody pointed Muster's own camera at a code, so there is nothing left to ask.
+pub fn Phone.scanned(mut p: Phone, link: str, mut cmds: ui.Cmds<muster.app.Msg>) {
+    if p.s.page != .SignIn { return }
+    match read_offer(link) { .Err(why) => p.s.notice = why, .Ok(o) => p.join(o, mut cmds) }
+}
+
+priv fn Phone.join(mut p: Phone, o: Offer, mut cmds: ui.Cmds<muster.app.Msg>) {
+    p.offer_in = .None
+    p.s.address = o.server.clone()
+    p.s.key = o.code.clone()
+    p.on(.SignIn, mut cmds)
+}
+
+/// The presses that only a phone has. Returns whether this was one.
+fn Phone.joins(mut p: Phone, msg: muster.app.PairMsg, mut cmds: ui.Cmds<muster.app.Msg>) -> bool {
+    match msg {
+        .Scan => { p.scan = true; p.s.notice = ""; p.keys = .Leave },
+        .Join => { let .Some(o) = std.mem.take(mut p.offer_in) else { return true }; p.join(o, mut cmds) },
+        .Refuse => p.offer_in = .None,
+        _ => return false,
+    }
+    true
+}
+
+/// After news about the session: a used code is worth nothing, and whoever is signed in needs none.
+fn Phone.settle_offer(mut p: Phone) {
+    if p.s.page != .SignIn && p.offer_in is .Some(_) { p.offer_in = .None; p.s.notice = ALREADY }
+    if p.s.page == .SignIn && !p.s.signing_in && p.s.key.len() == muster.wire.CODE_LEN { p.s.key = "" }
+}
+
+/// Asks whether to connect to the server a link names.
+fn joining(mut v: ui.View<muster.app.Msg>, p: Pen, o: Offer) {
+    muster.app.words(mut v, "t", "Connect to this server?", p.z(28.0), muster.app.SEMIBOLD, p.l.text)
+    say(mut v, p, "sub", "Only go on if you just scanned this code from your own Mac, or from somebody on your team.", 15.5, p.l.soft, p.col())
+    v.col("host", ui.Box { w: muster.app.pt(p.col()), style: v.style(ui.Style { pad: ui.Insets.all(16.0), ..p.l.quote(16.0) }) }) { mut v => say(mut v, p, "t", muster.app.host_in(o.server), 16.0, p.l.text, p.col() - 32.0) }
+    v.spacer("gap", muster.app.pt(1.0), muster.app.pt(4.0))
+    button(mut v, p, "yes", "Connect", .Primary, p.col(), .Pair(.Join))
+    button(mut v, p, "no", "Not now", .Quiet, p.col(), .Pair(.Refuse))
+}

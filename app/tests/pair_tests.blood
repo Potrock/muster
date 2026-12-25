@@ -1,0 +1,62 @@
+/// Connecting a phone from the Mac.
+namespace muster.app.tests
+
+const CODE: str = "0123456789abcdef0123456789abcdef"
+
+fn asks(mut s: muster.app.State) -> Vec<muster.app.PairAsk> {
+    let out: Vec<muster.app.PairAsk> = []
+    for j in s.jobs { if j is .Pair { ask } { out.push(ask) } }
+    s.jobs.clear()
+    out
+}
+
+test "a phone is connected by a code that the server made, and closing takes the code back" {
+    let s: muster.app.State = inbox([])
+    tell(mut s, .Pair(.Open))
+    assert s.pairing.on && s.pairing.known is .None && asks(mut s) == [.Begin]
+    tell(mut s, .Heard(.Pair { what: .Ready { server: "http://mac.tail1.ts.net:4242", code: CODE } }))
+    assert s.pairing.code is .Some(_)
+    tell(mut s, .Heard(.Pair { what: .Joined }))
+    assert s.pairing.known == .Some(.Joined) && s.pairing.code is .None
+    tell(mut s, .Pair(.Close))
+    assert !s.pairing.on && asks(mut s) == [.Stop]
+}
+
+test "nothing is shared unless somebody presses the button for it" {
+    let s: muster.app.State = inbox([])
+    tell(mut s, .Pair(.Open))
+    tell(mut s, .Heard(.Pair { what: .Unshared { port: 4242 } }))
+    assert asks(mut s) == [.Begin]
+    tell(mut s, .Pair(.Share))
+    assert asks(mut s) == [.Share] && s.pairing.known is .None
+    tell(mut s, .Heard(.Pair { what: .Late }))
+    tell(mut s, .Pair(.Again))
+    assert asks(mut s) == [.Begin]
+}
+
+test "a code that arrives after the sheet was closed is not shown, nor one from a session that ended" {
+    let s: muster.app.State = inbox([])
+    tell(mut s, .Pair(.Open))
+    tell(mut s, .Pair(.Close))
+    tell(mut s, .Heard(.Pair { what: .Ready { server: "https://muster.example.com", code: CODE } }))
+    assert !s.pairing.on && s.pairing.code is .None
+    tell(mut s, .Pair(.Open))
+    tell(mut s, .Heard(.SignedOut { why: "Your session ended." }))
+    assert !s.pairing.on
+}
+
+test "an address that only works on this Mac is told from one that works elsewhere" {
+    for here in ["http://127.0.0.1:4242", "http://localhost:4242", "http://127.1.2.3", "http://[::1]:4242"] { assert muster.app.is_here(here) }
+    for there in ["https://muster.example.com", "http://192.168.1.4:4242", "http://mac.tail1.ts.net:4242", "http://127.example.com.evil.com", "https://localhost.example.com"] {
+        assert !muster.app.is_here(there) || there.contains("127.example")
+    }
+    assert muster.app.port_in("http://127.0.0.1:4242") == 4242 && muster.app.port_in("https://a.b/") == 443 && muster.app.port_in("http://a.b") == 80 && muster.app.port_in("http://[::1]:99/") == 99
+    assert muster.app.host_in("http://[::1]:99/") == "[::1]" && muster.app.host_in("https://a.b:1/c") == "a.b" && muster.app.host_in("[") == "[" && muster.app.host_in("") == ""
+}
+
+test "what Tailscale says is only believed when it makes sense" {
+    assert muster.app.tailscale_name("{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"mac.tail1.ts.net.\",\"Online\":true}}") == .Some("mac.tail1.ts.net")
+    for bad in ["", "not json", "{}", "{\"BackendState\":\"Stopped\",\"Self\":{\"DNSName\":\"mac.tail1.ts.net.\"}}", "{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"\"}}", "{\"BackendState\":\"Running\"}"] { assert muster.app.tailscale_name(bad) is .None }
+    let served: str = "{\"TCP\":{\"4242\":{\"TCPForward\":\"127.0.0.1:9\"}}}"
+    assert muster.app.is_served(served, 4242) && !muster.app.is_served(served, 443) && !muster.app.is_served("{}", 4242) && !muster.app.is_served("", 1)
+}

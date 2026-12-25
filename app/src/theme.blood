@@ -25,6 +25,8 @@ pub struct Look {
     pub faint: ui.Color,
     pub accent: ui.Color,
     pub accent_wash: ui.Color,
+    /// Behind what you said yourself: a breath of the accent.
+    pub mine: ui.Color,
     /// Only for what is waiting for a person.
     pub amber: ui.Color,
     pub amber_wash: ui.Color,
@@ -62,20 +64,20 @@ pub fn Look.of(dark: bool, glass: bool) -> Look {
     if dark {
         return Look {
             dark, glass,
-            ground: (beyond(glass, 0x0E1315, 0.84), beyond(glass, 0x0C1012, 0.84)),
-            pane: rgb(0x15191B), panel: rgb(0x15191B), raised: rgb(0x1B2022), sunken: ui.Color.from_rgb(0xDDF3F6, 0.010), afloat: sheer(glass, 0x20272A, 0.94),
-            line: ui.Color.from_rgb(0xDDF3F6, 0.018), rim: ui.Color.from_rgb(0xDDF3F6, 0.034), text: rgb(0xE9EEEF), soft: rgb(0xB0BBBE), faint: rgb(0xA2ADB0),
-            accent: rgb(0x4FCAD6), accent_wash: ui.Color.from_rgb(0x2FB6C4, 0.06), amber: rgb(0xF0B95A), amber_wash: ui.Color.from_rgb(0xF5B23C, 0.025), amber_dot: rgb(0xF2B544),
-            red: rgb(0xFF8A90), green: rgb(0x58D3A2), ink: rgb(0xE9EEEF), on_ink: rgb(0x15191B), on_accent: rgb(0x04262C),
+            ground: (beyond(glass, 0x131313, 0.84), beyond(glass, 0x111111, 0.84)),
+            pane: rgb(0x191919), panel: rgb(0x191919), raised: rgb(0x202020), sunken: ui.Color.from_rgb(0xFFFFFF, 0.010), afloat: sheer(glass, 0x272727, 0.94),
+            line: ui.Color.from_rgb(0xFFFFFF, 0.018), rim: ui.Color.from_rgb(0xFFFFFF, 0.034), text: rgb(0xEDEDED), soft: rgb(0xB9B9B9), faint: rgb(0xA9A9A9), mine: rgb(0x1D292C),
+            accent: rgb(0x4FCAD6), accent_wash: ui.Color.from_rgb(0x2FB6C4, 0.035), amber: rgb(0xF0B95A), amber_wash: ui.Color.from_rgb(0xF5B23C, 0.025), amber_dot: rgb(0xF2B544),
+            red: rgb(0xFF8A90), green: rgb(0x58D3A2), ink: rgb(0xEDEDED), on_ink: rgb(0x191919), on_accent: rgb(0x04262C),
         }
     }
     Look {
         dark, glass,
-        ground: (beyond(glass, 0xF0F3F4, 0.88), beyond(glass, 0xECF0F1, 0.88)),
-        pane: rgb(0xFFFFFF), panel: rgb(0xFFFFFF), raised: rgb(0xFFFFFF), sunken: ui.Color.from_rgb(0x0B2E36, 0.07), afloat: sheer(glass, 0xFFFFFF, 0.92),
-        line: ui.Color.from_rgb(0x0B2E36, 0.10), rim: ui.Color.from_rgb(0x0B2E36, 0.13), text: rgb(0x122023), soft: rgb(0x45555A), faint: rgb(0x526166),
-        accent: rgb(0x006E83), accent_wash: ui.Color.from_rgb(0x12A3B4, 0.16), amber: rgb(0x8A5200), amber_wash: ui.Color.from_rgb(0xFFC933, 0.18), amber_dot: rgb(0xF2A01E),
-        red: rgb(0xC02439), green: rgb(0x086E4D), ink: rgb(0x1B282B), on_ink: rgb(0xFFFFFF), on_accent: rgb(0xFFFFFF),
+        ground: (beyond(glass, 0xF3F3F3, 0.88), beyond(glass, 0xEFEFEF, 0.88)),
+        pane: rgb(0xFFFFFF), panel: rgb(0xFFFFFF), raised: rgb(0xFFFFFF), sunken: ui.Color.from_rgb(0x000000, 0.055), afloat: sheer(glass, 0xFFFFFF, 0.92),
+        line: ui.Color.from_rgb(0x000000, 0.09), rim: ui.Color.from_rgb(0x000000, 0.12), text: rgb(0x1A1A1A), soft: rgb(0x4E4E4E), faint: rgb(0x5C5C5C), mine: rgb(0xEAF2F4),
+        accent: rgb(0x006E83), accent_wash: ui.Color.from_rgb(0x12A3B4, 0.11), amber: rgb(0x8A5200), amber_wash: ui.Color.from_rgb(0xFFC933, 0.18), amber_dot: rgb(0xF2A01E),
+        red: rgb(0xC02439), green: rgb(0x086E4D), ink: rgb(0x222222), on_ink: rgb(0xFFFFFF), on_accent: rgb(0xFFFFFF),
     }
 }
 
@@ -91,7 +93,7 @@ pub fn Look.sheet(l: Look, radius: f32) -> ui.Style {
 }
 
 /// The fill of a sheet with a lot to read on it.
-pub fn Look.dense(l: Look) -> ui.Color { if l.dark { rgb(0x20272A) } else { rgb(0xFFFFFF) } }
+pub fn Look.dense(l: Look) -> ui.Color { if l.dark { rgb(0x272727) } else { rgb(0xFFFFFF) } }
 
 /// The place you are in, in a list of places.
 pub fn Look.chosen(l: Look, on: bool, radius: f32) -> ui.Style {
@@ -100,14 +102,14 @@ pub fn Look.chosen(l: Look, on: bool, radius: f32) -> ui.Style {
 
 /// The one that holds, of a few choices that share a track.
 pub fn Look.thumb(l: Look) -> ui.Style {
-    ui.Style { corners: .Capsule, bg: .Some(if l.dark { ui.Color.from_rgb(0xDDF3F6, 0.036) } else { rgb(0xFFFFFF) }), shadow_blur: 5.0, shadow_dy: 1.0, shadow_alpha: if l.dark { 0.2 } else { 0.12 } }
+    ui.Style { corners: .Capsule, bg: .Some(if l.dark { ui.Color.from_rgb(0xFFFFFF, 0.036) } else { rgb(0xFFFFFF) }), shadow_blur: 5.0, shadow_dy: 1.0, shadow_alpha: if l.dark { 0.2 } else { 0.12 } }
 }
 
 /// A row that can be pressed and stands among others like it. Its fill sets it apart, not a line.
 /// `first` is the one to take when nothing speaks against it.
 pub fn Look.offer(l: Look, first: bool, radius: f32) -> ui.Style {
     ui.Style {
-        radius, corners: .Squircle, bg: .Some(if first { l.accent_wash } else { l.sunken }),
+        radius, corners: .Squircle, bg: .Some(if first { l.mine } else { l.sunken }),
         hover_bg: .Some(if first { l.accent.with_alpha(if l.dark { 0.13 } else { 0.18 }) } else { l.tint(if l.dark { 0.08 } else { 0.14 }) }), pressed_bg: .Some(l.accent.with_alpha(0.2)),
     }
 }

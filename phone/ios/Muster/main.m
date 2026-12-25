@@ -60,6 +60,12 @@ static NSString *const News = @"app.muster.news";
     [_window.rootViewController loadViewIfNeeded];
     Core.shared.screen = self.screen;
     [_window makeKeyAndVisible];
+    [self scene:scene openURLContexts:options.URLContexts];
+}
+
+/// The iPhone's camera, or anything else, opened a link to Muster.
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts {
+    for (UIOpenURLContext *c in contexts) if ([c.URL.scheme isEqualToString:@"muster"]) [Core.shared follow:c.URL.absoluteString];
 }
 
 - (void)sceneWillEnterForeground:(UIScene *)scene {

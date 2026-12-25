@@ -48,6 +48,10 @@ pub struct Phone {
     pub watched: Option<muster.app.View> = Option.None,
     /// Which place in the inbox the open thread was taken from.
     pub held: u64 = 0,
+    /// A server that a link wants to connect this phone to.
+    pub offer_in: Option<Offer> = Option.None,
+    /// Whether to open the camera.
+    pub scan: bool = false,
 }
 
 pub fn Phone.place(p: Phone) -> Place {
@@ -76,6 +80,7 @@ priv fn has_form(s: muster.app.State) -> bool {
 
 /// Handles a message as the phone does: it remembers the way back, and leaves the rest to the app.
 pub fn Phone.on(mut p: Phone, move msg: muster.app.Msg, mut cmds: ui.Cmds<muster.app.Msg>) {
+    if msg is .Pair(what) && p.joins(what, mut cmds) { return }
     if msg is .Escape && !has_form(p.s) {
         if p.s.schedule_form { muster.app.update(mut p.s, .ScheduleForm(false), mut cmds); p.keys = .Leave } else { p.back(mut cmds) }
         return
@@ -104,7 +109,7 @@ pub fn Phone.on(mut p: Phone, move msg: muster.app.Msg, mut cmds: ui.Cmds<muster
     let jobs: u64 = p.s.jobs.len()
     // The phone knows by itself whether it is dark.
     let dark: bool = p.s.dark
-    let chosen: bool = msg is .LabelForm(_) || msg is .SnoozeMenu(_) || msg is .Choosing(_) || msg is .Mark(_, _) || msg is .Act(_) || msg is .EditPost(_, _) || msg is .CopyText(_) || msg is .Open(_) || msg is .Peek(_)
+    let chosen: bool = msg is .LabelForm(_) || msg is .SnoozeMenu(_) || msg is .Choosing(_) || msg is .Mark(_, _) || msg is .Act(_) || msg is .EditPost(_, _) || msg is .CopyText(_) || msg is .Open(_) || msg is .Peek(_) || msg is .Go(_) || msg is .Channel(_)
     let arrived: bool = msg is .Heard(.Fresh { .. }) && p.s.desk.beat < 0
     let fresh: bool = msg is .Heard(.Fresh { .. })
     let alerts: u64 = p.s.alerts.len()
@@ -113,7 +118,9 @@ pub fn Phone.on(mut p: Phone, move msg: muster.app.Msg, mut cmds: ui.Cmds<muster
     if msg is .Heard(.Refused { why, deed: .Decide { approval, .. } }) { p.say_refused(approval, why) }
     if before.page == .Inbox && msg is .Open(thread) { let at: u64 = 0; for c in p.s.waiting() { if c.id == thread { p.held = at }; at += 1 } }
     p.keep_shelf(msg)
+    let session: bool = msg is .Heard(.SignedIn { .. }) || msg is .Heard(.SignedOut { .. }) || msg is .Heard(.Stranger { .. })
     muster.app.update(mut p.s, move msg, mut cmds)
+    if session { p.settle_offer() }
     p.s.dark = dark
     // The Mac puts the cursor back into a thread that just opened. Here that would cover half of it.
     p.s.keep_typing = false
@@ -141,7 +148,7 @@ pub fn server_address(typed: str) -> str {
     if t.len() == 0 || t.starts_with("http://") || t.starts_with("https://") { t } else if is_near(host_of(t)) { "http://$t" } else { "https://$t" }
 }
 
-priv fn host_of(address: str) -> str {
+fn host_of(address: str) -> str {
     let t: str = address.replace("http://", "").replace("https://", "")
     let end: u64 = 0
     let at: [u8] = t
@@ -200,6 +207,7 @@ pub fn Phone.back(mut p: Phone, mut cmds: ui.Cmds<muster.app.Msg>) {
 
 /// Goes where a notification leads: `thread-12` or `topic-7`.
 pub fn Phone.follow(mut p: Phone, link: str, mut cmds: ui.Cmds<muster.app.Msg>) {
+    if link.starts_with("muster:") { p.offered(link); return }
     if p.s.page == .SignIn && !p.s.starting { return }
     let id: i64 = std.num.parse_i64(link.replace("thread-", "").replace("topic-", "")) ?? 0
     if id <= 0 { return }

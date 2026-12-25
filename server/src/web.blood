@@ -377,12 +377,28 @@ pub layer Front(move terms: Terms): muster.wire.Api needs { sql.Db, std.sys.Cloc
             std.os.Errno { .. } => fail trouble("sign in", "no random bytes"),
             e => fail trouble("sign in", "$e"),
         }
-        let .Some(made) = session else { fail no(403, "Nobody here has that access key.") }
+        let .Some(made) = session else { fail no(403, if ask.key.trim().len() == muster.wire.CODE_LEN { "That code has been used or is too old. Show a new one on your Mac." } else { "Nobody here has that access key." }) }
         muster.wire.Session { name: reader("Bearer $made")?.name, token: made }
     }
 
     fn sign_out(pass: str) -> () fails { http.Answered } {
         try { muster.sign_out(token(pass))? } catch { e => fail trouble("sign out", "$e") }
+    }
+
+    fn invite(pass: str) -> muster.wire.Invite fails { http.Answered } {
+        let me: Member = reader(pass)?
+        let code: str = try { muster.invite(me.id)? } catch { std.os.Errno { .. } => fail trouble("a code", "no random bytes"), e => fail trouble("a code", "$e") }
+        muster.wire.Invite { code, left_ms: INVITE_MS }
+    }
+
+    fn invited(pass: str) -> muster.wire.Invite fails { http.Answered } {
+        let me: Member = reader(pass)?
+        try { muster.invited(me.id)? } catch { e => fail trouble("a code", "$e") }
+    }
+
+    fn uninvite(pass: str) -> () fails { http.Answered } {
+        let me: Member = reader(pass)?
+        try { muster.uninvite(me.id)? } catch { e => fail trouble("a code", "$e") }
     }
 
     fn add_device(pass: str, ask: muster.wire.Device) -> () fails { http.Answered } {

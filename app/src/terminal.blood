@@ -500,7 +500,7 @@ pub fn Place.says(p: Place) -> (str, Option<(str, PlaceMsg)>) {
     if p.link == .Refused { return (p.why.clone(), .Some(("Try again", .Again))) }
     if p.link == .Lost { return ("${p.why} Trying again.", .None) }
     if p.want != .None { return ("", .None) }
-    if p.refused { return (p.why.clone(), .Some(("Try again", .Again))) }
+    if p.refused { return (p.why.clone(), if p.why == muster.wire.IN_SANDBOX { .None } else { .Some(("Try again", .Again)) }) }
     // Another window has it, and it can come back.
     if p.list.any({ t => t.id == p.shown }) { return (p.why.clone(), .Some(("Show it here", .Take(p.shown)))) }
     (if p.why.len() > 0 { p.why.clone() } else { "This terminal has ended." }, .Some(("New terminal", .New)))

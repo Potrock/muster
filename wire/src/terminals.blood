@@ -67,6 +67,9 @@ pub enum Up {
     Tube(Tubing),
 }
 
+/// The one refusal that trying again cannot change, so the app does not offer that.
+pub const IN_SANDBOX: str = "This thread works in a sandbox. Muster cannot open a terminal there yet, or what it serves."
+
 /// What the server says.
 @derive(Eq, Show)
 pub enum Down {

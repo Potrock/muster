@@ -255,6 +255,10 @@ test "a refusal is said, and trying again asks again over the same line" {
     s.place.orders.clear()
     tell(mut s, .Place(.Again))
     assert attached(s) == [0i64]
+    // Nothing changes that a thread works in a sandbox, so no button pretends it could.
+    hear_down(mut s, .No { why: muster.wire.IN_SANDBOX })
+    let (still, none): (str, Option<(str, muster.app.PlaceMsg)>) = s.place.says()
+    assert still == muster.wire.IN_SANDBOX && none is .None
     // Once the server gave up on the line itself, that is dialed again.
     hear_word(mut s, .Parted { thread: 3, why: "You may not open terminals and ports on this server.", again: false })
     s.place.orders.clear()
