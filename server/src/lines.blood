@@ -1,0 +1,843 @@
+/// The lines that apps have into threads' folders, and the one task that looks after them.
+///
+/// The server's own loop only lets an app in: [[Switch]] checks who asks, and hands the connection to
+/// [[keep_lines]] through the [[Yard]]. That task has every line, every terminal and every connection to
+/// a port, and sleeps until something comes from one of them. What takes long, such as looking for ports,
+/// is done by [[run_long_jobs]], so that nobody's typing waits for it.
+namespace muster
+
+/// The most lines at once, of everybody and of one member.
+const MOST_LINES_IN: u64 = 24
+const MOST_LINES_EACH: u64 = 8
+/// The most terminals at once, on this server and in one thread.
+pub const MOST_TERMS: u64 = 12
+pub const MOST_TERMS_HERE: u64 = 4
+/// The most connections to ports on one line.
+const MOST_TUBES: u64 = 64
+/// More than this is never waiting to be sent on one line, apart from whole screens.
+const MOST_WAITING: u64 = 1_048_576
+/// How long a member who was let in stays so without another look at the database.
+const TRUSTED_MS: i64 = 1_000
+const LOOK_AGAIN_MS: i64 = 5_000
+const LOOK_AFTER_MS: i64 = 30_000
+/// A line that is quiet for this long is asked whether it is there, and one that says nothing is dropped.
+const PING_MS: i64 = 30_000
+const LOST_MS: i64 = 75_000
+/// How long an app may take to deal with a full window before the terminal goes on without it.
+const PATIENT_MS: i64 = 2_000
+/// A terminal that nobody types in and nothing happens in is ended after a day.
+const UNUSED_MS: i64 = 86_400_000
+/// How long a shell gets to end before it is ended by force.
+const ENDING_MS: i64 = 6_000
+/// When the rest of its session is asked to end too. By then those that it started have been noted.
+const ORPHANS_MS: i64 = 400
+/// How long what is known about ports is good enough to connect to one.
+const PORTS_MS: i64 = 2_000
+
+// ---- letting somebody in ----
+
+/// Somebody who may have a line. `pass` is the hash of their session, to see later that it still counts.
+struct Guest { flight: u64, member: i64, thread: i64, pass: str, at_ms: i64 }
+struct Arrival { guest: Guest, fd: i32, early: Vec<u8> }
+
+/// What a look at a thread's ports brought. Nothing when the machine does not say.
+struct Scan { thread: i64, found: Option<Vec<Found>> }
+
+/// Where the server's loop, the keeper of the lines and the one who does the long jobs leave things for each other.
+pub struct Yard {
+    bell: Option<std.sys.Waker> = .None,
+    /// The server, to be told when the person at the keyboard wants it to stop, and whether they do.
+    server: Option<http.ServerHandle> = .None,
+    stopping: bool = false,
+    closing: bool = false,
+    last: u64 = 0,
+    guests: Vec<Guest> = [],
+    arrivals: Vec<Arrival> = [],
+    scans: Vec<Scan> = [],
+    /// Whose lines are open now.
+    open: Vec<i64> = [],
+}
+
+pub fn Yard.new() -> std.sync.Shared<std.sync.Mutex<Yard>> { std.sync.Shared.new_mutex<Yard>(Yard {}) }
+
+pub fn Yard.release(move yard: std.sync.Shared<std.sync.Mutex<Yard>>) {
+    std.sync.Shared.release_mutex_with<Yard>(move yard, |move y: Yard| {
+        let Yard { bell, server, .. } = move y
+        if move server is .Some(h) { http.ServerHandle.release(move h) }
+        if move bell is .Some(w) { std.sys.Waker.release(move w) }
+    })
+}
+
+priv fn Yard.ring(y: Yard) { if y.bell is .Some(w) { w.wake() } }
+
+/// Tells the keeper to stop, so that the server can.
+pub fn close_yard(yard: std.sync.Shared<std.sync.Mutex<Yard>>) {
+    std.sync.Shared.with_mutex<Yard, ()>(yard, |mut y: Yard| { y.closing = true; y.ring() })
+}
+
+/// Notes which server there is now. It is asked to stop right away if somebody has wanted that already.
+pub fn note_server(yard: std.sync.Shared<std.sync.Mutex<Yard>>, server: http.ServerHandle) {
+    std.sync.Shared.with_mutex<Yard, ()>(yard, |mut y: Yard| {
+        if std.mem.replace(mut y.server, .Some(server.share())) is .Some(old) { http.ServerHandle.release(move old) }
+        if y.stopping { server.shutdown() }
+    })
+}
+
+/// Has the server finish what it is doing and stop.
+pub fn stop_server(yard: std.sync.Shared<std.sync.Mutex<Yard>>) {
+    std.sync.Shared.with_mutex<Yard, ()>(yard, |mut y: Yard| {
+        y.stopping = true
+        if y.server is .Some(h) { h.shutdown() }
+    })
+}
+
+pub fn yard_closes(yard: std.sync.Shared<std.sync.Mutex<Yard>>) -> bool { std.sync.Shared.with_mutex<Yard, bool>(yard, |mut y: Yard| -> bool { y.closing }) }
+
+priv fn Yard.admit(mut y: Yard, move g: Guest) -> Option<u64> {
+    if y.bell is .None || y.closing { return .None }
+    y.guests = [x.clone() for x in y.guests if g.at_ms - x.at_ms < 10_000]
+    let mine: u64 = 0
+    for m in y.open { if m == g.member { mine += 1 } }
+    for x in y.guests { if x.member == g.member { mine += 1 } }
+    if mine >= MOST_LINES_EACH || y.open.len() + y.guests.len() >= MOST_LINES_IN { return .None }
+    y.last += 1
+    y.guests.push(Guest { flight: y.last, ..g })
+    .Some(y.last)
+}
+
+/// Checks a request for a line, and answers with the head of the reply and the number of the visit.
+priv fn let_in(req: http.Request, place: str, yard: std.sync.Shared<std.sync.Mutex<Yard>>, trust: Trust) -> (http.ResponseHead, u64)
+    needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { http.Answered }
+{
+    // Pages in a browser always say where they come from, and Muster's apps are not pages. A page could
+    // not send the session either, but it has no business here at all.
+    if req.header("Origin") is .Some(_) { fail no(403, "Muster only opens this for its own apps.") }
+    let pass: str = req.header("Authorization") ?? ""
+    let me: Member = reader(pass)?
+    let thread: i64 = std.text.parse_i64(place) catch { _ => fail missing() }
+    let may: bool = try { trust.covers(me.id)? } catch { e => fail trouble("a line", "$e") }
+    if !may { fail no(403, if trust is .First { "Only the first member of this server may open terminals and ports. MUSTER_TERMINALS changes that." } else { "Terminals and ports are off on this server." }) }
+    let seen: bool = try { visible(me.id, thread)? } catch { e => fail trouble("a line", "$e") }
+    if !seen { fail missing() }
+    let accept: str = http.websocket_accept_key(req.header("Sec-WebSocket-Key") ?? "")
+    let asked: bool = std.text.ascii_lower_str(req.header("Upgrade") ?? "") == "websocket" && (req.header("Sec-WebSocket-Version") ?? "").trim() == "13"
+    if !(req.method() is .Get) || !asked || accept.len() == 0 { fail no(426, "This address is for Muster's apps.") }
+    let guest: Guest = Guest { flight: 0, member: me.id, thread, pass: key_hash(token(pass)), at_ms: now_ms() }
+    let flight: Option<u64> = std.sync.Shared.with_mutex<Yard, Option<u64>>(yard, |mut y: Yard| -> Option<u64> { y.admit(guest.clone()) })
+    let .Some(number) = flight else { fail no(503, "Too many terminals and ports are open. Close one of them first.") }
+    let head: http.ResponseHead = http.ResponseHead.new(101)
+    head.headers.set("Upgrade", "websocket") ?? ()
+    head.headers.set("Connection", "Upgrade") ?? ()
+    head.headers.set("Sec-WebSocket-Accept", accept) ?? ()
+    (head, number)
+}
+
+/// Everything the server answers, and lines into threads' folders besides.
+pub layer Switch(yard: std.sync.Shared<std.sync.Mutex<Yard>>, trust: Trust): http.Exchange needs { http.App, sql.Db, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let path: str = std.bytes.to_str(req.path()) ?? ""
+        if !path.starts_with(muster.wire.PLACES) { return .Reply(http.App.handle(mut req)) }
+        try {
+            let (head, flight): (http.ResponseHead, u64) = let_in(req, path[muster.wire.PLACES.len()..].clone(), yard, trust)?
+            http.Outcome.Upgrade { head, flight: http.FlightId.new(flight) }
+        } catch { http.Answered { answer } => http.Outcome.Reply(answer) }
+    }
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let known: bool = std.sync.Shared.with_mutex<Yard, bool>(yard, |mut y: Yard| -> bool { !y.closing && y.guests.any({ g => g.flight == flight.raw() }) })
+        if !known { return .Some(move detached) }
+        let (_, fd, early): (http.ConnId, i32, std.bytes.Bytes) = http.DetachedConn.into_raw(move detached)
+        let first: Vec<u8> = early.into_vec()
+        std.sync.Shared.with_mutex<Yard, ()>(yard, |mut y: Yard| {
+            if y.guests.find({ g => g.flight == flight.raw() }) is .Some(guest) { y.arrivals.push(Arrival { guest, fd, early: first.clone() }) }
+            y.guests = [g.clone() for g in y.guests if g.flight != flight.raw()]
+            y.ring()
+        })
+        .None
+    }
+}
+
+// ---- what takes long ----
+
+/// What takes too long for the task that everybody's typing goes through.
+pub enum LongJob {
+    /// Looks for the ports of what works in `folder`, except for the programs in `except`.
+    Look { thread: i64, folder: str, except: Vec<str> },
+    /// Ends a shell and everything that was started from it.
+    Fell { pid: str },
+}
+
+pub fn run_long_jobs(jobs: std.sync.Channel<LongJob>, yard: std.sync.Shared<std.sync.Mutex<Yard>>, own: i64) needs { std.sys.Fs, std.sys.Process } {
+    loop {
+        let e: LongJob = jobs.recv() catch { std.sync.ChannelClosed { .. } => break }
+        match e {
+            .Look { thread, folder, except } => {
+                let found: Option<Vec<Found>> = ports_in(folder, except, own)
+                std.sync.Shared.with_mutex<Yard, ()>(yard, |mut y: Yard| { y.scans.push(Scan { thread, found: found.clone() }); y.ring() })
+            },
+            .Fell { pid } => fell([pid]),
+        }
+    }
+}
+
+// ---- one line ----
+
+@derive(Copy, Eq, Show)
+priv enum Reaching { Asking, Dialing, Open }
+
+/// A connection to a port, carried on a line.
+priv struct Tube {
+    id: u64,
+    /// The app's name for it.
+    name: u32,
+    port: i64,
+    fd: i32 = -1,
+    stage: Reaching = .Asking,
+    /// What the app sent and the program has not taken yet, and how much was taken since the app was told.
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    taken: u64 = 0,
+    /// How much the app has room for.
+    room: u64 = muster.wire.TUBE_WINDOW,
+    /// Whether the program, and the app, have said that they are done sending.
+    done_here: bool = false,
+    done_there: bool = false,
+    /// Whether the program can still get more from the app.
+    from_app_open: bool = true,
+    over: bool = false,
+    watched: u8 = 0,
+}
+
+priv struct Line {
+    id: u64,
+    fd: i32,
+    guest: Guest,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    at: u64 = 0,
+    /// The terminal it shows, or 0.
+    here: i64 = 0,
+    /// Output sent and dealt with, since the line was opened, and when the app last got on with it.
+    sent: u64 = 0,
+    heard: u64 = 0,
+    moved_ms: i64,
+    /// The app is so slow that the terminal goes on without it. It gets a whole screen when it is ready.
+    behind: bool = false,
+    seen_ms: i64,
+    asked_ms: i64 = 0,
+    trusted_ms: i64,
+    looking: bool = false,
+    tubes: Vec<Tube> = [],
+    /// To be closed once what is waiting is sent, or right away.
+    leaving: bool = false,
+    over: bool = false,
+    watched: u8 = 0,
+}
+
+priv fn Line.say(mut l: Line, d: muster.wire.Down) {
+    if l.over || l.leaving { return }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    d.write(mut body)
+    http.ws_encode_frame_into(mut l.tx, true, http.WS_OPCODE_BINARY, body.view_of(), .None)
+}
+
+priv fn Line.waiting(l: Line) -> u64 { l.tx.len() - l.at }
+
+/// Whether the terminal has to wait for the app.
+priv fn Line.full(l: Line) -> bool { !l.behind && l.sent - l.heard >= muster.wire.SCREEN_WINDOW }
+
+/// Closes the line after a last word.
+priv fn Line.turn_away(mut l: Line, why: str) {
+    l.say(.No { why: why.clone() })
+    http.ws_encode_frame_into(mut l.tx, true, http.WS_OPCODE_CLOSE, [0x03, 0xF0], .None)
+    l.leaving = true
+}
+
+// ---- sockets that are kept by number ----
+
+/// How a read or a write went: some bytes, nothing for now, or never again.
+@derive(Copy, Eq, Show)
+priv enum Went { Some(u64), Later, Never }
+
+priv fn went(kind: std.sys.IoKind) -> Went { if kind is .WouldBlock || kind is .TimedOut { .Later } else { .Never } }
+
+priv fn hear(raw: i32, mut into: std.bytes.Bytes, most: u64) -> Went needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { .Some(std.sys.Net.recv_upto(fd, mut into, most)?) } catch { std.sys.IoError { kind, .. } => went(kind) }
+}
+
+priv fn put(raw: i32, bytes: std.bytes.Bytes, from: u64) -> Went needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { .Some(std.sys.Net.send_from(fd, bytes, from)?) } catch { std.sys.IoError { kind, .. } => went(kind) }
+}
+
+priv fn no_more(raw: i32) needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.shutdown_write(fd) ?? ()
+}
+
+priv fn hang_up(raw: i32) needs { std.sys.Net } { std.sys.Net.close(std.os.from_raw(raw)) ?? () }
+
+const READS: u8 = 1
+const WRITES: u8 = 2
+
+/// Has the poller say when `fd` can do what `want` names, and nothing else.
+priv fn watch(mut p: std.sys.Poller, fd: i32, token: u64, mut have: u8, want: u8) needs { std.sys.Poll } {
+    if have == want { return }
+    let what: std.sys.Interest = if want == 1 { std.sys.Interest.of(.Readable) } else if want == 2 { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable).with(.Writable) }
+    let name: std.sys.Token = std.sys.Token { raw: token }
+    if want == 0 { std.sys.Poll.deregister(mut p, fd) ?? () }
+    else if have == 0 { std.sys.Poll.register(mut p, fd, name, what) ?? () }
+    else { std.sys.Poll.modify(mut p, fd, name, what) ?? () }
+    have = want
+}
+
+// ---- the keeper ----
+
+/// Tokens are a number and one of these.
+const OF_BELL: u64 = 0
+const SIGNAL: u64 = 4
+const OF_LINE: u64 = 1
+const OF_TERM: u64 = 2
+const OF_TUBE: u64 = 3
+
+priv struct Known { thread: i64, at_ms: i64, found: Option<Vec<Found>> }
+
+priv struct Keeper {
+    g: Grounds,
+    poller: std.sys.Poller,
+    last: u64 = 0,
+    lines: Vec<Line> = [],
+    terms: Vec<Term>,
+    known: Vec<Known> = [],
+    /// The threads whose ports are being looked at.
+    asked: Vec<i64> = [],
+    jobs: Vec<LongJob> = [],
+    looked_ms: i64 = 0,
+}
+
+/// How long to sleep when nothing comes. With nothing open that is for ever.
+priv fn Keeper.patience(k: Keeper, now: i64) -> Option<u64> {
+    if k.lines.len() == 0 && k.terms.len_linear() == 0 { return .None }
+    let until: i64 = k.looked_ms + (if k.lines.len() > 0 { LOOK_AGAIN_MS } else { LOOK_AFTER_MS })
+    for l in k.lines { if l.full() { until = std.num.min(until, l.moved_ms + PATIENT_MS) } }
+    for i in 0..k.terms.len_linear() { if k.terms[i].ending_ms > 0 { until = std.num.min(until, now + (if k.terms[i].asked { 500 } else { 100 })) } }
+    .Some(std.num.max(until - now, 0).to_u64() * 1_000_000 + 1_000_000)
+}
+
+priv fn Keeper.term_at(k: Keeper, id: i64) -> Option<u64> {
+    for i in 0..k.terms.len_linear() { if k.terms[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The member's own terminals in the thread.
+priv fn Keeper.list(k: Keeper, member: i64, thread: i64, here: i64) -> muster.wire.Terminals {
+    let out: Vec<muster.wire.Terminal> = []
+    for i in 0..k.terms.len_linear() {
+        if k.terms[i].member == member && k.terms[i].thread == thread && k.terms[i].ending_ms == 0 {
+            out.push(muster.wire.Terminal { id: k.terms[i].id, since_ms: k.terms[i].since_ms, title: k.terms[i].title.clone() })
+        }
+    }
+    muster.wire.Terminals { terminals: out, here }
+}
+
+/// Tells everybody whom it concerns which terminals there are.
+priv fn Keeper.announce(mut k: Keeper, member: i64, thread: i64) {
+    for i in 0..k.lines.len() {
+        if k.lines[i].guest.member != member || k.lines[i].guest.thread != thread { continue }
+        let list: muster.wire.Terminals = k.list(member, thread, k.lines[i].here)
+        k.lines[i].say(.Terminals(list))
+    }
+}
+
+priv fn Keeper.take_in(mut k: Keeper, yard: std.sync.Shared<std.sync.Mutex<Yard>>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let (arrivals, scans, closing): (Vec<Arrival>, Vec<Scan>, bool) = std.sync.Shared.with_mutex<Yard, (Vec<Arrival>, Vec<Scan>, bool)>(yard, |mut y: Yard| -> (Vec<Arrival>, Vec<Scan>, bool) {
+        for a in y.arrivals { y.open.push(a.guest.member) }
+        (std.mem.take(mut y.arrivals), std.mem.take(mut y.scans), y.closing)
+    })
+    let now: i64 = now_ms()
+    for a in arrivals {
+        k.last += 1
+        let l: Line = Line { id: k.last, fd: a.fd, guest: a.guest.clone(), moved_ms: now, seen_ms: now, trusted_ms: now }
+        l.rx.push_bytes(a.early)
+        l.say(.Terminals(k.list(a.guest.member, a.guest.thread, 0)))
+        k.lines.push(l)
+    }
+    for s in scans {
+        k.asked = [t for t in k.asked if t != s.thread]
+        k.known = [Known { thread: x.thread, at_ms: x.at_ms, found: x.found.clone() } for x in k.known if x.thread != s.thread && now - x.at_ms < PORTS_MS]
+        k.known.push(Known { thread: s.thread, at_ms: now, found: s.found.clone() })
+        for i in 0..k.lines.len() {
+            if k.lines[i].guest.thread != s.thread { continue }
+            if k.lines[i].looking { k.lines[i].looking = false; k.lines[i].say(.Ports(ports_wire(s.found))) }
+            for j in 0..k.lines[i].tubes.len() { if k.lines[i].tubes[j].stage is .Asking { k.lines[i].dial(j, s.found) } }
+        }
+    }
+    closing
+}
+
+priv fn ports_wire(found: Option<Vec<Found>>) -> muster.wire.Ports {
+    match found {
+        .Some(list) => muster.wire.Ports { ports: [muster.wire.Port { port: f.port, program: f.program.clone() } for f in list] },
+        .None => muster.wire.Ports { why: "Muster could not see which ports are in use on this server." },
+    }
+}
+
+/// Connects a tube, if its port turned out to be the thread's.
+priv fn Line.dial(mut l: Line, j: u64, found: Option<Vec<Found>>) needs { std.sys.Net } {
+    let port: i64 = l.tubes[j].port
+    let .Some(f) = (found ?? []).find({ f => f.port == port }) else {
+        l.drop_tube(j, "Nothing in this thread's folder listens on port $port now.")
+        return
+    }
+    let to: std.sys.SocketAddr = if f.six { std.sys.SocketAddr.localhost_v6(port.to_u16()) } else { std.sys.SocketAddr.localhost(port.to_u16()) }
+    let start: std.os.TcpConnectStart = std.sys.Net.connect_start(to) catch { std.sys.IoError { .. } => { l.drop_tube(j, "Port $port did not take the connection."); return } }
+    match move start {
+        .Connected { fd } => { l.tubes[j].fd = std.os.into_raw(move fd); l.tubes[j].stage = .Open },
+        .InProgress { fd } => { l.tubes[j].fd = std.os.into_raw(move fd); l.tubes[j].stage = .Dialing },
+    }
+}
+
+/// Ends a tube and tells the app. It is taken away at the end of the round.
+priv fn Line.drop_tube(mut l: Line, j: u64, why: str) {
+    if l.tubes[j].over { return }
+    l.tubes[j].over = true
+    let name: u32 = l.tubes[j].name
+    l.say(.Tube(.Gone { tube: name, why: why.clone() }))
+}
+
+/// Whether the member may still have this line. It asks the database at most once a second.
+priv fn Keeper.trusts(mut k: Keeper, i: u64, now: i64) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    if now - k.lines[i].trusted_ms < TRUSTED_MS { return true }
+    let g: Guest = k.lines[i].guest.clone()
+    let still: bool = try { signed_in(g.pass, g.member)? && allowed(k.g.trust, g.member, g.thread)? } catch {
+        // Without an answer nothing is let through. The app is not told that it may not, so it comes back by itself.
+        e => { log_event("error", "could not check a line", [("error", "$e")]); k.lines[i].over = true; return false },
+    }
+    if still { k.lines[i].trusted_ms = now } else { k.lines[i].turn_away("You can no longer open terminals and ports here.") }
+    still
+}
+
+priv fn signed_in(pass: str, member: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at: i64 = now_ms()
+    sql"SELECT count(*) FROM sessions WHERE id_hash = $pass AND member_id = $member AND expires_ms > $at".scalar<i64>()? > 0
+}
+
+priv fn allowed(trust: Trust, member: i64, thread: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    trust.covers(member)? && visible(member, thread)?
+}
+
+/// The same rule as for the thread itself.
+priv fn visible(member: i64, thread: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let found: Option<Thread> = try { .Some(thread_for(.Member { id: member }, thread)?) } catch {
+        Refused.SignedOut | Refused.Missing | Refused.TooLate | Refused.Invalid { .. } => .None,
+        _ => ?,
+    }
+    found is .Some(_)
+}
+
+/// Reads what came on a line and does it.
+priv fn Keeper.hear_line(mut k: Keeper, i: u64, now: i64) needs { sql.Db, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+    if k.lines[i].over || k.lines[i].leaving { return }
+    let last: bool = false
+    for _ in 0..8 {
+        match hear(k.lines[i].fd, mut k.lines[i].rx, 65_536) {
+            .Some(n) => { if n == 0 { last = true; break }; k.lines[i].seen_ms = now },
+            .Later => break,
+            .Never => { last = true; break },
+        }
+    }
+    // What was typed right before the app left still counts.
+    k.read_line(i, now)
+    if last { k.lines[i].over = true }
+}
+
+priv fn Keeper.read_line(mut k: Keeper, i: u64, now: i64) needs { sql.Db, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let at: u64 = 0
+    while !k.lines[i].over && !k.lines[i].leaving {
+        let frame: http.WsDecoded = http.ws_decode_frame(k.lines[i].rx.view_of()[at..k.lines[i].rx.len()], muster.wire.PIECE + 64)
+        match frame {
+            .Incomplete => break,
+            .Frame { frame: f, consumed } => {
+                at += consumed
+                // Muster's apps send every message whole, and an app must hide what it sends.
+                if !f.masked || !f.fin { k.lines[i].over = true; break }
+                match f.opcode {
+                    o if o == http.WS_OPCODE_BINARY => {
+                        if !k.trusts(i, now) { break }
+                        if muster.wire.Up.read(f.payload) is .Some(u) { k.obey(i, u, now) }
+                    },
+                    o if o == http.WS_OPCODE_PING => http.ws_encode_frame_into(mut k.lines[i].tx, true, http.WS_OPCODE_PONG, f.payload, .None),
+                    o if o == http.WS_OPCODE_CLOSE => { http.ws_encode_frame_into(mut k.lines[i].tx, true, http.WS_OPCODE_CLOSE, [0x03, 0xE8], .None); k.lines[i].leaving = true },
+                    _ => {},
+                }
+            },
+            _ => { k.lines[i].over = true; break },
+        }
+        // An app that keeps asking and never takes the answers would fill the memory.
+        if k.lines[i].waiting() > MOST_WAITING + muster.wire.MOST { k.lines[i].over = true }
+    }
+    if at > 0 { k.lines[i].rx = std.bytes.Bytes.from_vec(k.lines[i].rx.view_of()[at..k.lines[i].rx.len()].to_vec()) }
+}
+
+/// Does what the app says.
+priv fn Keeper.obey(mut k: Keeper, i: u64, u: muster.wire.Up, now: i64) needs { sql.Db, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+    match u {
+        .Attach { id, shape } => if id == 0 { k.open_term(i, tame_shape(shape), now) } else { k.attach(i, id, tame_shape(shape)) },
+        .Type { bytes } => {
+            if k.term_at(k.lines[i].here) is .Some(t) {
+                k.terms[t].used_ms = now
+                if !k.terms[t].type_in(bytes) { k.lines[i].say(.No { why: "The program does not take what you type. It was left out." }) }
+                k.terms[t].pass_on()
+            }
+        },
+        .Size { shape } => if k.term_at(k.lines[i].here) is .Some(t) { k.terms[t].fit(tame_shape(shape)) },
+        .Heard { total } => if total > k.lines[i].heard && total <= k.lines[i].sent { k.lines[i].heard = total; k.lines[i].moved_ms = now },
+        .End { id } => {
+            let g: Guest = k.lines[i].guest.clone()
+            if k.term_at(id) is .Some(t) { if k.terms[t].member == g.member && k.terms[t].thread == g.thread { k.end_term(t, "", now) } }
+        },
+        .Look => k.look(i, now),
+        .Reach { tube, port } => k.reach(i, tube, port.to_i64(), now),
+        .Tube(t) => k.lines[i].carry(t),
+    }
+}
+
+priv fn Keeper.open_term(mut k: Keeper, i: u64, shape: muster.wire.Shape, now: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let g: Guest = k.lines[i].guest.clone()
+    let why: str = k.g.objection(g.thread) catch { e => { log_event("error", "could not open a terminal", [("error", "$e")]); "Muster could not reach its database. Try again in a moment." } }
+    if why.len() > 0 { k.lines[i].say(.No { why }); return }
+    if k.list(g.member, g.thread, 0).terminals.len() >= MOST_TERMS_HERE { k.lines[i].say(.No { why: "There are $MOST_TERMS_HERE terminals in this thread already. End one of them first." }); return }
+    if k.terms.len_linear() >= MOST_TERMS { k.lines[i].say(.No { why: "There are $MOST_TERMS terminals on this server already. End one of them first." }); return }
+    let .Some(folder) = k.g.folder(g.thread) else { return }
+    // It says who opened it before it is there, so there is never one that nobody knows of.
+    let noted: bool = try {
+        sql.tx_write(|mut tx: sql.Tx| -> () { let _ = record(tx, Note { thread: g.thread, member: g.member, kind: "terminal", body: "Opened a terminal in this thread's folder." })? })?
+        true
+    } catch { e => { log_event("error", "could not open a terminal", [("error", "$e")]); false } }
+    if !noted { k.lines[i].say(.No { why: "Muster could not reach its database. Try again in a moment." }); return }
+    // The time makes the numbers of one run of the server different from those of the next.
+    k.last += 1
+    let id: i64 = now * 1_000 + (k.last % 1_000).to_i64()
+    let opened: Option<Term> = try { .Some(Term.open(k.g, id, g.member, g.thread, folder, shape)?) } catch { std.sys.IoError { .. } => .None }
+    match move opened {
+        .Some(t) => {
+            k.terms.push_linear(move t)
+            k.lines[i].here = id
+            k.lines[i].behind = false
+            k.lines[i].say(.Screen { id, shape, bytes: [] })
+            k.announce(g.member, g.thread)
+        },
+        .None => k.lines[i].say(.No { why: "Muster could not start ${k.g.shell} on this server." }),
+    }
+}
+
+const ELSEWHERE: str = "This terminal is open in another window now."
+const NO_SUCH_TERM: str = "This terminal is gone. It ended, or the server was started again."
+
+priv fn Keeper.attach(mut k: Keeper, i: u64, id: i64, shape: muster.wire.Shape) needs { pty.PtySys } {
+    let g: Guest = k.lines[i].guest.clone()
+    let at: Option<u64> = k.term_at(id)
+    if at is .Some(t) { if k.terms[t].member != g.member || k.terms[t].thread != g.thread || k.terms[t].ending_ms > 0 { at = .None } }
+    let .Some(t) = at else { k.lines[i].say(.Ended { id, why: NO_SUCH_TERM.clone() }); return }
+    for j in 0..k.lines.len() {
+        if j != i && k.lines[j].here == id { k.lines[j].here = 0; k.lines[j].say(.Ended { id, why: ELSEWHERE.clone() }) }
+    }
+    k.terms[t].fit(shape)
+    k.lines[i].here = id
+    k.lines[i].behind = false
+    let bytes: Vec<u8> = k.terms[t].replay()
+    k.lines[i].say(.Screen { id, shape, bytes })
+    k.announce(g.member, g.thread)
+}
+
+/// Has a terminal ended with all that runs in it. Whoever looks at it is told right away.
+priv fn Keeper.end_term(mut k: Keeper, t: u64, why: str, now: i64) {
+    if k.terms[t].ending_ms > 0 { return }
+    k.terms[t].ending_ms = now
+    k.jobs.push(.Fell { pid: k.terms[t].pid.clone() })
+    k.part(k.terms[t].id, k.terms[t].member, k.terms[t].thread, why)
+}
+
+/// Tells the lines that a terminal is no more.
+priv fn Keeper.part(mut k: Keeper, id: i64, member: i64, thread: i64, why: str) {
+    for i in 0..k.lines.len() { if k.lines[i].here == id { k.lines[i].here = 0; k.lines[i].say(.Ended { id, why: why.clone() }) } }
+    k.announce(member, thread)
+}
+
+/// Reads what a shell wrote, and shows it.
+priv fn Keeper.hear_term(mut k: Keeper, t: u64, now: i64) -> bool needs { pty.PtySys, std.os.Libc } {
+    let said: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ended: bool = false
+    while said.len() < muster.wire.PIECE {
+        let n: u64 = k.terms[t].shell.read_some(mut said) catch { std.sys.IoError { kind, .. } => { if !(kind is .WouldBlock) { ended = true }; break } }
+        if n == 0 { ended = true; break }
+    }
+    if said.len() > 0 {
+        k.terms[t].show(said.view_of(), now)
+        k.terms[t].pass_on()
+        let id: i64 = k.terms[t].id
+        for i in 0..k.lines.len() {
+            if k.lines[i].here != id || k.lines[i].behind { continue }
+            k.lines[i].sent += said.len()
+            k.lines[i].say(.Output { bytes: said.view_of().to_vec() })
+        }
+    }
+    ended
+}
+
+// ---- ports ----
+
+/// What is known about the thread's ports, if it is fresh enough. Otherwise somebody goes to look.
+priv fn Keeper.ports_of(mut k: Keeper, thread: i64, fresh_ms: i64, now: i64) -> Option<Known> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    for x in k.known { if x.thread == thread && now - x.at_ms < fresh_ms { return .Some(Known { thread, at_ms: x.at_ms, found: x.found.clone() }) } }
+    if k.asked.any({ t => t == thread }) { return .None }
+    let why: str = k.g.objection(thread) catch { e => { log_event("error", "could not look for ports", [("error", "$e")]); "?" } }
+    let folder: Option<str> = k.g.folder(thread)
+    if why.len() > 0 || folder is .None { return .Some(Known { thread, at_ms: now, found: .Some([]) }) }
+    // The agent's own program may listen for itself, and that is not something it serves.
+    let except: Vec<str> = ["${std.sys.Process.pid()}"]
+    let mark: str = sql"SELECT coalesce(max(child), '') FROM turns WHERE thread_id = $thread AND state = 'running'".scalar<str>() catch { _ => "" }
+    if mark.len() > 0 { except.push(mark.split(" ")[0].clone()) }
+    k.asked.push(thread)
+    k.jobs.push(.Look { thread, folder: folder ?? "", except })
+    .None
+}
+
+priv fn Keeper.look(mut k: Keeper, i: u64, now: i64) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let thread: i64 = k.lines[i].guest.thread
+    let why: str = k.g.objection(thread) catch { _ => "" }
+    if why.len() > 0 { k.lines[i].say(.Ports(muster.wire.Ports { why })); return }
+    match k.ports_of(thread, 1_000, now) {
+        .Some(x) => k.lines[i].say(.Ports(ports_wire(x.found))),
+        .None => k.lines[i].looking = true,
+    }
+}
+
+priv fn Keeper.reach(mut k: Keeper, i: u64, name: u32, port: i64, now: i64) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net } {
+    if k.lines[i].tubes.any({ t => t.name == name }) { return }
+    if k.lines[i].tubes.len() >= MOST_TUBES { k.lines[i].say(.Tube(.Gone { tube: name, why: "Too many connections are open at once." })); return }
+    k.last += 1
+    k.lines[i].tubes.push(Tube { id: k.last, name, port })
+    let j: u64 = k.lines[i].tubes.len() - 1
+    if k.ports_of(k.lines[i].guest.thread, PORTS_MS, now) is .Some(x) { k.lines[i].dial(j, x.found) }
+}
+
+/// Takes in what the app says about one connection.
+priv fn Line.carry(mut l: Line, t: muster.wire.Tubing) {
+    let name: u32 = match t { .Bytes { tube, .. } | .Room { tube, .. } | .Done { tube } | .Gone { tube, .. } => tube }
+    let at: Option<u64> = .None
+    for j in 0..l.tubes.len() { if l.tubes[j].name == name && !l.tubes[j].over { at = .Some(j) } }
+    // It may have ended here while the app was still talking.
+    let .Some(j) = at else { return }
+    match t {
+        .Bytes { bytes, .. } => {
+            if l.tubes[j].out.len() + l.tubes[j].taken + bytes.len() > muster.wire.TUBE_WINDOW { l.drop_tube(j, "The connection was used in a wrong way."); return }
+            l.tubes[j].out.push_bytes(bytes)
+        },
+        .Room { more, .. } => l.tubes[j].room = std.num.min(l.tubes[j].room + more.to_u64(), muster.wire.TUBE_WINDOW),
+        .Done { .. } => l.tubes[j].done_there = true,
+        .Gone { .. } => l.tubes[j].over = true,
+    }
+}
+
+/// Moves what can be moved between the app and one program. `woken` when the poller has news of it.
+priv fn Line.pump(mut l: Line, j: u64, woken: bool) needs { std.sys.Net } {
+    if l.tubes[j].over || l.tubes[j].fd < 0 { return }
+    let name: u32 = l.tubes[j].name
+    if l.tubes[j].stage is .Dialing {
+        // Before that it would look as if all went well.
+        if !woken { return }
+        let fd: std.os.Fd = std.os.from_raw(l.tubes[j].fd)
+        let up: Went = try { std.sys.Net.connect_finish(fd)?; .Some(0) } catch { std.sys.IoError { kind, .. } => went(kind) }
+        let _ = std.os.into_raw(move fd)
+        match up { .Some(_) => l.tubes[j].stage = .Open, .Later => return, .Never => { l.drop_tube(j, "Port ${l.tubes[j].port} did not take the connection."); return } }
+    }
+    if !(l.tubes[j].stage is .Open) { return }
+    let from: u64 = 0
+    while from < l.tubes[j].out.len() {
+        match put(l.tubes[j].fd, l.tubes[j].out, from) { .Some(n) => { if n == 0 { break }; from += n }, .Later => break, .Never => { l.drop_tube(j, ""); return } }
+    }
+    if from > 0 {
+        l.tubes[j].out = std.bytes.Bytes.from_vec(l.tubes[j].out.view_of()[from..l.tubes[j].out.len()].to_vec())
+        l.tubes[j].taken += from
+        if l.tubes[j].taken >= muster.wire.PIECE || l.tubes[j].out.len() == 0 {
+            let more: u32 = l.tubes[j].taken.to_u32()
+            l.tubes[j].taken = 0
+            l.say(.Tube(.Room { tube: name, more }))
+        }
+    }
+    if l.tubes[j].done_there && l.tubes[j].out.len() == 0 && l.tubes[j].from_app_open { l.tubes[j].from_app_open = false; no_more(l.tubes[j].fd) }
+    while woken && !l.tubes[j].done_here && l.tubes[j].room > 0 && l.waiting() < MOST_WAITING {
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        match hear(l.tubes[j].fd, mut got, std.num.min(l.tubes[j].room, muster.wire.PIECE)) {
+            .Some(n) => {
+                if n == 0 { l.tubes[j].done_here = true; l.say(.Tube(.Done { tube: name })); break }
+                l.tubes[j].room -= n
+                l.say(.Tube(.Bytes { tube: name, bytes: got.into_vec() }))
+            },
+            .Later => break,
+            .Never => { l.drop_tube(j, ""); return },
+        }
+    }
+    if l.tubes[j].done_here && !l.tubes[j].from_app_open { l.tubes[j].over = true }
+}
+
+// ---- rounds ----
+
+/// Sends what is waiting on a line, as far as it goes.
+priv fn Line.flush(mut l: Line) needs { std.sys.Net } {
+    while !l.over && l.at < l.tx.len() {
+        match put(l.fd, l.tx, l.at) { .Some(n) => { if n == 0 { break }; l.at += n }, .Later => break, .Never => l.over = true }
+    }
+    if l.at == l.tx.len() {
+        if l.at > 0 { l.tx = std.bytes.Bytes.new(); l.at = 0 }
+        if l.leaving { l.over = true }
+    } else if l.at > MOST_WAITING {
+        l.tx = std.bytes.Bytes.from_vec(l.tx.view_of()[l.at..l.tx.len()].to_vec())
+        l.at = 0
+    }
+}
+
+/// After something happened: catches up those who were behind, sends what there is to send, takes away
+/// what is over, and has the poller wait for what can come next.
+priv fn Keeper.settle(mut k: Keeper, yard: std.sync.Shared<std.sync.Mutex<Yard>>, now: i64) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..k.lines.len() {
+        if k.lines[i].full() && now - k.lines[i].moved_ms >= PATIENT_MS { k.lines[i].behind = true }
+        if k.lines[i].behind && k.lines[i].heard == k.lines[i].sent && k.lines[i].waiting() == 0 {
+            k.lines[i].behind = false
+            if k.term_at(k.lines[i].here) is .Some(t) {
+                let bytes: Vec<u8> = k.terms[t].replay()
+                k.lines[i].say(.Screen { id: k.terms[t].id, shape: k.terms[t].shape, bytes })
+            }
+        }
+        for j in 0..k.lines[i].tubes.len() { k.lines[i].pump(j, false) }
+        k.lines[i].flush()
+        for j in 0..k.lines[i].tubes.len() {
+            let t: Tube = k.lines[i].tubes[j].clone()
+            if t.fd < 0 { continue }
+            if t.over || k.lines[i].over {
+                watch(mut k.poller, t.fd, 0, mut k.lines[i].tubes[j].watched, 0)
+                hang_up(t.fd)
+                k.lines[i].tubes[j].fd = -1
+                continue
+            }
+            let want: u8 = 0
+            if t.stage is .Open && !t.done_here && t.room > 0 && k.lines[i].waiting() < MOST_WAITING { want += READS }
+            if t.stage is .Dialing || t.out.len() > 0 { want += WRITES }
+            watch(mut k.poller, t.fd, t.id * 4 + OF_TUBE, mut k.lines[i].tubes[j].watched, want)
+        }
+        k.lines[i].tubes = [t.clone() for t in k.lines[i].tubes if !t.over]
+        if k.lines[i].over {
+            watch(mut k.poller, k.lines[i].fd, 0, mut k.lines[i].watched, 0)
+            hang_up(k.lines[i].fd)
+        } else {
+            watch(mut k.poller, k.lines[i].fd, k.lines[i].id * 4 + OF_LINE, mut k.lines[i].watched, (if k.lines[i].leaving { 0u8 } else { READS }) + (if k.lines[i].waiting() > 0 { WRITES } else { 0 }))
+        }
+    }
+    if k.lines.any({ l => l.over }) || std.sync.Shared.with_mutex<Yard, bool>(yard, |mut y: Yard| -> bool { y.open.len() != k.lines.len() }) {
+        k.lines = [l.clone() for l in k.lines if !l.over]
+        let open: Vec<i64> = [l.guest.member for l in k.lines]
+        std.sync.Shared.with_mutex<Yard, ()>(yard, |mut y: Yard| { y.open = open.clone(); for a in y.arrivals { y.open.push(a.guest.member) } })
+    }
+    for t in 0..k.terms.len_linear() {
+        let id: i64 = k.terms[t].id
+        // While the app is busy with a full window the program waits, as it would for a slow terminal.
+        let wait: bool = k.lines.any({ l => l.here == id && (l.full() || l.waiting() >= MOST_WAITING && !l.behind) })
+        let want: u8 = (if wait { 0u8 } else { READS }) + (if k.terms[t].typed.len() > 0 { WRITES } else { 0 })
+        watch(mut k.poller, k.terms[t].fd, id.to_u64() * 4 + OF_TERM, mut k.terms[t].watched, want)
+    }
+}
+
+/// Lets go of a terminal whose shell is done.
+priv fn Keeper.bury(mut k: Keeper, t: u64) needs { std.sys.Poll, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    watch(mut k.poller, k.terms[t].fd, 0, mut k.terms[t].watched, 0)
+    let told: bool = k.terms[t].ending_ms > 0
+    let (id, member, thread): (i64, i64, i64) = (k.terms[t].id, k.terms[t].member, k.terms[t].thread)
+    let gone: Option<Term> = try { .Some(k.terms.swap_remove(t)?) } catch { NotFound => .None }
+    if move gone is .Some(x) { Term.close(move x, k.g.marks) }
+    if !told { k.part(id, member, thread, "The shell has ended.") }
+}
+
+/// Looks after everything that nobody is saying anything about.
+priv fn Keeper.look_after(mut k: Keeper, now: i64) needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    k.looked_ms = now
+    for i in 0..k.lines.len() {
+        if now - k.lines[i].seen_ms > LOST_MS { k.lines[i].over = true; continue }
+        if now - k.lines[i].seen_ms > PING_MS && now - k.lines[i].asked_ms > PING_MS { k.lines[i].asked_ms = now; http.ws_encode_frame_into(mut k.lines[i].tx, true, http.WS_OPCODE_PING, [], .None) }
+        let _ = k.trusts(i, now)
+    }
+    for t in 0..k.terms.len_linear() {
+        if k.terms[t].ending_ms > 0 { continue }
+        let (member, thread): (i64, i64) = (k.terms[t].member, k.terms[t].thread)
+        // When the database does not answer this time, it will the next.
+        let may: bool = allowed(k.g.trust, member, thread) catch { _ => true }
+        if !may { k.end_term(t, "You can no longer open terminals here.", now) }
+        else if k.g.folder(thread) is .None { k.end_term(t, "This thread's folder is gone, and the terminal with it.", now) }
+        else if now - k.terms[t].used_ms > UNUSED_MS { k.end_term(t, "Nothing happened in this terminal for a day, so Muster ended it.", now) }
+    }
+}
+
+/// Whether somebody pressed Control-C, or the system asked for an end.
+pub fn told_to_stop(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let heard: Option<std.sys.Signal> = std.sys.Signals.try_recv(signals) catch { std.sys.IoError { .. } => .None }
+    heard is .Some(_)
+}
+
+/// Looks after all lines, terminals and connections until the server has stopped. It is also what hears
+/// that the server should.
+pub fn keep_lines(g: Grounds, yard: std.sync.Shared<std.sync.Mutex<Yard>>, jobs: std.sync.Channel<LongJob>, signals: std.sys.SignalWatcher)
+    needs { sql.Db, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } fails { std.sys.IoError }
+{
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    let bell: std.sys.Waker = poller.waker(std.sys.Token { raw: OF_BELL })?
+    std.sync.Shared.with_mutex<Yard, ()>(yard, |mut y: Yard| { if std.mem.replace(mut y.bell, .Some(std.sys.Waker.share(bell))) is .Some(old) { std.sys.Waker.release(move old) } })
+    std.sys.Waker.release(move bell)
+    let ear: Option<std.os.BorrowedFd> = std.sys.Signals.poll_fd(signals)
+    if ear is .Some(fd) { std.sys.Poll.register(mut poller, fd.raw_fd(), std.sys.Token { raw: SIGNAL }, std.sys.Interest.of(.Readable)) ?? () }
+    let k: Keeper = Keeper { g: g.clone(), poller: move poller, terms: Vec.new_linear<Term>() }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut k.poller, mut events, k.patience(now_ms())) catch { std.sys.IoError { .. } => 0 }
+        if told_to_stop(signals) { stop_server(yard) }
+        if k.take_in(yard) { break }
+        let now: i64 = now_ms()
+        for e in events { k.answer(e, now) }
+        if now - k.looked_ms >= (if k.lines.len() > 0 { LOOK_AGAIN_MS } else { LOOK_AFTER_MS }) { k.look_after(now) }
+        // From the last one down, because burying one puts the last in its place.
+        let t: u64 = k.terms.len_linear()
+        while t > 0 {
+            t -= 1
+            let since: i64 = k.terms[t].ending_ms
+            // A shell can end while something it started holds on to its terminal.
+            if since > 0 && !k.terms[t].asked && now - since > ORPHANS_MS { k.terms[t].asked = true; k.terms[t].shell.signal(.Terminate) ?? () }
+            if since > 0 && now - since > ENDING_MS || now - k.terms[t].used_ms > 2_000 && k.terms[t].shell.try_wait() is .Some(_) { k.bury(t) }
+        }
+        k.settle(yard, now)
+        for x in std.mem.take(mut k.jobs) { let _ = jobs.send(x.clone()) }
+    }
+    for l in k.lines { for t in l.tubes { if t.fd >= 0 { hang_up(t.fd) } }; hang_up(l.fd) }
+    let Keeper { terms, poller: done, .. } = move k
+    // Editors and databases get a moment to save. What is left after that is ended by force.
+    end_terminals(g.marks)
+    Vec.drain_with(move terms) { move t => Term.close(move t, g.marks) }
+    std.sys.Poll.close(mut done) ?? ()
+}
+
+priv fn Keeper.answer(mut k: Keeper, e: std.sys.PollEvent, now: i64) needs { sql.Db, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let id: u64 = e.token.raw / 4
+    let come: bool = e.readable || e.hangup || e.error
+    match e.token.raw % 4 {
+        k2 if k2 == OF_LINE => { for i in 0..k.lines.len() { if k.lines[i].id == id && come { k.hear_line(i, now) } } },
+        k2 if k2 == OF_TERM => {
+            let .Some(t) = k.term_at(id.to_i64()) else { return }
+            if e.writable { k.terms[t].pass_on() }
+            if come && k.hear_term(t, now) { k.bury(t) }
+        },
+        k2 if k2 == OF_TUBE => { for i in 0..k.lines.len() { for j in 0..k.lines[i].tubes.len() { if k.lines[i].tubes[j].id == id { k.lines[i].pump(j, true) } } } },
+        _ => {},
+    }
+}

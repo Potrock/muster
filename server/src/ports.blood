@@ -1,0 +1,175 @@
+/// What takes connections in a thread's folder.
+///
+/// A port counts as the thread's when every program that listens on it, as far as this machine shows,
+/// works inside the thread's folder. So a program there cannot lead anybody to another one by listening
+/// on the same port in a different way. Only what can be reached from this machine itself matters, since
+/// that is the only way Muster connects.
+namespace muster
+
+/// A program that takes connections, as the machine reports it.
+@derive(Eq, Show)
+pub struct Ear {
+    pub port: i64,
+    pub program: str,
+    /// Whether it is reached at `::1` and not at `127.0.0.1`.
+    pub six: bool,
+    /// Whether it works in the folder that was asked about.
+    pub ours: bool,
+}
+
+/// A port of the thread's.
+@derive(Eq, Show)
+pub struct Found { pub port: i64, pub program: str, pub six: bool }
+
+/// The ports that belong to the folder, in order. `own` is Muster's.
+pub fn choose(ears: [Ear], own: i64) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for e in ears {
+        if !e.ours || e.port == own || e.port <= 0 || e.port > 65_535 { continue }
+        if ears.any({ x => x.port == e.port && x.six == e.six && !x.ours }) { continue }
+        if out.find({ f => f.port == e.port }) is .Some(had) {
+            // Either way leads to it. Most programs expect the older one.
+            if had.six && !e.six { out = [f.clone() for f in out if f.port != e.port] } else { continue }
+        }
+        out.push(Found { port: e.port, program: one_line(e.program, 40), six: e.six })
+    }
+    out.sort_by({ a, b => std.Ord.cmp(a.port, b.port) })
+    out
+}
+
+/// Whether `path` is `folder` or something in it.
+pub fn inside(path: str, folder: str) -> bool { folder.len() > 1 && (path == folder || path.starts_with("$folder/")) }
+
+/// Whether an address that is listened on can be reached from the machine itself, and how: `.Some(true)`
+/// is at `::1`.
+pub fn way_in(host: str, six: bool) -> Option<bool> {
+    match host {
+        h if h == "*" => .Some(six),
+        h if h == "0.0.0.0" || h == "127.0.0.1" || h == "[::ffff:127.0.0.1]" => .Some(false),
+        h if h == "[::]" || h == "[::1]" => .Some(true),
+        _ => .None,
+    }
+}
+
+// ---- macOS ----
+
+/// One program's part of what `lsof -F` prints: a letter and a value on each line.
+@derive(Eq, Show)
+pub struct Listed { pub pid: str, pub program: str, pub names: Vec<(bool, str)> }
+
+pub fn read_lsof(text: str) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    let six: bool = false
+    for line in text.lines() {
+        if line.len() == 0 || !line.is_char_boundary(1) { continue }
+        let value: str = line[1..].clone()
+        if line.starts_with("p") { out.push(Listed { pid: value, program: "", names: [] }); continue }
+        if out.len() == 0 { continue }
+        let at: u64 = out.len() - 1
+        if line.starts_with("c") { out[at].program = value }
+        else if line.starts_with("t") { six = value == "IPv6" }
+        else if line.starts_with("n") { out[at].names.push((six, value)) }
+    }
+    out
+}
+
+/// `sockets` and `folders` are two answers of `lsof`: who listens where, and who works where.
+pub fn ears_of(sockets: [Listed], folders: [Listed], folder: str, except: [str]) -> Vec<Ear> {
+    let out: Vec<Ear> = []
+    for s in sockets {
+        let ours: bool = false
+        for f in folders { if f.pid == s.pid && !except.any({ p => p == s.pid }) { for (_, at) in f.names { ours = ours || inside(at, folder) } } }
+        for (six, name) in s.names {
+            let cut: u64 = name.len()
+            while cut > 0 && name.byte(cut - 1) != ':' { cut -= 1 }
+            if cut < 2 { continue }
+            let port: i64 = std.text.parse_i64(name[cut..].clone()) catch { _ => continue }
+            if way_in(name[0..cut - 1].clone(), six) is .Some(by_six) { out.push(Ear { port, program: s.program.clone(), six: by_six, ours }) }
+        }
+    }
+    out
+}
+
+/// What `lsof` prints. It says 1 when it found nothing, and that is an answer too.
+priv fn lsof(args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("lsof")
+    for a in ["-nP", "-w"] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["PATH=/usr/sbin:/usr/bin:/bin:/sbin", "LC_ALL=en_US.UTF-8"])
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let done: std.sys.BytesOutput = std.sys.run_bytes(cmd, 4_000_000) catch { std.sys.IoError { .. } => return .None }
+    if done.timed_out { return .None }
+    .Some(std.sys.decode_utf8_lossy(done.stdout))
+}
+
+priv fn ears_by_lsof(folder: str, except: [str]) -> Option<Vec<Ear>> needs { std.sys.Process } {
+    let sockets: Vec<Listed> = read_lsof(lsof(["-iTCP", "-sTCP:LISTEN", "-Fpctn"]) ?? return .None)
+    if sockets.len() == 0 { return .Some([]) }
+    let pids: str = std.text.join([s.pid.clone() for s in sockets], ",")
+    .Some(ears_of(sockets, read_lsof(lsof(["-a", "-p", pids, "-d", "cwd", "-Fpn"]) ?? return .None), folder, except))
+}
+
+// ---- Linux ----
+
+/// The sockets that listen according to `/proc/net/tcp` or `tcp6`: port, whether at `::1`, and the inode.
+pub fn read_proc_net(text: str, six: bool) -> Vec<(i64, bool, str)> {
+    let out: Vec<(i64, bool, str)> = []
+    for line in text.lines() {
+        let words: Vec<str> = [w.clone() for w in line.split(" ") if w.len() > 0]
+        if words.len() < 10 || words[3] != "0A" { continue }
+        let at = words[1].split_once(":") catch { NotFound => continue }
+        let host: str = match at.before {
+            // The bytes of each address are the machine's own way round, and Muster runs on nothing big-endian.
+            h if h == "00000000" => "0.0.0.0",
+            h if h == "0100007F" => "127.0.0.1",
+            h if h == "00000000000000000000000000000000" => "[::]",
+            h if h == "00000000000000000000000001000000" => "[::1]",
+            h if h == "0000000000000000FFFF00000100007F" => "[::ffff:127.0.0.1]",
+            _ => continue,
+        }
+        let port: i64 = 0
+        for i in 0..at.after.len() {
+            let b: u8 = at.after.byte(i)
+            port = port * 16 + (if b >= 'A' { b - 'A' + 10 } else { b - '0' }).to_i64()
+        }
+        if way_in(host, six) is .Some(by_six) { out.push((port, by_six, words[9].clone())) }
+    }
+    out
+}
+
+priv fn ears_by_proc(folder: str, except: [str]) -> Option<Vec<Ear>> needs { std.sys.Fs } {
+    let sockets: Vec<(i64, bool, str)> = read_proc_net(proc_text("/proc/net/tcp") ?? return .None, false)
+    for s in read_proc_net(proc_text("/proc/net/tcp6") ?? "", true) { sockets.push(s.clone()) }
+    // Which of those sockets are held in the folder, and by what.
+    let held: Map<str, str> = Map.new<str, str>()
+    for e in std.sys.Fs.list("/proc") catch { _ => return .None } {
+        if e.name.len() == 0 || e.name.byte(0) < '1' || e.name.byte(0) > '9' || except.any({ p => p == e.name }) { continue }
+        // Other people's programs do not say where they work.
+        if !inside(std.sys.Fs.read_link("/proc/${e.name}/cwd") catch { _ => continue }, folder) { continue }
+        let program: str = (proc_text("/proc/${e.name}/comm") ?? "").trim().clone()
+        for f in std.sys.Fs.list("/proc/${e.name}/fd") catch { _ => continue } {
+            let to: str = std.sys.Fs.read_link("/proc/${e.name}/fd/${f.name}") catch { _ => continue }
+            if to.starts_with("socket:[") && to.ends_with("]") { held.insert(to[8..to.len() - 1].clone(), program.clone()) }
+        }
+    }
+    .Some([Ear { port, program: held.lookup(inode) ?? "", six, ours: held.contains(inode) } for (port, six, inode) in sockets])
+}
+
+/// A file of `/proc`, which has no length until it is read.
+priv fn proc_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { _ => return .None }
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = std.sys.Fs.read_some(fd, mut out) catch { _ => return .None }
+        if n == 0 || out.len() > 8_000_000 { break }
+    }
+    .Some(std.sys.decode_utf8_lossy(out.into_vec()))
+}
+
+/// The ports of what works in `folder`, except for the programs in `except`. Nothing when the machine
+/// does not say. This takes a moment.
+pub fn ports_in(folder: str, except: [str], own: i64) -> Option<Vec<Found>> needs { std.sys.Fs, std.sys.Process } {
+    let ears: Vec<Ear> = (if std.os.linux() { ears_by_proc(folder, except) } else { ears_by_lsof(folder, except) }) ?? return .None
+    .Some(choose(ears, own))
+}

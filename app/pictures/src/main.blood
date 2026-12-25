@@ -1,4 +1,6 @@
-/// `pictures FOLDER [SCREEN]` draws each screen, or only one, from made-up threads and saves it there.
+/// `pictures FOLDER [SCREEN] [SHAPE] [X Y]` draws each screen, or only one, from made-up threads and saves it
+/// there. SHAPE is `small`, `wide` or `long`, or two of them like `small-long`: the size of the window, and
+/// whether every name is long. X and Y are where the pointer is. `all` as SCREEN means each.
 namespace muster.pictures
 
 const NOW: i64 = 1_790_000_000_000
@@ -66,6 +68,7 @@ fn models() -> Vec<muster.wire.Model> {
 fn desk() -> muster.wire.Desk {
     let steps: Vec<muster.wire.Step> = [step(1, "Open a pull request with the guard and a regression test", true), step(2, "Draft the refund email for the 31 customers", false), step(3, "Check whether subscriptions have the same gap", false)]
     muster.wire.Desk {
+        terminals: true,
         beat: 9, now_ms: NOW,
         me: muster.wire.Person { id: 1, handle: "mira", name: "Mira Okafor" },
         projects: [muster.wire.Project { id: 1, slug: "storefront", name: "Storefront" }, muster.wire.Project { id: 2, slug: "billing", name: "Billing" }, muster.wire.Project { id: 3, slug: "data-pipeline", name: "Data pipeline" }],
@@ -119,7 +122,7 @@ fn wondering() -> muster.wire.Thread {
 fn asking() -> muster.wire.Thread {
     let asked: str = "python migrate.py --table orders --column currency --default EUR --batch 5000 --dry-run=false && python verify.py --table orders --column currency --report out/currency.csv"
     muster.wire.Thread {
-        id: 4, turn: 8, steps: [], since_ms: 0, doing: "",
+        id: 4, turn: 8, steps: [], since_ms: 0, doing: "", tally: muster.wire.Tally { files: 2, added: 31, removed: 4, open: true },
         approvals: [muster.wire.Approval { id: 7, title: "Run a command", detail: asked.clone(), permission: true }],
         entries: [
             event(31, "message", "Mira Okafor", "Give every order a currency, and make it required.", "", 0, 6),
@@ -134,6 +137,44 @@ fn asking() -> muster.wire.Thread {
     }
 }
 
+/// A turn with every kind of step in it. `end` is how it ended, or nothing while it goes on.
+fn labour(end: str) -> muster.wire.Thread {
+    let suite: str = std.text.join(["tests/test_order_$n.py::test_currency_is_kept PASSED" for n in 1..=46], "\n")
+    let entries: Vec<muster.wire.Entry> = [
+        event(71, "message", "Mira Okafor", "Give every order a currency, and make it required.", "", 0, 14),
+        event(72, "reply", "Agent", "I’ll look at where orders are made first, then change those places and fill in the old rows.", "", 0, 13),
+        event(73, "lookup", "Agent", "Read src/checkout.py", "", 0, 13),
+        event(74, "lookup", "Agent", "Read src/import.py", "", 0, 13),
+        event(75, "lookup", "Agent", "Looked for Order(", "", 0, 13),
+        event(76, "request", "Agent", "Run a command", "rg -n \"Order\\(\" src", 1, 12),
+        event(77, "approved", "Mira Okafor", "Run a command", "rg -n \"Order\\(\" src", 1, 12),
+        event(78, "command", "Agent", "rg -n \"Order\\(\" src", "src/checkout.py:88:    order = Order(cart.id, total)\nsrc/import.py:41:    yield Order(row.id, row.total)", 0, 12),
+        event(79, "reply", "Agent", "Two places create orders without one. The checkout knows the currency of the cart, and the import has it in the file.", "", 0, 11),
+        event(80, "edit", "Agent", "Edit src/checkout.py", "-     order = Order(cart.id, total)\n+     # The cart has had a currency since 2023.\n+     order = Order(cart.id, total, currency=cart.currency)", 0, 10),
+        event(81, "edit", "Agent", "Edit src/import.py", "-     yield Order(row.id, row.total)\n+     yield Order(row.id, row.total, currency=row.currency or DEFAULT_CURRENCY)", 0, 10),
+        event(82, "command", "Agent", "python -m pytest tests -q --maxfail=20 --ignore=tests/slow --cov=src --cov-report=term-missing", "$suite\ntests/test_refund.py::test_refund_in_another_currency FAILED\n\nE   AssertionError: assert 'USD' == 'EUR'\n\n1 failed, 46 passed in 12.31s", 1, 8),
+        event(83, "edit", "Agent", "Edit src/refund.py", "-     return Refund(order.id, amount)\n+     return Refund(order.id, amount, currency=order.currency)", 0, 7),
+        event(84, "command", "Agent", "python -m pytest tests -q", "47 passed in 11.90s", 0, 6),
+        event(85, "declined", "Mira Okafor", "Open https://example.com/iso-4217", "https://example.com/iso-4217", 1, 5),
+    ]
+    if end == "finish" { entries.push(event(86, "finish", "Agent", "Every order now has a currency, and one without it is refused.\n\n- The checkout, the import and refunds pass it on\n- 47 tests pass, one of them new", "", 554_000, 4)) }
+    if end == "stopped" { entries.push(event(86, "stopped", "Tomás Rey", "Stopped.", "", 554_000, 4)) }
+    muster.wire.Thread { id: 4, turn: 8, steps: [], approvals: [], since_ms: if end.len() > 0 { 0 } else { NOW - 554_000 }, doing: if end.len() > 0 { "" } else { "python migrate.py --table orders --column currency --dry-run" }, entries }
+}
+
+/// A coding agent that wants to do several things at once.
+fn asks() -> muster.wire.Thread {
+    let t: muster.wire.Thread = labour("")
+    t.since_ms = 0
+    t.doing = ""
+    t.approvals = [
+        muster.wire.Approval { id: 11, title: "Run a command", detail: "git status --short", permission: true },
+        muster.wire.Approval { id: 12, title: "Run a command", detail: "python migrate.py --table orders --column currency --default EUR --batch 5000 --dry-run=false && python verify.py --table orders --column currency --report out/currency.csv", permission: true },
+        muster.wire.Approval { id: 13, title: "Edit src/models/order.py", detail: "-     currency: str | None = None\n+     currency: str", permission: true },
+    ]
+    t
+}
+
 fn approval() -> muster.wire.Approval {
     muster.wire.Approval { id: 1, title: "announcements: New checkout", detail: "Checkout is now one page. Saved cards, gift codes and delivery slots are all in one place, and paying takes about half as long.\n\nNothing changes for orders already placed." }
 }
@@ -141,7 +182,7 @@ fn approval() -> muster.wire.Approval {
 fn talk() -> muster.wire.Thread {
     let steps: Vec<muster.wire.Step> = [step(1, "Open a pull request with the guard and a regression test", true), step(2, "Draft the refund email for the 31 customers", false), step(3, "Check whether subscriptions have the same gap", false)]
     muster.wire.Thread {
-        id: 1, turn: 3, steps, approvals: [], since_ms: 0, doing: "",
+        id: 1, turn: 3, steps, approvals: [], since_ms: 0, doing: "", tally: all_changes().tally,
         entries: [
             event(1, "message", "Mira Okafor", "A few customers say they were charged twice this week. Find out why, how many are affected, and what the fix is.", "", 0, 9),
             event(2, "lookup", "Agent", "Searched threads for “double charge”", "2 threads", 0, 8),
@@ -210,6 +251,26 @@ fn open_topic() -> muster.wire.OpenTopic {
     }
 }
 
+fn login(agent: str, name: str, state: str, kind: str) -> muster.wire.Login { muster.wire.Login { agent: agent.clone(), name: name.clone(), state: state.clone(), kind: kind.clone() } }
+
+/// The agents' logins, and what is being done about them on some of the screens.
+fn logins(name: str) -> muster.wire.Logins {
+    let claude: muster.wire.Login = login("claude", "Claude Code", if name == "agents" || name == "back-in" { "in" } else { "out" }, if name == "agents" || name == "back-in" { "Claude Max" } else { "" })
+    let codex: muster.wire.Login = login("codex", "Codex", "out", "")
+    if name == "signing-in" || name == "way-in" { claude = muster.wire.Login { stage: "waiting", who: "Mira Okafor", attempt: 5, link: "https://claude.ai/oauth/authorize", asks: true, ..claude } }
+    if name == "signing-in" { codex = muster.wire.Login { stage: "waiting", who: "Mira Okafor", attempt: 6, link: "https://auth.openai.com/codex/device", code: "KQ4X-7TRMB", ..codex } }
+    if name == "agents" { codex = muster.wire.Login { stage: "late", who: "Mira Okafor", attempt: 6, why: "The sign-in was not finished in time. Start again when you are ready.", ..codex } }
+    muster.wire.Logins { logins: [claude, codex, login("antigravity", "Antigravity", if name == "signing-in" { "in" } else { "missing" }, if name == "signing-in" { "Google" } else { "" })], may: name != "ask", keeper: if name == "ask" { "Tomás Rey" } else { "Mira Okafor" } }
+}
+
+fn signed_out() -> muster.wire.Thread {
+    let t: muster.wire.Thread = muster.wire.Thread { id: 1, turn: 9, steps: [], approvals: [], since_ms: 0, doing: "", entries: [
+        event(71, "message", "Mira Okafor", "Why did orders without a delivery slot start failing this morning?", "", 0, 3),
+        event(72, "trouble", "", "Claude Code is not signed in on Muster's server. Sign in from the app or run “claude auth login” there, then try again. It said: Not logged in. Please run /login", "sign-in claude", 0, 2),
+    ] }
+    t
+}
+
 /// The app as it is on one of the screens below, for the phone's pictures too.
 pub fn scene(name: str, dark: bool) -> muster.app.State {
     let desk: muster.wire.Desk = desk()
@@ -222,6 +283,15 @@ pub fn scene(name: str, dark: bool) -> muster.app.State {
     if name == "asking" || name == "wondering" {
         s.page = .Thread; s.open = 4; s.writing_to = 4; s.thread = .Some(if name == "asking" { asking() } else { wondering() })
         for i in 0..s.desk.cards.len() { if s.desk.cards[i].id == 4 { s.desk.cards[i].status = "waiting"; s.desk.cards[i].agent = "codex"; s.desk.cards[i].title = "Require a currency on every order" } }
+    }
+    if name == "running" || name == "finished" || name == "stopped" || name == "steps" || name == "output" || name == "change" || name == "asks" {
+        s.page = .Thread; s.open = 4; s.writing_to = 4
+        s.thread = .Some(if name == "asks" { asks() } else { labour(if name == "running" { "" } else if name == "stopped" { "stopped" } else { "finish" }) })
+        // What these are about would be below the edge of a phone.
+        if name == "output" || name == "change" || name == "asks" { if s.thread is .Some(t) { let short: muster.wire.Thread = t.clone(); short.entries.retain { e => e.id == 71 || e.id > 79 }; s.thread = .Some(short) } }
+        // The number of a line that stands for several steps is the first one's, below zero.
+        s.unfolded = if name == "steps" { [86, -73, -80] } else if name == "output" { [86, -80, 82] } else if name == "change" { [86, -80, 80] } else { [] }
+        for i in 0..s.desk.cards.len() { if s.desk.cards[i].id == 4 { s.desk.cards[i].status = if name == "running" { "running" } else if name == "asks" { "waiting" } else { "resting" }; s.desk.cards[i].title = "Require a currency on every order" } }
     }
     if name == "new" || name == "models" || name == "permission" {
         s.page = .New
@@ -268,9 +338,14 @@ pub fn scene(name: str, dark: bool) -> muster.app.State {
         ] })
     }
     if name == "changing" { s.page = .Thread; s.open = 4; s.writing_to = 4; s.thread = .Some(working()); s.choosing = .Model; s.shelf = "codex" }
+    if name == "changes" || name == "diff" || name == "files" || name == "file" || name == "no-changes" { s.open = 1; s.thread = .Some(talk()); look_in(mut s, name) }
+    if name.starts_with("terminal") || name.starts_with("ports") { s.open = 1; s.thread = .Some(talk()); s.dark = dark; open_place(mut s, name) }
     if name == "schedules" { s.page = .Schedules }
     if name == "clear" { for i in 0..s.desk.cards.len() { s.desk.cards[i].unread = false; if s.desk.cards[i].status == "waiting" { s.desk.cards[i].status = "resting" } } }
     if name == "sign-in" { s.page = .SignIn }
+    if name == "agents" || name == "signing-in" { s.page = .Agents }
+    if name == "signed-out" || name == "way-in" || name == "back-in" || name == "ask" { s.page = .Thread; s.open = 1; s.thread = .Some(signed_out()) }
+    if s.page == .Agents || s.stuck() is .Some(_) { s.doors = muster.app.DoorState { known: .Some(logins(name)), watching: true, leaving: if name == "signing-in" { "antigravity" } else { "" } } }
     s
 }
 
@@ -278,17 +353,48 @@ pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let folder: str = std.sys.Env.arg(0) ?? "."
         let only: str = std.sys.Env.arg(1) ?? ""
-        for name in ["inbox", "approval", "thread", "unfolded", "working", "asking", "wondering", "new", "search", "schedules", "clear", "sign-in", "board", "channel", "topic", "tasks", "inbox-board", "told", "models", "permission", "changing"] {
-            if only.len() > 0 && only != name { continue }
-            for dark in [false, true] { shoot(scene(name, dark), "$folder/$name-${if dark { "dark" } else { "light" }}.png") }
+        let shape: str = std.sys.Env.arg(2) ?? ""
+        let at: (f32, f32) = (reading(std.sys.Env.arg(3) ?? ""), reading(std.sys.Env.arg(4) ?? ""))
+        let names: Vec<str> = ["inbox", "approval", "thread", "unfolded", "working", "running", "finished", "stopped", "steps", "output", "change", "asks", "asking", "wondering", "new", "search", "schedules", "clear", "sign-in", "board", "channel", "topic", "tasks", "inbox-board", "told", "models", "permission", "changing", "agents", "signing-in", "signed-out", "way-in", "back-in", "ask", "changes", "files", "file", "no-changes", "terminal", "terminal-vim", "terminal-over", "terminal-lost", "terminal-none", "terminal-end", "terminal-paste", "terminal-find", "ports", "ports-none", "ports-sandbox"]
+        for name in MORE { names.push(name.clone()) }
+        for name in names {
+            if only.len() > 0 && only != "all" && only != name { continue }
+            for dark in [false, true] { shoot(Shot { s: mac_scene(name, shape, dark), size: window_of(shape), at }, "$folder/$name${if shape.len() > 0 { "-$shape" } else { "" }}-${if dark { "dark" } else { "light" }}.png") }
         }
     }
     0
 }
 
-fn shoot(move s: muster.app.State, path: str) needs { ui.WindowHost } {
+/// A number from the command line, or 0 where there is none.
+fn reading(text: str) -> f32 { (std.num.parse_i64(text) ?? 0).to_f32() }
+
+/// One picture: what is on screen, in a window how large, and where the pointer is, if it is anywhere.
+struct Shot { s: muster.app.State, size: (f32, f32), at: (f32, f32) }
+
+fn shell(p: Shot, mut sh: ui.app.Shell<muster.app.Win, muster.app.Msg>) {
+    sh.window_with(.Main, "Muster", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(p.size.0, p.size.1), min: .Some(ui.app.Size.new(p.size.0, p.size.1)), toolbar: .Unified }, theme: if p.s.dark { .Dark } else { .Light }, capacity: 2048 })
+}
+
+fn draw(p: Shot, mut v: ui.View<muster.app.Msg>) { muster.app.draw(p.s, mut v) }
+fn update(mut p: Shot, move msg: muster.app.Msg, mut cmds: ui.Cmds<muster.app.Msg>) { muster.app.update(mut p.s, move msg, mut cmds) }
+
+/// Puts the pointer somewhere, as if it had moved there.
+fn point(mut r: ui.app.Runner<muster.app.Win, muster.app.Msg>, mut p: Shot) {
+    let .Some(ix) = r.find_slot(.Main) else { return }
+    if r.take_slot(ix) is .Some(slot) {
+        slot.session.scene.input_with(mut p, .Move { x: p.at.0, y: p.at.1 }, draw) { mut p, move msg, move cmds => muster.app.update(mut p.s, move msg, mut cmds); cmds }
+        r.restore_slot(ix, move slot)
+    }
+}
+
+fn shoot(move p: Shot, path: str) needs { ui.WindowHost } {
     let r: ui.app.Runner<muster.app.Win, muster.app.Msg> = ui.app.Runner.open_headless<muster.app.Win, muster.app.Msg>()
     defer r.close()
-    for _ in 0..4 { let _ = r.next(mut s, muster.app.shell, { _, s, mut v => muster.app.draw(s, mut v) }, muster.app.update); r.invalidate(.Main) }
+    for i in 0..4 {
+        let _ = r.next(mut p, shell, { _, p, mut v => draw(p, mut v) }, update)
+        if i > 0 && p.at.0 > 0.0 { point(mut r, mut p) }
+        r.invalidate(.Main)
+        r.wake_now()
+    }
     let _ = r.with_window(.Main) { mut w => { let _ = w.screenshot(path) } }
 }

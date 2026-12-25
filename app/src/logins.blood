@@ -1,0 +1,321 @@
+/// Signing the server's agents in and out: what the window knows of it, the page for it, and the same
+/// steps inside a thread whose agent could not work because nobody was signed in.
+///
+/// The server runs the agent's own login. The app only shows the page it names in the person's browser,
+/// and hands back the code that page may end with.
+namespace muster.app
+
+/// What the network thread remembers while logins are on screen.
+pub struct Watch { on: bool = false, told: bool = false, last: Option<muster.wire.Logins> = Option.None }
+
+/// What can be done about a login. `attempt` is the one that is on screen.
+@derive(Eq, Show)
+pub enum DoorMove { Begin, HandIn { attempt: i64, code: str }, Cancel { attempt: i64 }, End }
+
+/// A press on something about the login of the agent with this id.
+@derive(Eq, Show)
+pub enum DoorMsg {
+    Begin(str),
+    /// Shows the sign-in page in the browser, again or for the first time.
+    Show(str),
+    HandIn(str),
+    Cancel(str),
+    /// Asks whether to really sign out, or takes the question back when it names nobody.
+    Doubt(str),
+    End(str),
+}
+
+pub struct DoorState {
+    /// What the server last said. Nothing until it has.
+    pub known: Option<muster.wire.Logins> = Option.None,
+    /// The server is too old to sign anyone in from here.
+    pub old: bool = false,
+    /// Whether the network thread was told to keep asking.
+    pub watching: bool = false,
+    /// The agent whose sign-in was begun on this device, whose page opens here by itself, and the
+    /// attempt before that one.
+    pub entering: str = "",
+    pub before: i64 = 0,
+    /// The code being typed or pasted.
+    pub code: str = "",
+    /// The agent that is about to be signed out, once that is confirmed.
+    pub leaving: str = "",
+}
+
+/// A thread that stopped because nobody is signed in to `agent`, and the entry that says so.
+@derive(Eq, Show)
+pub struct Stuck { pub entry: i64, pub agent: str }
+
+// ---- the network thread ----
+
+/// Where the logins stand, if they are on screen and that has changed.
+fn Line.look_at_doors(mut l: Line) -> Vec<News> needs { http.Call } fails { http.ClientError } {
+    if !l.doors.on { return [] }
+    let now: Option<muster.wire.Logins> = try { .Some(muster.wire.Doors.Client { base: l.address.clone() }.logins(l.pass())?) } catch {
+        e => if reason(e).0 == 404 { .None } else { fail e },
+    }
+    if l.doors.told && l.doors.last == now { return [] }
+    l.doors = Watch { on: true, told: true, last: now.clone() }
+    [.Doors { logins: now }]
+}
+
+fn move_door(l: Line, agent: str, what: DoorMove) needs { http.Call } fails { http.ClientError } {
+    let doors: muster.wire.Doors.Client = muster.wire.Doors.Client { base: l.address.clone() }
+    match what {
+        .Begin => doors.begin(agent, l.pass())?,
+        .HandIn { attempt, code } => doors.hand_in(agent, l.pass(), muster.wire.LoginWord { attempt, code: code.clone() })?,
+        .Cancel { attempt } => doors.cancel(agent, l.pass(), muster.wire.LoginWord { attempt })?,
+        .End => doors.end(agent, l.pass())?,
+    }
+}
+
+// ---- what the window knows ----
+
+pub fn State.login(s: State, agent: str) -> Option<muster.wire.Login> {
+    let .Some(k) = s.doors.known else { return .None }
+    k.logins.find({ d => d.agent == agent })
+}
+
+/// Whether this member may sign agents in and out.
+pub fn State.may_sign_in(s: State) -> bool { if s.doors.known is .Some(k) { k.may } else { false } }
+
+/// What to say to a member who may not.
+pub fn State.ask_keeper(s: State) -> str {
+    let keeper: str = if s.doors.known is .Some(k) { k.keeper.clone() } else { "" }
+    if keeper.len() > 0 { "Ask $keeper to sign it in." } else { "Ask whoever set the server up to sign it in." }
+}
+
+/// The agent whose sign-in waits for a code to be pasted here, or nothing. When there are two it is the
+/// later one, so that a code never goes to the wrong program.
+pub fn State.asking(s: State) -> str {
+    if !s.doors.watching { return "" }
+    let .Some(k) = s.doors.known else { return "" }
+    let shown: str = if s.page == .Thread && s.stuck() is .Some(at) { at.agent } else { "" }
+    let agent: str = ""
+    let latest: i64 = 0
+    for d in k.logins { if d.asks && d.attempt > latest && (s.page != .Thread || d.agent == shown) { agent = d.agent.clone(); latest = d.attempt } }
+    agent
+}
+
+/// Whether the open thread has stopped because nobody is signed in, and nothing has happened in it since.
+pub fn State.stuck(s: State) -> Option<Stuck> {
+    let .Some(t) = s.thread else { return .None }
+    if s.card(t.id) is .Some(c) && busy(c) { return .None }
+    let found: Option<Stuck> = .None
+    for e in t.entries {
+        if e.kind == "trouble" { found = if e.detail.starts_with("sign-in ") { .Some(Stuck { entry: e.id, agent: e.detail.replace("sign-in ", "") }) } else { .None } }
+        else if e.kind == "finish" || e.kind == "stopped" { found = .None }
+    }
+    found
+}
+
+/// Whether a link can be handed to the browser. The server checks where it leads. This only makes sure
+/// that nothing but a web page can be opened from what a server says.
+pub fn is_page(link: str) -> bool {
+    if !link.starts_with("https://") || link.len() < 12 || link.len() > 4_096 { return false }
+    for i in 0..link.len() { let b: u8 = link.byte(i); if b <= ' ' || b >= 0x7f || b == '\\' || b == '"' { return false } }
+    true
+}
+
+/// Where an agent's login stands, in a line.
+pub fn login_line(d: muster.wire.Login) -> str {
+    if d.fixed { return "Uses a key from the server’s settings" }
+    match d.state {
+        n if n == "in" => if d.kind.len() > 0 { "Signed in with ${d.kind}" } else { "Signed in" },
+        n if n == "out" => "Not signed in",
+        n if n == "missing" => "Not installed on the server",
+        n if n == "unused" => "Installed, but the server’s settings leave it out",
+        n if n == "unknown" => "Could not tell whether it is signed in",
+        _ => "Checking",
+    }
+}
+
+/// How the last attempt went wrong, or nothing if it did not.
+pub fn login_trouble(d: muster.wire.Login) -> str {
+    if d.why.len() > 0 { return d.why.clone() }
+    if d.stage == "failed" { "The sign-in did not work." } else if d.stage == "late" { "The sign-in was not finished in time." } else if d.stage == "stayed" { "The sign-out did not work." } else { "" }
+}
+
+/// Whether something is being done about this login right now.
+pub fn is_moving(d: muster.wire.Login) -> bool { d.stage == "starting" || d.stage == "waiting" || d.stage == "leaving" }
+
+/// Whether there is anything here to sign in to or out of.
+pub fn has_login(d: muster.wire.Login) -> bool { !d.fixed && d.state != "missing" && d.state != "unused" }
+
+/// What is going on, in a sentence, for whoever can only watch it.
+pub fn login_wait(d: muster.wire.Login) -> str {
+    if d.stage == "leaving" { "Signing out" } else if d.stage == "waiting" && d.link.len() == 0 { "${d.who} is signing it in" } else { "Asking ${d.name} where to sign in" }
+}
+
+/// What signing out means for everyone.
+pub fn parting_words(d: muster.wire.Login) -> str { "Every thread on ${d.name} stops working until someone signs in again. Programs on the server that share this login are signed out too." }
+
+/// What to do about a sign-in that waits for the person. `here` when its code can be pasted now.
+pub fn login_hint(d: muster.wire.Login, here: bool) -> str {
+    if d.code.len() > 0 { "Open the page, sign in, and enter this code there." }
+    else if d.asks && !here { "Finish the other sign-in first. Then this one can take its code." }
+    else if d.sent { "Sent. If nothing happens, copy the whole code and paste it again." }
+    else { "Sign in on the page in your browser. It ends with a code. Paste the code here." }
+}
+
+pub const OLD_SERVER: str = "This server is older than the app and cannot sign agents in from here. Update Muster on the server, or sign in there."
+
+// ---- changing ----
+
+/// Asks about the logins for as long as they are on screen, and forgets what was half done after that.
+fn State.watch_doors(mut s: State) {
+    let on: bool = s.page == .Agents || (s.page == .Thread && s.stuck() is .Some(_))
+    if on == s.doors.watching { return }
+    s.doors.watching = on
+    s.jobs.push(.Doors { watch: on })
+    if !on { s.doors.entering = ""; s.doors.code = ""; s.doors.leaving = "" }
+}
+
+fn State.hear_doors(mut s: State, logins: Option<muster.wire.Logins>) {
+    let was: (str, i64) = s.code_for()
+    s.doors.old = logins is .None
+    s.doors.known = logins.clone()
+    // A code belongs to one attempt.
+    if s.code_for() != was { s.doors.code = "" }
+    if s.page == .Thread && s.ended { s.to_end = true }
+    let .Some(d) = s.login(s.doors.entering) else { return }
+    if d.attempt == s.doors.before || d.stage == "starting" { return }
+    s.doors.entering = ""
+    // With a code to type, the person has to see it before the browser covers it.
+    if d.stage == "waiting" && d.code.len() == 0 { s.show_page(d) }
+}
+
+priv fn State.code_for(s: State) -> (str, i64) {
+    let agent: str = s.asking()
+    (agent.clone(), if s.login(agent) is .Some(d) { d.attempt } else { 0 })
+}
+
+priv fn State.show_page(mut s: State, d: muster.wire.Login) {
+    if is_page(d.link) { s.wish = .Open { link: d.link.clone(), copy: d.code.clone() } } else { s.notice = "The server sent something that is not a web page, so it was not opened." }
+}
+
+fn State.door(mut s: State, what: DoorMsg) {
+    match what {
+        .Doubt(agent) => { s.doors.leaving = agent.clone(); return },
+        .Begin(agent) => {
+            s.doors.entering = agent.clone()
+            s.doors.before = if s.login(agent) is .Some(d) { d.attempt } else { 0 }
+            s.doors.leaving = ""
+            s.notice = ""
+            s.do(.Door { agent: agent.clone(), what: .Begin })
+        },
+        .Show(agent) => if s.login(agent) is .Some(d) && d.link.len() > 0 { s.show_page(d) },
+        .HandIn(agent) => if s.login(agent) is .Some(d) && s.asking() == agent && s.doors.code.trim().len() > 0 {
+            s.do(.Door { agent: agent.clone(), what: .HandIn { attempt: d.attempt, code: s.doors.code.trim().clone() } })
+            s.doors.code = ""
+            s.notice = ""
+        },
+        .Cancel(agent) => if s.login(agent) is .Some(d) && d.attempt != 0 { s.do(.Door { agent: agent.clone(), what: .Cancel { attempt: d.attempt } }) },
+        .End(agent) => { s.doors.leaving = ""; s.do(.Door { agent: agent.clone(), what: .End }) },
+    }
+}
+
+// ---- drawing ----
+
+fn agents_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32) {
+    let col: f32 = column_width(w)
+    let side: f32 = (w - col) / 2.0
+    v.col("agents", ui.Box { w: pt(w), h: .Fill, style: panel }) { mut v =>
+        v.col("top", ui.Box { w: pt(w), pad: ui.Insets { left: side, right: side, top: PAGE_TOP, bottom: 12.0 } }) { mut v =>
+            page_head(mut v, l, "Agents", "They work on the server, with accounts that everyone here shares.", col, 0.0) { mut _v => }
+        }
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            v.col("in", ui.Box { w: pt(w), gap: 8.0, pad: ui.Insets { left: side, right: side, bottom: 30.0 } }) { mut v =>
+                if s.doors.old { blank(mut v, l, "old", .Bolt, "Not from here yet", OLD_SERVER, col); return }
+                let .Some(k) = s.doors.known else { waiting_for(mut v, l, col); return }
+                for d in k.logins { login_card(mut v, l, s, d, col) }
+                if !k.may && k.keeper.len() > 0 { v.col("keeper", ui.Box { pad: ui.Insets { top: 8.0 } }) { mut v => plain(mut v, l, "t", "Only ${k.keeper}, who set this server up, can sign agents in or out.", ROW, 19.0, l.faint, col) } }
+            }
+        }
+    }
+}
+
+fn login_card(mut v: ui.View<Msg>, l: Look, s: State, d: muster.wire.Login, w: f32) {
+    let inner: f32 = w - 36.0
+    v.col("d${d.agent}", ui.Box { w: pt(w), gap: 12.0, style: v.style(ui.Style { pad: ui.Insets.xy(18.0, 14.0), ..l.quote(16.0) }) }) { mut v =>
+        v.row("top", ui.Box { w: pt(inner), align: .Center }) { mut v =>
+            v.col("what", ui.Box { w: pt(inner - 100.0), gap: 4.0 }) { mut v =>
+                line(mut v, "t", d.name, READ, MEDIUM, if has_login(d) || d.fixed { l.text } else { l.soft }, inner - 100.0)
+                v.row("sub", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    if d.state == "in" { icon(mut v, "g", .Check, 13.0, l.green) }
+                    // It says how it stands, and not how it stood before somebody began.
+                    line(mut v, "t", if d.stage == "waiting" { "Signing in" } else { login_line(d) }, ROW, REGULAR, l.soft, inner - 119.0)
+                }
+            }
+            v.space()
+            if s.may_sign_in() && has_login(d) && !is_moving(d) && s.doors.leaving != d.agent {
+                if d.state == "in" { push_button(mut v, l, "out", "Sign out", "", .Plain, .Door(.Doubt(d.agent.clone()))) }
+                else if d.state.len() > 0 { push_button(mut v, l, "in", "Sign in", "", .Primary, .Door(.Begin(d.agent.clone()))) }
+            }
+        }
+        if s.doors.leaving == d.agent && d.state == "in" && !is_moving(d) {
+            v.col("sure", ui.Box { w: pt(inner), gap: 12.0 }) { mut v =>
+                plain(mut v, l, "t", parting_words(d), READ, 22.0, l.text, inner)
+                v.row("do", ui.Box { gap: 8.0 }) { mut v =>
+                    push_button(mut v, l, "yes", "Sign out of ${d.name}", "", .Plain, .Door(.End(d.agent.clone())))
+                    push_button(mut v, l, "no", "Stay signed in", "", .Quiet, .Door(.Doubt("")))
+                }
+            }
+        } else { login_steps(mut v, l, s, d, inner) }
+    }
+}
+
+/// What there is to do or to know about a login under way, or about how the last one ended.
+fn login_steps(mut v: ui.View<Msg>, l: Look, s: State, d: muster.wire.Login, w: f32) {
+    let why: str = login_trouble(d)
+    if !is_moving(d) {
+        if why.len() > 0 { plain(mut v, l, "why", why, ROW, 20.0, l.red, w) }
+        return
+    }
+    v.col("steps", ui.Box { w: pt(w), gap: 12.0 }) { mut v =>
+        if d.stage != "waiting" || d.link.len() == 0 {
+            v.row("wait", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                spinner(mut v, "spin", 14.0, l.accent)
+                words(mut v, "t", login_wait(d), ROW, REGULAR, l.soft)
+                v.space()
+                if d.attempt != 0 { push_button(mut v, l, "stop", "Cancel", "", .Quiet, .Door(.Cancel(d.agent.clone()))) }
+            }
+            return
+        }
+        let here: bool = d.asks && s.asking() == d.agent
+        plain(mut v, l, "how", login_hint(d, here), READ, 22.0, l.text, w)
+        if d.code.len() > 0 {
+            v.row("user-code", ui.Box { w: .Hug, h: pt(44.0), align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0), ..l.quote(10.0) }) }) { mut v => words(mut v, "t", d.code, TITLE, MONO, l.text) }
+        }
+        if here {
+            v.field("code", "Code from the page", s.doors.code, ui.FieldSpec { h: pt(36.0), style: v.style(field_style(l, ROW, 36.0, s.doors.code.len() == 0)) }) { move t => .Fill(.LoginCode, move t) }
+            v.on_key(.Enter, ui.Mods {}, .Door(.HandIn(d.agent.clone())))
+        }
+        v.row("do", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            if d.code.len() > 0 { push_button(mut v, l, "open", "Copy code and open page", "", .Primary, .Door(.Show(d.agent.clone()))) }
+            else {
+                let ready: bool = s.doors.code.trim().len() > 0
+                if here { push_button(mut v, l, "go", "Finish signing in", "", if ready { .Primary } else { .Plain }, .Door(.HandIn(d.agent.clone()))) }
+                push_button(mut v, l, "open", "Open the page again", "", .Plain, .Door(.Show(d.agent.clone())))
+            }
+            push_button(mut v, l, "stop", "Cancel", "", .Quiet, .Door(.Cancel(d.agent.clone())))
+        }
+    }
+}
+
+/// What a thread offers when it stopped because nobody is signed in to its agent.
+fn way_in(mut v: ui.View<Msg>, l: Look, s: State, thread: i64, agent: str, w: f32) {
+    let .Some(d) = s.login(agent) else { push_button(mut v, l, "again", "Try again", "", .Plain, .Mark(thread, "retry")); return }
+    if is_moving(d) { login_steps(mut v, l, s, d, w); return }
+    let why: str = login_trouble(d)
+    let within: bool = d.state == "in"
+    if why.len() > 0 { plain(mut v, l, "why", why, ROW, 20.0, l.red, w) }
+    else if within { v.row("in", ui.Box { align: .Center, gap: 8.0 }) { mut v => icon(mut v, "g", .Check, 14.0, l.green); words(mut v, "t", "${d.name} is signed in on the server now.", ROW, MEDIUM, l.text) } }
+    else if has_login(d) && !s.may_sign_in() { plain(mut v, l, "ask", s.ask_keeper(), ROW, 20.0, l.text, w) }
+    let offer: bool = s.may_sign_in() && has_login(d)
+    v.row("do", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        if within { push_button(mut v, l, "again", "Try again", "", .Primary, .Mark(thread, "retry")) }
+        if offer { push_button(mut v, l, "enter", if within { "Sign in again" } else { "Sign in to ${d.name}" }, "", if within { .Quiet } else { .Primary }, .Door(.Begin(d.agent.clone()))) }
+        if !within { push_button(mut v, l, "again", "Try again", "", .Plain, .Mark(thread, "retry")) }
+    }
+}

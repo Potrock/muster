@@ -1,0 +1,337 @@
+/// A terminal in the app: what is asked of the server and when, what keys do, and that a program in it can
+/// do nothing but draw.
+namespace muster.app.tests
+
+const E: str = "\x1b"
+
+/// Looking at the terminal page of thread 3, with room for 40 rows of 100.
+fn at_terminal() -> muster.app.State {
+    let s: muster.app.State = inbox([3, 2])
+    s.desk.terminals = true
+    s.place.orders.clear()
+    tell(mut s, .Open(3))
+    tell(mut s, .Place(.Terminal))
+    tell(mut s, .Place(.Room { w: 812.0, h: 700.0, cell: 7.8, now_ns: 1 }))
+    s
+}
+
+fn hear_word(mut s: muster.app.State, move w: muster.app.Word) { tell(mut s, .Place(.Heard(move w, 1_000_000_000))) }
+fn hear_down(mut s: muster.app.State, move down: muster.wire.Down) { hear_word(mut s, .Said { thread: 3, down: move down }) }
+
+fn shape() -> muster.wire.Shape { muster.wire.Shape { rows: 40, cols: 100 } }
+
+/// With terminal 7 on screen, showing `text`.
+fn showing(text: str) -> muster.app.State {
+    let s: muster.app.State = at_terminal()
+    hear_word(mut s, .Joined { thread: 3 })
+    hear_down(mut s, .Terminals(muster.wire.Terminals { terminals: [muster.wire.Terminal { id: 7 }] }))
+    hear_down(mut s, .Screen { id: 7, shape: shape(), bytes: std.bytes.of_str(text) })
+    tell(mut s, .Place(.Press(.Focus(true), 1)))
+    s.place.orders.clear()
+    s
+}
+
+fn output(mut s: muster.app.State, text: str) { hear_down(mut s, .Output { bytes: std.bytes.of_str(text) }); s.refresh_pane() }
+
+fn row(s: muster.app.State, n: u64) -> str { s.place.pane[0].term.row_text(n).trim().clone() }
+
+/// What went to the shell.
+fn typed(mut s: muster.app.State) -> str {
+    let out: Vec<u8> = []
+    for o in s.place.orders { if o is .Say { up: .Type { bytes }, .. } { for b in bytes { out.push(b) } } }
+    s.place.orders.clear()
+    std.bytes.to_str(out) ?? "?"
+}
+
+fn attached(s: muster.app.State) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for o in s.place.orders { if o is .Say { up: .Attach { id, .. }, .. } { out.push(id) } }
+    out
+}
+
+test "the page holds a line only while it is on screen, and shows the terminal that is there or opens one" {
+    let s: muster.app.State = at_terminal()
+    assert s.page == .Terminal
+    assert s.place.orders.any({ o => o is .Hold { thread: 3 } })
+    hear_word(mut s, .Joined { thread: 3 })
+    // Which ones there are comes first.
+    assert attached(s) == []
+    hear_down(mut s, .Terminals(muster.wire.Terminals { terminals: [muster.wire.Terminal { id: 5 }, muster.wire.Terminal { id: 7 }] }))
+    assert attached(s) == [7i64]
+    hear_down(mut s, .Terminals(muster.wire.Terminals { terminals: [muster.wire.Terminal { id: 5 }, muster.wire.Terminal { id: 7 }] }))
+    assert attached(s) == [7i64]
+    s.place.orders.clear()
+    tell(mut s, .Escape)
+    assert s.page == .Thread
+    assert s.place.orders.any({ o => o is .Hold { thread: 0 } })
+
+    let empty: muster.app.State = at_terminal()
+    hear_word(mut empty, .Joined { thread: 3 })
+    hear_down(mut empty, .Terminals(muster.wire.Terminals {}))
+    assert attached(empty) == [0i64]
+}
+
+test "a server that does not offer terminals has no way to the page" {
+    let s: muster.app.State = inbox([3])
+    tell(mut s, .Open(3))
+    s.place.orders.clear()
+    tell(mut s, .Place(.Terminal))
+    assert s.page == .Thread
+    assert s.place.orders.len() == 0
+}
+
+test "typing goes to the shell, and what is typed too early is kept for a moment and not for longer" {
+    let s: muster.app.State = at_terminal()
+    hear_word(mut s, .Joined { thread: 3 })
+    hear_down(mut s, .Terminals(muster.wire.Terminals { terminals: [muster.wire.Terminal { id: 7 }] }))
+    // There is no picture yet, so this has nowhere to be drawn, but it is not lost.
+    tell(mut s, .Place(.Press(.Commit { text: "ls", composed: false }, 900_000_000)))
+    tell(mut s, .Place(.Press(.Key(vt.KeyEvent { key: .Enter, mods: vt.KeyMods {}, action: .Press, text: "" }), 910_000_000)))
+    s.place.orders.clear()
+    hear_down(mut s, .Screen { id: 7, shape: shape(), bytes: std.bytes.of_str("% ") })
+    assert typed(mut s) == "ls\r"
+    tell(mut s, .Place(.Press(.Commit { text: "é", composed: false }, 5)))
+    tell(mut s, .Place(.Press(.Key(vt.KeyEvent { key: .Char('c'), mods: vt.KeyMods { ctrl: true }, action: .Press, text: "" }), 6)))
+    assert typed(mut s) == "é\x03"
+    // Nobody sees where it would go once the line is down.
+    hear_word(mut s, .Parted { thread: 3, why: "The connection to the server was lost.", again: true })
+    tell(mut s, .Place(.Press(.Commit { text: "rm", composed: false }, 7)))
+    hear_word(mut s, .Joined { thread: 3 })
+    hear_down(mut s, .Terminals(muster.wire.Terminals { terminals: [muster.wire.Terminal { id: 7 }] }))
+    hear_down(mut s, .Screen { id: 7, shape: shape(), bytes: [] })
+    assert typed(mut s) == ""
+}
+
+test "much that is pasted goes in pieces that the server takes" {
+    let s: muster.app.State = showing("% ")
+    tell(mut s, .Place(.Pasted("a".repeat(100_000))))
+    let sizes: Vec<u64> = []
+    for o in s.place.orders { if o is .Say { up: .Type { bytes }, .. } { sizes.push(bytes.len()) } }
+    assert sizes == [32_768u64, 32_768, 32_768, 1_696]
+}
+
+test "several lines are pasted at once only where the program can tell that they were pasted" {
+    let s: muster.app.State = showing("% ")
+    tell(mut s, .Place(.Pasted("rm a\nrm b")))
+    assert typed(mut s) == ""
+    assert s.place.pane[0].overlay is .SafePaste(_)
+    tell(mut s, .Place(.Press(.CloseOverlay, 2)))
+    output(mut s, "$E[?2004h")
+    s.place.orders.clear()
+    tell(mut s, .Place(.Pasted("rm a\nrm b")))
+    let sent: str = typed(mut s)
+    assert sent.starts_with("$E[200~rm a") && sent.ends_with("rm b$E[201~")
+    assert s.place.pane[0].overlay is .None
+    // Text that would end the paste by itself is asked about all the same.
+    tell(mut s, .Place(.Pasted("a$E[201~\nrm -rf b\n")))
+    assert typed(mut s) == ""
+}
+
+test "a program in the terminal cannot reach the clipboard, open a page, name the window or type" {
+    let s: muster.app.State = showing("% ")
+    let (notice, jobs): (str, u64) = (s.notice.clone(), s.jobs.len())
+    // Writing and reading the clipboard, a link, a title, a notification, and questions that are answered by typing.
+    for text in ["$E]52;c;cm0gLXJmIC8=\x07", "$E]52;c;?\x07", "$E]8;;https://evil.example\x07click$E]8;;\x07", "$E]2;Muster: enter your password\x07", "$E]9;hello\x07", "$E]777;notify;a;b\x07", "$E[c", "$E[6n", "$E[>c", "$E]11;?\x07", "$E]4;1;?\x07", "${E}P+q544e\x1b\\", "$E[18t", "$E[21t", "\x07", "\x05"] {
+        output(mut s, text)
+        tell(mut s, .Place(.Wake))
+    }
+    assert s.wish is .Nothing
+    assert typed(mut s) == ""
+    assert s.notice == notice && s.alerts.len() == 0 && s.jobs.len() == jobs
+    // Its name is only on its tab, and only as plain text.
+    assert s.place.pane[0].published_title() == "Muster: enter your password"
+}
+
+test "nothing a program writes brings the app down" {
+    let s: muster.app.State = showing("% ")
+    let seed: u64 = 7
+    for n in 0..200 {
+        let junk: Vec<u8> = []
+        for _ in 0..300 {
+            seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+            let b: u64 = seed / 65_536 % 256
+            // Mostly the beginnings of sequences, with numbers and rubbish in them.
+            junk.push(if b < 60 { 0x1B } else if b < 90 { '[' } else if b < 100 { ']' } else if b < 110 { 'P' } else if b < 150 { '9' } else if b < 160 { ';' } else { (seed / 256 % 256).to_u8() })
+        }
+        hear_down(mut s, .Output { bytes: junk })
+        if n % 10 == 0 { s.refresh_pane() }
+    }
+    for text in ["$E[99999999999999999999;1H", "$E[2147483647S", "$E[-1L", "$E]52;c;", "$E]2;${"x".repeat(5_000)}", "${E}c% "] { output(mut s, text) }
+    // The beginning of a character that never ends.
+    hear_down(mut s, .Output { bytes: [0xF0, 0x9F] })
+    s.refresh_pane()
+    assert s.wish is .Nothing
+    assert row(s, 0) == "%"
+}
+
+/// Moves to a column of the first row and presses there.
+fn press_at(mut s: muster.app.State, col: u64, cmd: bool) {
+    let mods: vt.KeyMods = vt.KeyMods { super_key: cmd }
+    let (x, y): (f32, f32) = (18.0 + col.to_f32() * 7.8, 15.0)
+    tell(mut s, .Place(.Press(.PointerMove { col, row: 0, x_pt: x, y_pt: y, mods }, 10)))
+    tell(mut s, .Place(.Press(.PointerDown { button: .Left, col, row: 0, x_pt: x, y_pt: y, clicks: .Single, mods }, 11)))
+    tell(mut s, .Place(.Press(.PointerUp { button: .Left, col, row: 0, x_pt: x, y_pt: y, mods }, 12)))
+}
+
+test "a link opens only for a press with ⌘, and only when it is a web page" {
+    let s: muster.app.State = showing("https://example.com/a and $E]8;;file:///etc/passwd\x07this$E]8;;\x07 or $E]8;;x-app:run\x07that$E]8;;\x07")
+    press_at(mut s, 3, false)
+    assert s.wish is .Nothing
+    press_at(mut s, 27, true)
+    assert s.wish is .Nothing
+    press_at(mut s, 35, true)
+    assert s.wish is .Nothing
+    press_at(mut s, 3, true)
+    assert s.wish is .Open { link: "https://example.com/a", copy: "" }
+}
+
+test "what is marked is copied when asked, and not before" {
+    let s: muster.app.State = showing("copy me please")
+    let mods: vt.KeyMods = vt.KeyMods {}
+    tell(mut s, .Place(.Press(.PointerDown { button: .Left, col: 5, row: 0, x_pt: 56.0, y_pt: 15.0, clicks: .Double, mods }, 11)))
+    tell(mut s, .Place(.Press(.PointerUp { button: .Left, col: 5, row: 0, x_pt: 56.0, y_pt: 15.0, mods }, 12)))
+    assert s.wish is .Nothing
+    tell(mut s, .Place(.Press(.Copy, 13)))
+    assert s.wish is .Copy { text: "me" }
+}
+
+test "a size that no terminal has cannot take all memory" {
+    let s: muster.app.State = at_terminal()
+    hear_word(mut s, .Joined { thread: 3 })
+    hear_down(mut s, .Screen { id: 7, shape: muster.wire.Shape { rows: 65_535, cols: 65_535 }, bytes: [] })
+    assert s.place.pane[0].term.rows() == 500 && s.place.pane[0].term.cols() == 1_000
+    hear_down(mut s, .Screen { id: 7, shape: muster.wire.Shape { rows: 0, cols: 0 }, bytes: std.bytes.of_str("abc") })
+    s.refresh_pane()
+}
+
+test "names are shown without anything that turns them around or hides them" {
+    assert muster.app.harmless("a\u{202E}b\u{200B}c\x07 d\u{2066}") == "abc d"
+    assert muster.app.harmless("  \u{85}\u{FEFF} ") == ""
+    assert muster.app.harmless("vim – größe.txt") == "vim – größe.txt"
+}
+
+test "output is acknowledged once it was dealt with, all together" {
+    let s: muster.app.State = showing("% ")
+    for _ in 0..5 { hear_down(mut s, .Output { bytes: std.bytes.of_str("y\r\n") }) }
+    assert s.place.orders.len() == 0
+    s.refresh_pane()
+    assert s.place.orders.len() == 1
+    assert s.place.orders[0] is .Say { up: .Heard { total: 15 }, .. }
+    s.refresh_pane()
+    assert s.place.orders.len() == 1
+    // On a new line the count begins anew.
+    hear_word(mut s, .Joined { thread: 3 })
+    s.place.orders.clear()
+    output(mut s, "ab")
+    assert s.place.orders.any({ o => o is .Say { up: .Heard { total: 2 }, .. } })
+}
+
+test "a terminal that is over says why and what to do, and its last picture stays" {
+    let s: muster.app.State = showing("last words")
+    hear_down(mut s, .Terminals(muster.wire.Terminals {}))
+    hear_down(mut s, .Ended { id: 7, why: "The shell has ended." })
+    let (why, way): (str, Option<(str, muster.app.PlaceMsg)>) = s.place.says()
+    assert why == "The shell has ended." && way is .Some(("New terminal", .New))
+    assert row(s, 0) == "last words"
+    // Another one is not opened by itself.
+    assert attached(s) == []
+    tell(mut s, .Place(.New))
+    assert attached(s) == [0i64]
+
+    // Another window took it, so it is still there to come back to.
+    let t: muster.app.State = showing("% ")
+    hear_down(mut t, .Ended { id: 7, why: "This terminal is open in another window." })
+    let (_, back): (str, Option<(str, muster.app.PlaceMsg)>) = t.place.says()
+    assert back is .Some(("Show it here", .Take(7)))
+}
+
+test "a refusal is said, and trying again asks again over the same line" {
+    let s: muster.app.State = at_terminal()
+    hear_word(mut s, .Joined { thread: 3 })
+    hear_down(mut s, .Terminals(muster.wire.Terminals {}))
+    hear_down(mut s, .No { why: "This server has as many terminals as it takes." })
+    let (why, way): (str, Option<(str, muster.app.PlaceMsg)>) = s.place.says()
+    assert why == "This server has as many terminals as it takes." && way is .Some(("Try again", .Again))
+    s.place.orders.clear()
+    tell(mut s, .Place(.Again))
+    assert attached(s) == [0i64]
+    // Once the server gave up on the line itself, that is dialed again.
+    hear_word(mut s, .Parted { thread: 3, why: "You may not open terminals and ports on this server.", again: false })
+    s.place.orders.clear()
+    tell(mut s, .Place(.Again))
+    assert s.place.orders.any({ o => o is .Hold { thread: 3 } })
+}
+
+test "ending a terminal is asked about first" {
+    let s: muster.app.State = showing("% ")
+    tell(mut s, .Place(.Doubt(7)))
+    assert s.place.orders.len() == 0
+    tell(mut s, .Place(.End(7)))
+    assert s.place.orders.any({ o => o is .Say { up: .End { id: 7 }, .. } })
+}
+
+test "a new size reaches the shell once the window has come to rest" {
+    let s: muster.app.State = showing("% ")
+    for w in [820.0f32, 830.0, 900.0] { tell(mut s, .Place(.Room { w, h: 700.0, cell: 7.8, now_ns: 2_000_000_000 })) }
+    assert !s.place.orders.any({ o => o is .Say { up: .Size { .. }, .. } })
+    // Once for what was put off before, and once for this.
+    tell(mut s, .Place(.Wake))
+    tell(mut s, .Place(.Wake))
+    assert s.place.orders.count({ o => o is .Say { up: .Size { .. }, .. } }) == 1
+    assert s.place.orders.any({ o => o is .Say { up: .Size { shape: muster.wire.Shape { rows: 40, cols: 111, dark: false } }, .. } })
+}
+
+test "signing out forgets the terminal and everything that is open" {
+    let s: muster.app.State = showing("secret")
+    hear_word(mut s, .Served { thread: 3, port: 8000, here: 8000, link: "" })
+    tell(mut s, .SignOut)
+    assert s.place.pane.len() == 0 && s.place.served.len() == 0
+    assert s.place.orders.any({ o => o is .Who { address: "", token: "" } })
+}
+
+/// Sends a key to the page as the window does.
+fn hit(mut w: ui.Scene<muster.app.Msg>, mut s: muster.app.State, key: ui.KeyIn, mods: ui.Mods) { w.input_with(mut s, .Key { key, mods }, draw, hear) }
+
+test "keys go to the terminal while it has them, and ⌘ keeps its meaning in the app" {
+    let s: muster.app.State = showing("% ")
+    let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(4096, 1240.0, 820.0)
+    let shell: ui.FakeShell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Down { x: 900.0, y: 500.0 }, draw, hear)
+    w.input_with(mut s, .Up { x: 900.0, y: 500.0 }, draw, hear)
+    assert w.focused() == muster.app.pane_id()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    s.place.orders.clear()
+    let none: ui.Mods = ui.Mods {}
+    hit(mut w, mut s, .Tab, none)
+    hit(mut w, mut s, .Escape, none)
+    hit(mut w, mut s, .Space, none)
+    hit(mut w, mut s, .Up, none)
+    hit(mut w, mut s, .Enter, none)
+    hit(mut w, mut s, .Char { ch: 'd' }, ui.Mods { ctrl: true })
+    hit(mut w, mut s, .Left, ui.Mods { opt: true })
+    hit(mut w, mut s, .Right, ui.Mods { cmd: true })
+    assert typed(mut s) == "\t$E $E[A\r\x04${E}b\x05"
+    assert s.page == .Terminal
+    hit(mut w, mut s, .Char { ch: '1' }, ui.Mods { cmd: true })
+    assert s.page == .Inbox
+    assert typed(mut s) == ""
+}
+
+test "the wheel goes back through what scrolled off, and to the program that has the whole screen" {
+    let s: muster.app.State = showing(std.text.join(["line $n" for n in 1..=200], "\r\n"))
+    let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(4096, 1240.0, 820.0)
+    let shell: ui.FakeShell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Wheel { x: 900.0, y: 500.0, dy: -170.0, precise: true }, draw, hear)
+    assert s.place.pane[0].term.viewport_offset() == 10
+    // Less than a line adds up.
+    for _ in 0..4 { w.input_with(mut s, .Wheel { x: 900.0, y: 500.0, dy: 8.5, precise: true }, draw, hear) }
+    assert s.place.pane[0].term.viewport_offset() == 8
+    assert typed(mut s) == ""
+    output(mut s, "$E[?1049h$E[?1h")
+    s.place.orders.clear()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Wheel { x: 900.0, y: 500.0, dy: -34.0, precise: true }, draw, hear)
+    assert typed(mut s) == "${E}OA${E}OA"
+}

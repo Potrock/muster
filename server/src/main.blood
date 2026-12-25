@@ -26,6 +26,12 @@ pub struct Settings {
     /// Lets connectors use `http://` and addresses that are not on the public internet.
     pub private_network: bool,
     pub office: Office,
+    /// How to reach iPhones, if this server can.
+    pub apns: Option<Apns>,
+    /// The same for apps from Xcode.
+    pub apns_dev: str,
+    /// Terminals in the folders that threads work in.
+    pub grounds: Grounds,
 }
 
 priv fn setting(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -61,6 +67,15 @@ priv fn crew_environment() -> Vec<str> needs { std.sys.Env } fails { Refused } {
     out.push("DISABLE_AUTOUPDATER=1")
     out.push("AGY_CLI_DISABLE_AUTO_UPDATE=true")
     out
+}
+
+/// What a terminal is like on this server, and who may open one.
+priv fn terminal_settings(data: str, port: i64, away: bool) -> Grounds needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let .Some(trust) = trust_of(setting("MUSTER_TERMINALS", "first")) else { fail .Invalid { why: "MUSTER_TERMINALS is first, everyone or off." } }
+    let vars: Vec<(str, str)> = [(name.clone(), setting(name, "")) for name in PASSED_ON]
+    let home: str = setting("HOME", "/")
+    let path: str = "${setting("PATH", "/usr/local/bin:/usr/bin:/bin")}:$home/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+    Grounds { trust, work: "$data/work", shell: usual_shell(setting("SHELL", "")), env: shell_environment(vars, PASSED_ON, path), marks: "$data/terminals", away, port }
 }
 
 /// The command-line agents on this machine, or those of them that `MUSTER_AGENTS` names.
@@ -118,6 +133,29 @@ priv fn sandbox_account(private_network: bool) -> Option<VercelAccount> needs { 
     .Some(VercelAccount { url, token: vercel_word("MUSTER_VERCEL_TOKEN")?, team: vercel_word("MUSTER_VERCEL_TEAM")?, project: vercel_word("MUSTER_VERCEL_PROJECT")?, cpus })
 }
 
+/// Where to reach Apple. Only a stand-in for it is ever anywhere else.
+priv fn push_url(name: str, usual: str, private_network: bool) -> str needs { std.sys.Env } fails { Refused } {
+    let url: str = setting(name, usual)
+    if !url.starts_with("https://") && !(private_network && url.starts_with("http://")) { fail .Invalid { why: "$name must start with https://." } }
+    (url.strip_suffix("/") ?? url.clone()).clone()
+}
+
+/// The key for Apple's push service, if there is one. Half of the settings is a mistake, not a no.
+priv fn push_settings(private_network: bool) -> Option<Apns> needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let file: str = setting("MUSTER_APNS_KEY", "")
+    let key_id: str = setting("MUSTER_APNS_KEY_ID", "")
+    let team: str = setting("MUSTER_APNS_TEAM", "")
+    if file.len() == 0 && key_id.len() == 0 && team.len() == 0 { return .None }
+    if file.len() == 0 || key_id.len() == 0 || team.len() == 0 { fail .Invalid { why: "Notifications need MUSTER_APNS_KEY, MUSTER_APNS_KEY_ID and MUSTER_APNS_TEAM together." } }
+    if !plain_word(key_id, 20) || !plain_word(team, 20) { fail .Invalid { why: "MUSTER_APNS_KEY_ID and MUSTER_APNS_TEAM are the ten letters and numbers that Apple shows for the key and for your team." } }
+    let app: str = setting("MUSTER_APNS_APP", "app.muster.phone")
+    if !plain_word(app.replace(".", "-"), 200) { fail .Invalid { why: "MUSTER_APNS_APP is the app's identifier, such as com.example.muster." } }
+    let words: str = setting("MUSTER_PUSH_TEXT", "on")
+    if words != "on" && words != "off" { fail .Invalid { why: "MUSTER_PUSH_TEXT is on or off." } }
+    let pem: str = std.sys.Fs.read_text(file) catch { _ => fail Refused.Invalid { why: "Could not read the file that MUSTER_APNS_KEY names. It is the path of the .p8 file, not what is in it." } }
+    .Some(Apns { url: push_url("MUSTER_APNS_URL", APNS_LIVE, private_network)?, app, team, key_id, key: push_key(pem)?, words: words == "on", private_network })
+}
+
 /// The agents that can work in a sandbox. Nobody works on this machine instead.
 priv fn sandboxed(agents: [Agent]) -> Vec<Agent> needs { std.sys.Env, std.sys.Stdio } fails { Refused } {
     let out: Vec<Agent> = []
@@ -153,6 +191,9 @@ pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         parse_connectors(text, private_network)?
     }
     Settings {
+        apns: push_settings(private_network)?,
+        apns_dev: push_url("MUSTER_APNS_SANDBOX_URL", APNS_SANDBOX, private_network)?,
+        grounds: terminal_settings(data, port.to_i64(), sandboxes is .Some(_))?,
         office: Office {
             agents,
             work: "$data/work",
@@ -275,14 +316,14 @@ const FRESH_MS: i64 = 3_600_000
 const AGAIN_MS: i64 = 120_000
 
 /// Keeps the list of models up to date until the process ends.
-priv fn keep_models(s: Settings) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+priv fn keep_models(s: Settings, hall: std.sync.Mutex<Vec<Door>>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let due: Vec<i64> = [0 for _ in s.office.agents]
     let silent: Vec<bool> = [false for _ in s.office.agents]
     loop {
         if std.tasks.scope_cancelled() { break }
         for i in 0..due.len() {
-            if now_ms() < due[i] { continue }
             let agent: Agent = s.office.agents[i]
+            if !newly_in(hall, agent.id) && now_ms() < due[i] { continue }
             let models: Vec<Model> = ask_models(agent, s.office)
             if std.tasks.scope_cancelled() { break }
             due[i] = now_ms() + (if models.len() > 0 { FRESH_MS } else { AGAIN_MS })
@@ -304,18 +345,67 @@ priv fn keep_models(s: Settings) needs { std.sys.Clock, std.sys.Stdio, std.sys.F
     }
 }
 
+/// Tells iPhones what is new until the process ends: those with an app from Xcode when `dev`, or all others. It has a connection of its own to the database and
+/// to Apple, so nothing else ever waits for either.
+priv fn keep_pushing(s: Settings, dev: bool) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(live) = s.apns else { return }
+    let a: Apns = live.clone()
+    if dev { a.dev = true; a.url = s.apns_dev.clone() }
+    let mood: Mood = Mood {}
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        // Read again now and then, because a server can run for longer than a certificate.
+        let roots: tls.TrustStore = tls.TrustStore.system() catch { _ => { pause_after("notifications", "no certificates to trust on this machine"); continue } }
+        try {
+            provide { sql.sqlite.Open("${s.data}/muster.db", .{}) } {
+                settle_disk()?
+                for _ in 0..3_600 {
+                    if std.tasks.scope_cancelled() { break }
+                    push_news(a, roots, mut mood, LINE_MS)?
+                    std.sys.Clock.sleep(std.time.millis(1_000))
+                }
+            }
+        } catch {
+            sql.Error.Busy => std.sys.Clock.sleep(std.time.millis(250)),
+            e => pause_after("notifications", "$e"),
+        }
+    }
+}
+
+/// Looks after terminals, connections to ports and the wish to stop, until the server has stopped.
+priv fn keep_terminals(s: Settings, yard: std.sync.Shared<std.sync.Mutex<Yard>>, jobs: std.sync.Channel<LongJob>, signals: std.sys.SignalWatcher) needs { std.sys.Host, pty.PtySys, std.os.Libc } {
+    loop {
+        try {
+            // Everybody's typing waits while this one waits for the database, so it does not wait long.
+            provide { sql.sqlite.Open("${s.data}/muster.db", .{ busy_ms: 300 }) } {
+                settle_disk()?
+                keep_lines(s.grounds, yard, jobs, signals)?
+            }
+            break
+        } catch {
+            sql.Error.Busy => std.sys.Clock.sleep(std.time.millis(30)),
+            std.sys.IoError { kind, .. } => pause_after("terminals", "$kind"),
+            e => pause_after("terminals", "$e"),
+        }
+        if told_to_stop(signals) { stop_server(yard) }
+        if yard_closes(yard) { break }
+    }
+}
+
 /// Serves until it is asked to stop, which is true, or until the port or the database cannot be used.
-priv fn serve(s: Settings, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Host } {
+priv fn serve(s: Settings, hall: std.sync.Mutex<Vec<Door>>, hatch: std.sync.Shared<std.sync.Mutex<Hatch>>, yard: std.sync.Shared<std.sync.Mutex<Yard>>) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let options: http.ServeOptions = serve_options()
     if s.everywhere { options.addr = http.ANY_ADDR }
     loop {
         try {
-            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Catalogue(s.connectors.clone()), Front(Terms { agents: s.office.agents.clone(), access: s.office.access, limit: s.office.limit }), muster.wire.Api.App, WithTools } {
+            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Catalogue(s.connectors.clone()), Front(Terms { agents: s.office.agents.clone(), access: s.office.access, limit: s.office.limit, push: s.apns is .Some(_), terminals: s.grounds.trust }), muster.wire.Api.App, WithTools, Porch(hall), WithDoors, WithLooks(hatch), Switch(yard, s.grounds.trust), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                 settle_disk()?
                 let listener: std.os.Fd = http.listen_on(options.addr, s.port)?
-                defer { std.sys.Net.close(move listener) ?? () }
+                let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.from_listener(move listener, .Tcp { addr: options.addr, port: s.port }, http.ServerConfig { addr: options.addr, port: s.port, config: options.config, max_conns: options.max_conns, drain_ms: options.drain_ms })
+                defer http.ServerHandle.release(move handle)
                 log_event("info", "listening", [("port", "${s.port}")])
-                http.serve_on_signals(listener, signals, options, |_ms: u64| -> http.TickAction { .Continue })?
+                note_server(yard, handle)
+                http.BoundServer.run(move server)?
             }
             return true
         } catch {
@@ -325,6 +415,12 @@ priv fn serve(s: Settings, signals: std.sys.SignalWatcher) -> bool needs { std.s
         }
     }
     false
+}
+
+/// The same, and lets [[keep_terminals]] go after it.
+priv fn serve_and_close(s: Settings, hall: std.sync.Mutex<Vec<Door>>, hatch: std.sync.Shared<std.sync.Mutex<Hatch>>, yard: std.sync.Shared<std.sync.Mutex<Yard>>) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    defer close_yard(yard)
+    serve(s, hall, hatch, yard)
 }
 
 /// Serves a sandbox's tools to the Claude Code that started this program, as the note at `path` says.
@@ -388,6 +484,8 @@ pub fn main() -> u8 {
             provide { sql.sqlite.Open("$data/muster.db", .{}) } {
                 migrate()?
                 let strays: i64 = end_strays()?
+                end_logins("$data/logins")
+                end_terminals("$data/terminals")
                 if strays > 0 { log_event("info", "ended agents left from last time", [("count", "$strays")]) }
                 // Notes from a run that was cut off. They hold a key.
                 let notes: str = s.office.notes.clone()
@@ -401,19 +499,44 @@ pub fn main() -> u8 {
             // Watched from before the workers start, or one of them could take the signal instead.
             let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
             defer signals.close() ?? ()
+            let hall: std.sync.Mutex<Vec<Door>> = std.sync.Mutex.new(doors(s.office))
+            defer { let _ = std.sync.Mutex.into_inner(move hall) }
+            let hatch: std.sync.Shared<std.sync.Mutex<Hatch>> = std.sync.Shared.new_mutex<Hatch>(Hatch {})
+            defer std.sync.Shared.release_mutex<Hatch>(move hatch)
+            let yard: std.sync.Shared<std.sync.Mutex<Yard>> = Yard.new()
+            defer Yard.release(move yard)
+            let jobs: std.sync.Channel<LongJob> = std.sync.Channel.unbounded<LongJob>()
+            defer std.sync.Channel.release(move jobs)
+            let lookout: Lookout = Lookout.of(s.office, "${s.data}/looks")
             scope {
                 let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
                 for number in 0..WORKERS {
                     crew.push_linear(fork { provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: s.private_network, allow_private_ips: s.private_network }) } { worker(s, number) } })
                 }
-                crew.push_linear(fork { provide { std.sys.Host } { keep_models(s) } })
-                let asked: bool = serve(s, signals)
+                crew.push_linear(fork { provide { std.sys.Host } { keep_models(s, hall) } })
+                for at in 0..known_agents().len() {
+                    crew.push_linear(fork { provide { std.sys.Host } { keep_door(hall, at, s.office, "$data/logins", Patience {}) } })
+                }
+                if s.apns is .Some(a) {
+                    log_event("info", "notifications to iPhones are on", [("app", a.app.clone()), ("text", if a.words { "on" } else { "off" })])
+                    for dev in [false, true] { crew.push_linear(fork { provide { std.sys.Host, http.DnsLookup } { keep_pushing(s, dev) } }) }
+                } else { log_event("info", "notifications to iPhones are off", [("why", "there is no MUSTER_APNS_KEY")]) }
+                crew.push_linear(fork { provide { std.sys.Host } { look_out(s.data, lookout, hatch) } })
+                crew.push_linear(fork { provide { std.sys.Host } { keep_count(s.data, lookout) } })
+                crew.push_linear(fork { provide { std.sys.Host } { run_long_jobs(jobs, yard, s.port.to_i64()) } })
+                // Only the main thread can start shells and hear signals, so the server has a thread of its own.
+                let server: std.tasks.Task<bool, std.tasks.NoError> = fork { provide { std.sys.Host } { serve_and_close(s, hall, hatch, yard) } }
+                provide { pty.PtySys, std.os.Libc } { keep_terminals(s, yard, jobs, signals) }
+                let asked: bool = std.tasks.Task.join_ok(move server)
+                jobs.close()
                 Vec.drain_with(move crew) { move t => std.tasks.Task.cancel(move t) }
                 if asked {
                     // The workers let go of their agents within a moment, and then nothing here is worth
                     // waiting for: every turn is on disk.
                     std.sys.Clock.sleep(std.time.millis(400))
                     provide { sql.sqlite.Open("$data/muster.db", .{}) } { let _ = end_strays()? }
+                    end_logins("$data/logins")
+                    end_terminals("$data/terminals")
                     log_event("info", "stopped", [])
                     std.sys.Process.exit(0)
                 }

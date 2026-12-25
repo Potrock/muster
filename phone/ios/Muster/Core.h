@@ -1,6 +1,11 @@
 // The app without its screen: the Blood state on the main thread, the line to the server on a thread
 // of its own, and what both need from iOS. It also runs when iOS wakes the app in the background.
 #import <UIKit/UIKit.h>
+#import <UserNotifications/UserNotifications.h>
+
+/// What the screen has to give. `at` is what `muster_fit` in bridge.blood reads, in sixteenths of a point.
+typedef struct { int32_t at[14]; uint32_t scale, dark; } Room;
+enum { RoomWidth, RoomHeight, RoomTop, RoomBottom, RoomLeft, RoomRight, RoomKeyboard, RoomClock, RoomRail, RoomFold, RoomUpright, RoomFrom, RoomTo, RoomBent };
 
 @protocol CoreScreen <NSObject>
 /// Something changed. Returns NO when nothing can be drawn now.
@@ -22,8 +27,14 @@
 /// Asks the server once, and calls back when the answer is in.
 - (void)look:(void (^)(void))done;
 - (void)follow:(NSString *)link;
-/// The size of what the screen has to give, in points.
-- (void)fitTop:(CGFloat)top bottom:(CGFloat)bottom keyboard:(CGFloat)keyboard scale:(CGFloat)scale dark:(BOOL)dark;
+/// iOS said where Apple finds this phone.
+- (void)foundBy:(NSData *)token;
+/// Does what somebody chose on a notification, and calls back once the server knows.
+- (void)respond:(UNNotificationResponse *)response done:(void (^)(void))done;
+/// Returns NO when nothing about it changed.
+- (BOOL)fit:(Room)room;
+/// Tells the app again what the person asked iOS for: less that shows through, less that moves, more contrast.
+- (void)heed;
 /// Checks for a fault in Blood. The state is gone after one, so this starts over from the keychain.
 - (BOOL)recover;
 @end

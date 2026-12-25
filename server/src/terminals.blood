@@ -1,0 +1,278 @@
+/// Terminals in the folders that threads work in: who may have one, what a shell is started with, and
+/// what is on its screen.
+///
+/// A terminal is a shell as the user who runs the server, and can do whatever that user can. So only the
+/// first member may open one unless the server's settings say otherwise, and nobody sees one that belongs
+/// to somebody else. What is typed and shown is in memory only: it is never logged or stored.
+///
+/// Muster keeps the screen of every terminal itself, as the app does. That is how a terminal can go on
+/// while nobody looks, and be shown as it is now to whoever comes back.
+namespace muster
+
+// ---- who may ----
+
+/// Who may open terminals, and reach the ports of what runs in a thread's folder.
+@derive(Copy, Eq, Show)
+pub enum Trust { Nobody, First, Everyone }
+
+/// Nothing when `word` is none of `off`, `first` and `everyone`.
+pub fn trust_of(word: str) -> Option<Trust> {
+    match word { w if w == "off" => .Some(.Nobody), w if w == "first" => .Some(.First), w if w == "everyone" => .Some(.Everyone), _ => .None }
+}
+
+pub fn Trust.covers(t: Trust, member: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    match t {
+        .Nobody => false,
+        .Everyone => true,
+        .First => match keeper()? { .Some(k) => k.id == member, .None => false },
+    }
+}
+
+/// What terminals and ports need to know of this server.
+pub struct Grounds {
+    pub trust: Trust,
+    /// The folder that holds each thread's own.
+    pub work: str,
+    pub shell: str,
+    pub env: Vec<(str, str)>,
+    /// Where the shells that run are written down, for a start after a crash.
+    pub marks: str,
+    /// Whether agents work in sandboxes, where nobody can open a terminal yet.
+    pub away: bool = false,
+    /// Muster's own port, which is never passed on.
+    pub port: i64,
+}
+
+/// The thread's folder by its real path, when it is there.
+pub fn Grounds.folder(g: Grounds, thread: i64) -> Option<str> needs { std.sys.Fs } {
+    let work: str = std.sys.Fs.resolve(g.work) catch { _ => return .None }
+    let folder: str = "$work/thread-$thread"
+    let real: str = std.sys.Fs.resolve(folder) catch { _ => return .None }
+    if real != folder { return .None }
+    let there: std.sys.Stat = std.sys.Fs.stat(folder) catch { _ => return .None }
+    if there.kind is .Dir { .Some(folder) } else { .None }
+}
+
+/// Why there can be no terminal and no port for this thread, or empty.
+pub fn Grounds.objection(g: Grounds, thread: i64) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if g.away || sql"SELECT count(*) FROM sandboxes WHERE thread_id = $thread".scalar<i64>()? > 0 && g.folder(thread) is .None {
+        return "This thread works in a sandbox. Muster cannot open a terminal there yet, or what it serves."
+    }
+    if g.folder(thread) is .None { return "This thread has no folder yet. It gets one when an agent starts working in it." }
+    ""
+}
+
+// ---- the shell ----
+
+/// The environment of a shell: what `vars` has under the names that agents may see too, and nothing else.
+/// So none of the server's settings and keys are in it, nor what `MUSTER_AGENT_ENV` adds for agents.
+pub fn shell_environment(vars: [(str, str)], names: [str], path: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let spoken: bool = false
+    for (name, value) in vars {
+        if value.len() == 0 || name.starts_with("MUSTER_") || !names.any({ n => n == name }) { continue }
+        // An address with a password in it.
+        if name.ends_with("_PROXY") || name.ends_with("_proxy") { if value.contains("@") { continue } }
+        if name == "LANG" || name == "LC_ALL" || name == "LC_CTYPE" { spoken = true }
+        out.push((name.clone(), value.clone()))
+    }
+    // Without any of these, programs take everything but English for noise.
+    if !spoken { out.push(("LANG", if std.os.linux() { "C.UTF-8" } else { "en_US.UTF-8" })) }
+    out.push(("PATH", path.clone()))
+    out.push(("TERM", "xterm-256color"))
+    out.push(("COLORTERM", "truecolor"))
+    out
+}
+
+/// The person's own shell, or one that is always there.
+pub fn usual_shell(wanted: str) -> str needs { std.sys.Fs } {
+    for s in [wanted.clone(), "/bin/zsh", "/bin/bash", "/bin/sh"] {
+        if !s.starts_with("/") { continue }
+        let there: std.sys.Stat = std.sys.Fs.stat(std.sys.Fs.resolve(s) catch { _ => continue }) catch { _ => continue }
+        if there.kind is .File { return s.clone() }
+    }
+    "/bin/sh"
+}
+
+/// Ends the shells that `marks` says are running. Call it when the server stops, and when it starts in
+/// case it was cut off last time.
+pub fn end_terminals(marks: str) needs { std.sys.Process, std.sys.Fs } {
+    let pids: Vec<str> = []
+    let list: Vec<std.sys.DirEntry> = std.sys.Fs.list(marks) catch { std.sys.IoError { .. } => return }
+    for e in list {
+        let path: str = "$marks/${e.name}"
+        let mark: str = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        let parts = mark.split_once(" ") catch { NotFound => continue }
+        if parts.after.len() > 0 && started(parts.before) == parts.after { pids.push(parts.before.clone()) }
+        std.sys.Fs.remove(path) ?? ()
+    }
+    fell(pids)
+}
+
+// ---- one terminal ----
+
+/// How much of what scrolled off a screen is kept, in memory, for each terminal.
+const SCROLLED: u64 = 8_388_608
+/// The most of it that is sent to somebody who comes back.
+const REPLAY_ROWS: u64 = 5_000
+const REPLAY_BYTES: u64 = 8_388_608
+/// Pictures that programs draw are not kept. Sixty-four kilobytes is an icon.
+const PICTURES: u64 = 65_536
+/// How much may wait for a program that does not read what is typed.
+const MOST_TYPED: u64 = 4_194_304
+/// The most of an unfinished sequence that is remembered.
+const MOST_TAIL: u64 = 65_536
+
+/// A shape that a terminal can have, whatever an app asks for.
+pub fn tame_shape(s: muster.wire.Shape) -> muster.wire.Shape {
+    muster.wire.Shape { rows: std.num.clamp(s.rows, 2, 500), cols: std.num.clamp(s.cols, 2, 1_000), dark: s.dark }
+}
+
+pub struct Term {
+    pub id: i64,
+    pub member: i64,
+    pub thread: i64,
+    pub since_ms: i64,
+    pub shell: pty.Pty,
+    pub fd: i32,
+    pub pid: str,
+    pub screen: vt.Terminal,
+    pub shape: muster.wire.Shape,
+    /// The beginning of a sequence whose end has not come yet.
+    priv tail: Vec<u8> = [],
+    /// What was typed and the shell has not taken yet.
+    pub typed: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub title: str = "",
+    /// When something was last typed or shown.
+    pub used_ms: i64,
+    /// Since when it is being ended, or 0.
+    pub ending_ms: i64 = 0,
+    /// Whether what its shell no longer knows of was asked to end as well.
+    pub asked: bool = false,
+    /// What the poller watches it for: 1 to read, 2 to write.
+    pub watched: u8 = 0,
+}
+
+pub fn Term.open(g: Grounds, id: i64, member: i64, thread: i64, folder: str, shape: muster.wire.Shape) -> Term
+    needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { std.sys.IoError }
+{
+    let shell: pty.Pty = pty.Pty.spawn(g.shell, ["-l"], pty.SpawnOptions { cwd: folder.clone(), env: .Clear(g.env.clone()), size: pty.WinSize.new(shape.rows, shape.cols) })?
+    let fd: i32 = shell.wait_handle().as_raw_fd() ?? -1
+    std.os.fcntl_nonblocking(fd, true) catch { std.os.Errno { .. } => {} }
+    let pid: str = "${shell.process_id().raw()}"
+    // Without the mark the terminal still works. It would only be missed after a crash.
+    try { make_profile(g.marks)?; std.sys.write_text("${g.marks}/$id", "$pid ${started(pid)}")? } catch { _ => {} }
+    let screen: vt.Terminal = vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(shape.rows.to_u64(), shape.cols.to_u64()), scrollback: .Bytes(SCROLLED), color_scheme: if shape.dark { .Dark } else { .Light } })
+    screen.sink.kitty = vt.KittyGraphicsStore.with_limit(PICTURES)
+    let now: i64 = now_ms()
+    Term { id, member, thread, since_ms: now, shell: move shell, fd, pid, screen: move screen, shape, used_ms: now }
+}
+
+/// Lets go of the shell for good. It does not wait for one that hangs.
+pub fn Term.close(move t: Term, marks: str) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    std.sys.Fs.remove("$marks/${t.id}") ?? ()
+    let Term { shell, .. } = move t
+    let _ = pty.Pty.kill_and_close(move shell)
+}
+
+/// Takes in what the shell wrote, and answers what programs ask of a terminal.
+pub fn Term.show(mut t: Term, bytes: [u8], now: i64) {
+    t.used_ms = now
+    t.screen.feed(bytes)
+    if t.screen.parser.state is .Ground && t.screen.parser.utf8_need == 0 { t.tail = [] } else {
+        // Whatever is unfinished began at the last escape, or at the first byte of a character.
+        let from: u64 = bytes.len()
+        while from > 0 && bytes[from - 1] != 27 && !(t.screen.parser.utf8_need > 0 && bytes[from - 1] >= 0xC0) { from -= 1 }
+        if from > 0 { t.tail = bytes[from - 1..bytes.len()].to_vec() } else { for b in bytes { t.tail.push(b) } }
+        if t.tail.len() > MOST_TAIL { t.tail = [] }
+    }
+    let told: Vec<vt.Event> = []
+    t.screen.drain_events(mut told)
+    for e in told {
+        match e {
+            .Reply(answer) => { let _ = t.type_in(answer) },
+            .Title(words) => t.title = one_line(words, 80),
+            _ => {},
+        }
+    }
+}
+
+/// False when too much is waiting already.
+pub fn Term.type_in(mut t: Term, bytes: [u8]) -> bool {
+    if t.typed.len() + bytes.len() > MOST_TYPED { return false }
+    t.typed.push_bytes(bytes)
+    true
+}
+
+/// Hands the shell as much of what was typed as it takes now.
+pub fn Term.pass_on(mut t: Term) needs { pty.PtySys, std.os.Libc } {
+    let done: u64 = 0
+    while done < t.typed.len() {
+        let n: u64 = t.shell.write_some(t.typed.view_of()[done..std.num.min(t.typed.len(), done + 65_536)]) catch {
+            std.sys.IoError { kind, .. } => { if !(kind is .WouldBlock) { done = t.typed.len() }; break },
+        }
+        if n == 0 { break }
+        done += n
+    }
+    if done > 0 { t.typed = std.bytes.Bytes.from_vec(t.typed.view_of()[done..t.typed.len()].to_vec()) }
+}
+
+pub fn Term.fit(mut t: Term, shape: muster.wire.Shape) needs { pty.PtySys } {
+    if shape.dark != t.shape.dark { t.screen.set_color_scheme(if shape.dark { .Dark } else { .Light }) }
+    if shape.rows != t.shape.rows || shape.cols != t.shape.cols {
+        t.screen.resize(shape.rows.to_u64(), shape.cols.to_u64())
+        t.shell.resize(pty.WinSize.new(shape.rows, shape.cols)) ?? ()
+    }
+    t.shape = shape
+}
+
+/// What an empty terminal of the same size has to be told to look and behave like this one.
+pub fn Term.replay(mut t: Term) -> Vec<u8> {
+    let rows: u64 = REPLAY_ROWS
+    let out: std.bytes.Bytes = retell(mut t.screen, rows)
+    while out.len() > REPLAY_BYTES && rows > 0 {
+        rows = if rows > 50 { rows / 4 } else { 0 }
+        out = retell(mut t.screen, rows)
+    }
+    out.push_bytes(t.tail)
+    out.into_vec()
+}
+
+/// `rows` is how many of those that scrolled away to include.
+pub fn retell(mut t: vt.Terminal, rows: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let shown: vt.ActiveScreen = t.modes.screen
+    t.modes.screen = .Primary
+    out.push_str(t.format_vt(rows))
+    t.modes.screen = shown
+    if shown is .Alternate {
+        // The cursor stays where it was when the screens change places.
+        out.push_str("\x1b[?1049h\x1b[H")
+        out.push_str(t.format_vt(0))
+    }
+    let m: vt.Modes = t.modes
+    let on: Vec<str> = []
+    if m.app_cursor { on.push("\x1b[?1h") }
+    if m.app_keypad { on.push("\x1b=") }
+    if m.insert_mode { on.push("\x1b[4h") }
+    if m.newline_mode { on.push("\x1b[20h") }
+    if m.bracketed_paste { on.push("\x1b[?2004h") }
+    if m.focus_events { on.push("\x1b[?1004h") }
+    if m.reverse_video { on.push("\x1b[?5h") }
+    if !m.alt_scroll { on.push("\x1b[?1007l") }
+    if m.color_scheme_reports { on.push("\x1b[?2031h") }
+    match m.mouse_tracking { .None => {}, .X10 => on.push("\x1b[?9h"), .Normal => on.push("\x1b[?1000h"), .Button => on.push("\x1b[?1002h"), .Any => on.push("\x1b[?1003h") }
+    match m.mouse_encoding { .X10 => {}, .Utf8 => on.push("\x1b[?1005h"), .Sgr => on.push("\x1b[?1006h"), .Urxvt => on.push("\x1b[?1015h"), .SgrPixel => on.push("\x1b[?1016h") }
+    match m.modify_other_keys { .Off => {}, .Other => on.push("\x1b[>4;1m"), .All => on.push("\x1b[>4;2m") }
+    let keys: u8 = t.kitty_flags().bits()
+    if keys > 0 { on.push("\x1b[=${keys};1u") }
+    // Colours that a program has changed.
+    for i in 0..t.palette.overrides.len() { if t.palette.overrides[i] is .Some(c) { on.push("\x1b]4;$i;${web_colour(c)}\x1b\\") } }
+    if t.palette.fg_override is .Some(c) { on.push("\x1b]10;${web_colour(c)}\x1b\\") }
+    if t.palette.bg_override is .Some(c) { on.push("\x1b]11;${web_colour(c)}\x1b\\") }
+    if t.palette.cursor_override is .Some(c) { on.push("\x1b]12;${web_colour(c)}\x1b\\") }
+    for s in on { out.push_str(s) }
+    out
+}
+
+priv fn web_colour(c: vt.Rgb) -> str { "#${std.enc.hex_str([c.r, c.g, c.b])}" }

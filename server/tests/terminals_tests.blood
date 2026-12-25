@@ -1,0 +1,85 @@
+/// Who may open a terminal, what its shell is given, and how a screen is told again.
+namespace muster.tests
+
+test "only the first member may, unless the settings say otherwise" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        assert muster.Trust.First.covers(c.ana)? && !muster.Trust.First.covers(c.ben)? && !muster.Trust.First.covers(0)?
+        assert muster.Trust.Everyone.covers(c.ben)?
+        assert !muster.Trust.Nobody.covers(c.ana)?
+        assert muster.trust_of("first") == .Some(.First) && muster.trust_of("everyone") == .Some(.Everyone) && muster.trust_of("off") == .Some(.Nobody)
+        for odd in ["", "First", "all", "on", "first "] { assert muster.trust_of(odd) is .None }
+    }
+}
+
+test "the app is told whether this member may open one" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")], terminals: .First }), muster.wire.Api.App, http.Call.Loopback } {
+        let _ = crew()?
+        assert api().desk(pass_for("ana")?, 0)?.terminals
+        assert !api().desk(pass_for("ben")?, 0)?.terminals
+    }
+}
+
+test "none of the server's settings and keys get into a shell" {
+    let vars: Vec<(str, str)> = [("HOME", "/h"), ("MUSTER_VERCEL_TOKEN", "s1"), ("OPENAI_API_KEY", "s2"), ("ANTHROPIC_API_KEY", "s3"), ("GEMINI_API_KEY", "s4"), ("HTTPS_PROXY", "http://me:s5@proxy:1"), ("HTTP_PROXY", "http://proxy:1"), ("LANG", "")]
+    // Even when somebody lists one by mistake.
+    let env: Vec<(str, str)> = muster.shell_environment(vars, ["HOME", "MUSTER_VERCEL_TOKEN", "HTTPS_PROXY", "HTTP_PROXY", "LANG"], "/bin")
+    let names: Vec<str> = [n.clone() for (n, _) in env]
+    assert names == ["HOME", "HTTP_PROXY", "LANG", "PATH", "TERM", "COLORTERM"]
+    for (_, v) in env { for n in 1..=5 { assert !v.contains("s$n") } }
+}
+
+test "a folder that is a link to somewhere else is not the thread's" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-grounds") { dir =>
+            let root: str = std.sys.Fs.resolve(dir)?
+            let c: Crew = crew()?
+            let t: i64 = opened(c, "Checkout", false)?
+            let g: muster.Grounds = grounds(root, .First)
+            assert g.folder(t) is .None && g.objection(t)?.contains("no folder yet")
+            std.sys.Fs.make_dir_all("$root/work")?
+            std.sys.Fs.make_dir_all("$root/elsewhere")?
+            std.sys.Fs.symlink("$root/elsewhere", "$root/work/thread-$t")?
+            assert g.folder(t) is .None
+            std.sys.Fs.make_dir_all("$root/work/thread-9")?
+            assert g.folder(9) == .Some("$root/work/thread-9") && g.objection(9)? == ""
+            let away: muster.Grounds = grounds(root, .First)
+            away.away = true
+            assert away.objection(9)?.contains("sandbox")
+        }?
+    }
+}
+
+/// A screen that was told again to an empty one.
+fn again(mut a: vt.Terminal, rows: u64) -> vt.Terminal {
+    let b: vt.Terminal = vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(6, 40), scrollback: .Bytes(100_000), color_scheme: .Light })
+    b.feed(muster.retell(mut a, rows).view_of())
+    move b
+}
+
+fn fresh() -> vt.Terminal { vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(6, 40), scrollback: .Bytes(100_000), color_scheme: .Light }) }
+
+test "a screen that is told again looks and behaves the same" {
+    let a: vt.Terminal = fresh()
+    a.feed(std.bytes.of_str(std.text.join(["line $n" for n in 1..=20], "\r\n")))
+    a.feed(std.bytes.of_str("\r\n\x1b[31mred\x1b[0m größe\x1b[?2004h\x1b[?1h"))
+    let b: vt.Terminal = again(mut a, 100)
+    for r in 0..6u64 { assert a.row_text(r) == b.row_text(r) }
+    assert b.modes.bracketed_paste && b.modes.app_cursor && b.modes.screen is .Primary
+    assert a.cursor().row == b.cursor().row && a.cursor().col == b.cursor().col
+
+    // A program with the whole screen, and what is behind it.
+    a.feed(std.bytes.of_str("\x1b[?1049h\x1b[2J\x1b[Hvim here\x1b[?1000h\x1b[?1006h"))
+    let c: vt.Terminal = again(mut a, 100)
+    assert c.modes.screen is .Alternate
+    for r in 0..6u64 { assert a.row_text(r) == c.row_text(r) }
+    assert c.row_text(0) == "vim here"
+    assert c.modes.mouse_tracking is .Normal && c.modes.mouse_encoding is .Sgr
+    c.feed(std.bytes.of_str("\x1b[?1049l"))
+    assert c.row_text(5) == "red größe"
+}
+
+test "a size that no terminal has is made to fit" {
+    assert muster.tame_shape(muster.wire.Shape { rows: 0, cols: 0 }) == muster.wire.Shape { rows: 2, cols: 2 }
+    assert muster.tame_shape(muster.wire.Shape { rows: 65_535, cols: 65_535, dark: true }) == muster.wire.Shape { rows: 500, cols: 1_000, dark: true }
+}

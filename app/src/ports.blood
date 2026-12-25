@@ -1,0 +1,79 @@
+/// What a thread's folder serves, and opening it in the browser of this Mac.
+///
+/// Nothing is published. The Mac listens for its own browser only, and [[Cable]] carries each connection
+/// over the line to the server, which checks that the port belongs to the thread. [[Gate]] says who may
+/// come in on the Mac.
+namespace muster.app
+
+/// The address of a port that is open here, or nothing.
+pub fn Place.open_at(p: Place, thread: i64, port: i64) -> i64 {
+    for x in p.served { if x.thread == thread && x.port == port { return x.here } }
+    0
+}
+
+/// The ports to list: what is there now, and what is open here though nothing serves it at the moment.
+pub fn Place.port_rows(p: Place) -> Vec<(muster.wire.Port, bool)> {
+    let out: Vec<(muster.wire.Port, bool)> = [(x.clone(), true) for x in p.ports]
+    for x in p.served { if x.thread == p.thread && !p.ports.any({ q => q.port == x.port }) { out.push((muster.wire.Port { port: x.port }, false)) } }
+    out
+}
+
+fn ports_list(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let col: f32 = column_width(w)
+    let side: f32 = (w - col) / 2.0
+    v.scroll("ports", ui.Box { h: .Fill }) { mut v =>
+        v.col("in", ui.Box { w: pt(w), gap: 10.0, pad: ui.Insets { left: side, right: side, top: 26.0, bottom: 30.0 } }) { mut v =>
+            v.row("top", ui.Box { w: pt(col), align: .Center, gap: 12.0 }) { mut v =>
+                plain(mut v, l, "sub", "Open a web page that something in this folder serves. It comes over your connection to the server, and only your own browser can see it.", ROW, 19.0, l.soft, col - 120.0)
+                v.space()
+                if s.place.looking { spinner(mut v, "spin", 16.0, l.faint) } else if s.place.link == .Up { icon_button(mut v, l, "again", "Look again", .Retry, false, .Place(.Look)) }
+            }
+            let rows: Vec<(muster.wire.Port, bool)> = s.place.port_rows()
+            let (why, way): (str, Option<(str, PlaceMsg)>) = if s.place.link == .Lost || s.place.link == .Refused { s.place.says() } else { (s.place.ports_why.clone(), .None) }
+            if why.len() > 0 {
+                v.row("why", ui.Box { w: pt(col), align: .Center, gap: 12.0 }) { mut v =>
+                    plain(mut v, l, "t", why, ROW, 19.0, l.text, col - 120.0)
+                    if way is .Some((label, msg)) { push_button(mut v, l, "do", label, "", .Plain, .Place(msg.clone())) }
+                }
+            } else if rows.len() == 0 && s.place.ports_known {
+                plain(mut v, l, "none", "Nothing in this thread’s folder takes connections now. Start a web server in the terminal, or ask the agent to, and it shows up here.", ROW, 19.0, l.soft, col)
+            }
+            for (x, there) in rows { port_row(mut v, l, s.place, x, there, rows.len() == 1, col) }
+            let others: Vec<Served> = [x.clone() for x in s.place.served if x.thread != s.place.thread]
+            if others.len() > 0 {
+                v.col("others", ui.Box { w: pt(col), gap: 10.0, pad: ui.Insets { top: 14.0 } }) { mut v =>
+                    words(mut v, "t", "Open from other threads", LABEL, MEDIUM, l.soft)
+                    for x in others { other_row(mut v, l, s, x, col) }
+                }
+            }
+        }
+    }
+}
+
+priv fn port_card(l: Look) -> ui.Style { ui.Style { radius: 13.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), pad: ui.Insets { left: 18.0, right: 14.0 } } }
+
+priv fn port_row(mut v: ui.View<Msg>, l: Look, p: Place, x: muster.wire.Port, there: bool, only: bool, w: f32) {
+    let here: i64 = p.open_at(p.thread, x.port)
+    v.row("p${x.port}", ui.Box { w: pt(w), h: pt(60.0), align: .Center, gap: 8.0, style: v.style(port_card(l)) }) { mut v =>
+        v.col("what", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+            words(mut v, "t", "Port ${x.port}", ROW, MEDIUM, l.text)
+            let who: str = harmless(x.program)
+            let sub: str = if !there { "Nothing listens on it now" } else if here > 0 { "$who, at 127.0.0.1:$here on this Mac" } else { who }
+            if sub.len() > 0 { line(mut v, "s", sub, LABEL, REGULAR, l.soft, w - 230.0) }
+        }
+        v.space()
+        if here > 0 { push_button(mut v, l, "stop", "Stop", "", .Quiet, .Place(.Unreach { thread: p.thread, port: x.port })) }
+        if there { push_button(mut v, l, "open", "Open", "", if only { .Primary } else { .Plain }, .Place(.Reach(x.port))) }
+    }
+}
+
+priv fn other_row(mut v: ui.View<Msg>, l: Look, s: State, x: Served, w: f32) {
+    v.row("o${x.thread}-${x.port}", ui.Box { w: pt(w), h: pt(60.0), align: .Center, gap: 8.0, style: v.style(port_card(l)) }) { mut v =>
+        v.col("what", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+            line(mut v, "t", if s.card(x.thread) is .Some(c) { c.title } else { "Another thread" }, ROW, MEDIUM, l.text, w - 150.0)
+            words(mut v, "s", "Port ${x.port}, at 127.0.0.1:${x.here} on this Mac", LABEL, REGULAR, l.soft)
+        }
+        v.space()
+        push_button(mut v, l, "stop", "Stop", "", .Quiet, .Place(.Unreach { thread: x.thread, port: x.port }))
+    }
+}

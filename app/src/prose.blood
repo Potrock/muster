@@ -233,8 +233,9 @@ priv fn draw_rows(mut v: ui.View<Msg>, l: Look, key: str, rows: [Row], size: f32
                 for n in 0..rows[i].pieces.len() {
                     let p: Piece = rows[i].pieces[n]
                     let style: ui.Style = ui.Style { font: ink_font(p.kind, size), color: .Some(color) }
-                    if p.kind == .Code { style = ui.Style { bg: .Some(l.tint(0.06)), radius: 4.0, ..style } }
-                    v.text("p$n", p.text, v.style(style))
+                    if p.kind == .Code { style = ui.Style { bg: .Some(l.sunken), radius: 4.0, ..style } }
+                    // The space a row ends with has no room set aside, and would squeeze what comes before it.
+                    v.text("p$n", if n + 1 == rows[i].pieces.len() { p.text.trim_end() } else { p.text }, v.style(style))
                 }
             }
         }
@@ -273,27 +274,34 @@ pub fn markdown(mut v: ui.View<Msg>, l: Look, key: str, source: str, size: f32, 
     draw_blocks(mut v, l, key, blocks(source), size, color, width)
 }
 
+/// The space between two blocks, as a part of the type's size. The lines of a list belong together, and
+/// a heading belongs to what it stands over.
+priv fn between(above: Shape, below: Shape) -> f32 {
+    if above == .Bullet && below == .Bullet { 0.27 } else if below == .Head { 1.2 } else if above == .Head { 0.4 } else { 0.7 }
+}
+
 fn draw_blocks(mut v: ui.View<Msg>, l: Look, key: str, list: [Block], size: f32, color: ui.Color, width: f32) {
     let lead: f32 = std.f32.round(size * 1.55)
-    v.col(key, ui.Box { w: pt(width), gap: 10.0 }) { mut v =>
+    v.col(key, ui.Box { w: pt(width) }) { mut v =>
         for i in 0..list.len() {
             let b: Block = list[i]
+            if i > 0 { v.spacer("s$i", pt(1.0), pt(std.f32.round(size * between(list[i - 1].shape, b.shape)))) }
             match b.shape {
                 .Para => draw_rows(mut v, l, "b$i", set_rows(mut v, spans(b.text), size, width), size, lead, color),
                 .Head => draw_rows(mut v, l, "b$i", set_rows(mut v, [(b.text.clone(), .Strong)], size + 1.0, width), size + 1.0, lead, color),
                 .Rule => v.rect("b$i", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }),
                 .Code => {
-                    let box: ui.StyleId = v.style(ui.Style { bg: .Some(l.sunken), border_w: 1.0, border: .Some(l.line), radius: 10.0, corners: .Squircle, pad: ui.Insets.xy(14.0, 10.0) })
+                    let box: ui.StyleId = v.style(ui.Style { pad: ui.Insets.xy(14.0, 10.0), ..l.quote(10.0) })
                     v.col("b$i", ui.Box { style: box }) { mut v =>
                         // A phone has no room for a whole line of code, and no other place to read it.
-                        if width < NARROW { listing(mut v, l, "t", b.text, size - 2.5, l.text, width - 28.0, 0) } else { mono(mut v, "t", b.text, size - 1.5, l.text, width - 28.0) }
+                        if width < NARROW { listing(mut v, l, "t", b.text, size - 2.5, l.text, width - 28.0, false) } else { mono(mut v, "t", b.text, size - 1.5, l.text, width - 28.0) }
                     }
                 },
                 .Bullet => {
                     let inset: f32 = 20.0 * b.depth.to_f32()
                     v.row("b$i", ui.Box { pad: ui.Insets { left: inset } }) { mut v =>
-                        v.row("m", ui.Box { w: pt(22.0), h: pt(lead), align: .Center }) { mut v => words(mut v, "t", b.mark, size, MEDIUM, l.faint) }
-                        draw_rows(mut v, l, "t", set_rows(mut v, spans(b.text), size, width - 22.0 - inset), size, lead, color)
+                        v.row("m", ui.Box { w: pt(20.0), h: pt(lead), align: .Center }) { mut v => words(mut v, "t", b.mark, size, REGULAR, l.soft) }
+                        draw_rows(mut v, l, "t", set_rows(mut v, spans(b.text), size, width - 20.0 - inset), size, lead, color)
                     }
                 },
             }
@@ -314,28 +322,89 @@ pub fn mono(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: ui.Color
     }
 }
 
-/// Fixed-width text, wrapped so that all of it shows. Lines a change adds or takes away have their
-/// own colours. Shows the first `most` lines of the text, or everything when that is 0.
-pub fn listing(mut v: ui.View<Msg>, l: Look, key: str, text: str, size: f32, color: ui.Color, width: f32, most: u64) {
-    let font: ui.Font = ui.Font.sized(size, MONO)
-    let lines: Vec<str> = [p.replace("\t", "    ") for p in text.trim_end().split("\n")]
-    let shown: u64 = if most > 0 && lines.len() > most + 1 { most } else { lines.len() }
-    v.col(key, ui.Box { w: pt(width) }) { mut v =>
-        let row: u64 = 0
-        for n in 0..shown {
-            let ink: ui.Color = if lines[n].starts_with("+ ") { l.green } else if lines[n].starts_with("- ") { l.red } else { color }
-            let rest: str = lines[n].clone()
-            loop {
-                let cut: u64 = fitting(mut v, rest, font, width)
-                // Between words where there is a space to break at, unless that wastes half the line.
-                let space: u64 = if cut < rest.len() { rest[0..cut].rfind(" ") ?? 0 } else { 0 }
-                if space > cut / 2 { cut = space + 1 }
-                v.row_ix(row, ui.Box { h: pt(size * 1.5), align: .Center }) { mut v => words(mut v, "t", rest[0..cut], size, MONO, ink) }
-                row += 1
-                if cut >= rest.len() { break }
-                rest = rest[cut..].clone()
-            }
+/// Plain text in bold, wrapped.
+pub fn title(mut v: ui.View<Msg>, l: Look, key: str, text: str, size: f32, lead: f32, color: ui.Color, width: f32) {
+    draw_rows(mut v, l, key, set_rows(mut v, [(text.clone(), .Strong)], size, width), size, lead, color)
+}
+
+/// `text` with every character that would not show, or that turns the ones around it about, replaced
+/// by its number. What somebody is asked to allow has to read as what will happen.
+pub fn unmasked(text: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        let c: u32 = d.c
+        let hides: bool = (c < 32 && c != 9 && c != 10) || (c >= 0x7F && c < 0xA0) || c == 0xAD || c == 0x61C || c == 0x180E || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF || (c >= 0xE0000 && c <= 0xE0FFF)
+        if hides {
+            out.push(text[from..at])
+            out.push("‹U+${hex4(c)}›")
+            from = at + d.len
         }
-        if shown < lines.len() { v.row_ix(row, ui.Box { h: pt(size * 1.5), align: .Center }) { mut v => words(mut v, "t", "… ${lines.len() - shown} more lines", size, MONO, l.faint) } }
+        at += d.len
     }
+    out.push(text[from..])
+    out
+}
+
+/// A character's number the way Unicode writes it, with four digits or more.
+priv fn hex4(n: u32) -> str {
+    let digits: str = ""
+    let rest: u32 = n
+    while rest > 0 || digits.len() < 4 { let d: u64 = (rest % 16).to_u64(); digits = "${"0123456789ABCDEF"[d..d + 1]}$digits"; rest = rest / 16 }
+    digits
+}
+
+/// What a line of a change does.
+@derive(Copy, Eq, Show)
+pub enum Mark { Same, Added, Removed }
+
+/// Whether a change is written as a patch, where a line's sign stands right before its text.
+pub fn is_patch(change: str) -> bool { change.starts_with("@@ ") || change.contains("\n@@ ") }
+
+pub fn mark_of(line: str, patch: bool) -> Mark {
+    if patch { return if line.starts_with("+") && !line.starts_with("+++ ") { .Added } else if line.starts_with("-") && !line.starts_with("--- ") { .Removed } else { .Same } }
+    if line.starts_with("+ ") || line == "+" { .Added } else if line.starts_with("- ") || line == "-" { .Removed } else { .Same }
+}
+
+/// One row of fixed-width text as it is drawn. A long line takes several.
+pub struct MonoRow { pub text: str, pub mark: Mark }
+
+/// Breaks fixed-width text into rows no wider than `width`, leaving nothing out. The lines of a
+/// `change` are marked with what they do.
+pub fn mono_rows(mut v: ui.View<Msg>, text: str, size: f32, width: f32, change: bool) -> Vec<MonoRow> {
+    let font: ui.Font = ui.Font.sized(size, MONO)
+    let patch: bool = change && is_patch(text)
+    let out: Vec<MonoRow> = []
+    for raw in text.trim_end().split("\n") {
+        let rest: str = raw.replace("\t", "    ")
+        let mark: Mark = if change { mark_of(rest, patch) } else { .Same }
+        loop {
+            let cut: u64 = fitting(mut v, rest, font, width)
+            // Between words where there is a space to break at, unless that wastes half the line.
+            let space: u64 = if cut < rest.len() { rest[0..cut].rfind(" ") ?? 0 } else { 0 }
+            if space > cut / 2 { cut = space + 1 }
+            out.push(MonoRow { text: rest[0..cut].clone(), mark })
+            if cut >= rest.len() { break }
+            rest = rest[cut..].clone()
+        }
+    }
+    out
+}
+
+pub fn draw_mono(mut v: ui.View<Msg>, l: Look, key: str, rows: [MonoRow], size: f32, color: ui.Color, width: f32) {
+    v.col(key, ui.Box { w: pt(width) }) { mut v =>
+        for i in 0..rows.len() {
+            let ink: ui.Color = match rows[i].mark { .Same => color, .Added => l.green, .Removed => l.red }
+            // One node a row: there can be hundreds of them.
+            v.text_box("r$i", rows[i].text, pt(width), pt(size * 1.5), v.style(ui.Style { font: ui.Font.sized(size, MONO), color: .Some(ink) }))
+        }
+    }
+}
+
+/// Fixed-width text, wrapped so that all of it shows. Lines that a `change` adds or takes away have
+/// their own colours.
+pub fn listing(mut v: ui.View<Msg>, l: Look, key: str, text: str, size: f32, color: ui.Color, width: f32, change: bool) {
+    draw_mono(mut v, l, key, mono_rows(mut v, text, size, width, change), size, color, width)
 }

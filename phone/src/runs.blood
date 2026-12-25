@@ -34,26 +34,32 @@ fn model_sheet(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) {
         let whole: f32 = rows.to_f32() * p.z(56.0) + shelves.len().to_f32() * p.z(30.0) + (if older { p.z(50.0) } else { 0.0 })
         // The rest of the sheet has to fit as well, and grows with the type.
         let most: f32 = p.h * 0.8 - p.z(340.0)
-        v.scroll("models", ui.Box { w: muster.app.pt(w), h: muster.app.pt(if whole < most { whole } else { most }) }) { mut v =>
-            v.col("in", ui.Box { w: muster.app.pt(w) }) { mut v =>
-                for (agent, models) in shelves {
-                    v.row("g$agent", ui.Box { h: muster.app.pt(p.z(30.0)), align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v => muster.app.words(mut v, "t", agent, p.z(13.5), muster.app.SEMIBOLD, l.soft) }
-                    for m in models { pick(mut v, p, "m${m.id}", m.name, m.about, m.id == run.model, .ChooseModel(m.id.clone())) }
+        // Where that leaves room for no more than a model or two, the sheet moves as one.
+        let cut: bool = whole >= most && most >= p.z(150.0)
+        v.stack("list", ui.Box { w: muster.app.pt(w), h: muster.app.pt(if cut { most } else { whole }) }) { mut v =>
+            v.scroll("models", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("in", ui.Box { w: muster.app.pt(w), pad: ui.Insets { bottom: if cut { 18.0 } else { 0.0 } } }) { mut v =>
+                    for (agent, models) in shelves {
+                        v.row("g$agent", ui.Box { h: muster.app.pt(p.z(30.0)), align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v => muster.app.words(mut v, "t", agent, p.z(13.5), muster.app.SEMIBOLD, l.soft) }
+                        for m in models { pick(mut v, p, "m${m.id}", m.name, m.about, m.id == run.model, .ChooseModel(m.id.clone())) }
+                    }
+                    if older { choice(mut v, p, "older", if s.older_models { "Hide older models" } else { "Older models" }, if s.older_models { .Down } else { .Chevron }, l.soft, .OlderModels(!s.older_models)) }
                 }
-                if older { choice(mut v, p, "older", if s.older_models { "Hide older models" } else { "Older models" }, if s.older_models { .Down } else { .Chevron }, l.soft, .OlderModels(!s.older_models)) }
             }
+            // It goes on below what is chosen under it.
+            if cut { v.col("more", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => v.rect("fade", ui.Box { w: .Fill, h: muster.app.pt(FADE), style: v.style(ui.Style { blocks_input: false, gradient: .Some(ui.Gradient { from: l.dense().with_alpha(0.0), to: l.dense(), vertical: true }) }) }) } }
         }
         if s.model(run.model) is .Some(m) {
             let list: Vec<Chip> = []
             // Some agents do not say what they use when nobody chooses.
             if m.efforts.len() > 0 && m.effort.len() == 0 { list.push(Chip { key: "auto", label: "Automatic", on: run.effort.len() == 0, msg: .ChooseEffort("") }) }
             for e in m.efforts { list.push(Chip { key: "e$e", label: muster.wire.effort_name(e), on: e == run.effort, msg: .ChooseEffort(e.clone()) }) }
-            v.col("how", ui.Box { w: muster.app.pt(w), gap: 6.0, pad: ui.Insets { left: 12.0, right: 12.0, top: 4.0, bottom: 10.0 } }) { mut v =>
-                if list.len() > 0 { heading(mut v, p, "l-effort", "Reasoning"); chips(mut v, p, "effort", list, w - 24.0) }
+            v.col("how", ui.Box { w: muster.app.pt(w), gap: 6.0, pad: ui.Insets { left: 14.0, right: 14.0, top: 4.0, bottom: 10.0 } }) { mut v =>
+                if list.len() > 0 { heading(mut v, p, "l-effort", "Reasoning"); chips(mut v, p, "effort", list, w - 28.0) }
                 if m.fast {
                     let speeds: Vec<Chip> = [Chip { key: "usual", label: "Usual speed", on: !run.fast, msg: .ChooseFast(false) }, Chip { key: "fast", label: "Fast, uses more", on: run.fast, msg: .ChooseFast(true) }]
                     heading(mut v, p, "l-speed", "Speed")
-                    segments(mut v, p, "speed", speeds, w - 24.0)
+                    segments(mut v, p, "speed", speeds, w - 28.0)
                 }
             }
         }

@@ -335,6 +335,10 @@ pub struct Terms {
     pub access: Access = .Ask,
     /// The most that anyone can give an agent.
     pub limit: Access = .Full,
+    /// Whether the server sends notifications to iPhones.
+    pub push: bool = false,
+    /// Who may open terminals and ports.
+    pub terminals: Trust = .Nobody,
 }
 
 priv fn Access.rank(a: Access) -> i64 { match a { .Ask => 0, .Edits => 1, .Full => 2 } }
@@ -389,8 +393,9 @@ pub fn remember_run(member: i64, run: muster.wire.Run) needs { sql.Db } fails { 
 }
 
 /// Has something else work on a thread from its next turn on. An agent keeps its conversation until
-/// another one has really worked here.
-pub fn choose_run(member: i64, thread: i64, p: Pick) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+/// another one has really worked here. What it may do changes at once, and with full access that settles
+/// the permissions it is waiting for.
+pub fn choose_run(member: i64, thread: i64, p: Pick, terms: Terms) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
     let t: Thread = thread_for(.Member { id: member }, thread)?
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let _ = tx.exec(sql"UPDATE threads SET agent = ${p.agent}, model = ${p.model}, effort = ${p.effort}, fast = ${p.fast}, access = ${p.access} WHERE id = $thread")?
@@ -401,6 +406,13 @@ pub fn choose_run(member: i64, thread: i64, p: Pick) needs { sql.Db, std.sys.Clo
         }
         touch(tx)?
     })?
+    let .Some(turn) = active_turn(thread)? else { return }
+    if !(granted(p.access, turn.hops, terms.access, terms.limit) is .Full) { return }
+    for a in open_approvals(thread)? {
+        // An agent that wants to know something, or to send something out, still waits for a person.
+        if !a.permission || a.offers().len() > 0 { continue }
+        decide(member, a.id, true, "") catch { Refused.TooLate => continue, e => fail e }
+    }
 }
 
 /// Tells apart what threads were worked on with.
@@ -416,6 +428,12 @@ pub fn run_words(t: Thread, agent: str, model: Option<Model>) -> str {
 /// How much an agent may do in this turn without asking. Work that came from another agent, and not from
 /// a person, gets no more than the server gives by itself.
 pub fn reach(t: Thread, turn: Turn, office: Office) -> Access {
-    let given: Access = access_of(t.access) ?? office.access
-    (if turn.hops > 0 { given.within(office.access) } else { given }).within(office.limit)
+    granted(t.access, turn.hops, office.access, office.limit)
+}
+
+/// The same from its parts: what the thread was given, how far the work is from a person, and the
+/// server's terms.
+pub fn granted(word: str, hops: i64, usual: Access, limit: Access) -> Access {
+    let given: Access = access_of(word) ?? usual
+    (if hops > 0 { given.within(usual) } else { given }).within(limit)
 }

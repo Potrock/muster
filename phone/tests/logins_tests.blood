@@ -1,0 +1,52 @@
+/// Signing the server's agents in from the phone.
+namespace muster.phone.tests
+
+fn asking_claude(attempt: i64) -> muster.app.News {
+    let d: muster.wire.Login = muster.wire.Login { agent: "claude", name: "Claude Code", state: "out", stage: "waiting", who: "Ana", attempt, link: "https://claude.ai/oauth/authorize", asks: true }
+    .Doors { logins: .Some(muster.wire.Logins { logins: [d], may: true, keeper: "Ana" }) }
+}
+
+/// A thread that stopped because nobody is signed in to Claude.
+fn stopped_desk() -> muster.wire.Desk {
+    let d: muster.wire.Desk = desk(2, [card(1, false)])
+    let e: muster.wire.Entry = muster.wire.Entry { id: 9, kind: "trouble", who: "", body: "Claude Code is not signed in on Muster's server.", detail: "sign-in claude", amount: 0, at_ms: 0 }
+    d.thread = [muster.wire.Thread { id: 1, turn: 3, steps: [], approvals: [], since_ms: 0, doing: "", entries: [e] }]
+    d
+}
+
+/// Whether the page has a place for iOS to lay its text field over.
+fn has_box(p: muster.phone.Phone) -> bool {
+    let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, 402.0, 874.0)
+    let shell: ui.FakeShell = ui.FakeShell {}
+    for _ in 0..2 { let _ = w.step_outline(p, mut shell, ui.OutlineText {}); w.invalidate() }
+    w.rect_of(muster.phone.field_id(p, .LoginCode)) is .Some(_)
+}
+
+test "the box for a code is where iOS looks for it, on the page of agents and in a thread" {
+    let p: muster.phone.Phone = signed_in([card(1, false)])
+    hand(mut p, .Go(.You))
+    hand(mut p, .Go(.Agents))
+    assert !has_box(p)
+    hear(mut p, asking_claude(5))
+    assert has_box(p)
+    hand(mut p, .Open(1))
+    hear(mut p, .Fresh { desk: stopped_desk() })
+    hear(mut p, asking_claude(5))
+    assert has_box(p)
+}
+
+test "a code typed on the phone is handed in with Return, and the keyboard goes away" {
+    let p: muster.phone.Phone = signed_in([card(1, false)])
+    let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+    hand(mut p, .Go(.You))
+    hand(mut p, .Go(.Agents))
+    hear(mut p, asking_claude(5))
+    p.s.jobs.clear()
+    p.write(.LoginCode, "the-code", 20.0, mut cmds)
+    assert p.text(.LoginCode) == "the-code"
+    p.submit(.LoginCode, mut cmds)
+    assert p.s.jobs.any({ j => j is .Do { deed: .Door { agent: "claude", what: .HandIn { attempt: 5, code: "the-code" } } } })
+    assert p.keys == .Leave && p.text(.LoginCode) == ""
+    hand(mut p, .Escape)
+    assert p.s.page == .You && !p.s.doors.watching
+}

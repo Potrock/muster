@@ -40,7 +40,13 @@ pub enum Stroke {
 
 /// What pressing a key asks of the window, which owns the clipboard.
 @derive(Eq, Show)
-pub enum Wish { Nothing, Copy { text: str }, Paste }
+pub enum Wish {
+    Nothing,
+    Copy { text: str },
+    Paste,
+    /// Shows a page in the person's browser, with `copy` on the clipboard for it if there is any.
+    Open { link: str, copy: str },
+}
 
 pub fn Draft.new(text: str) -> Draft {
     let end: u64 = text.len()

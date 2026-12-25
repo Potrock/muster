@@ -1,0 +1,204 @@
+/// A line into the folder a thread works in: a terminal there, and connections to what is served from it.
+///
+/// It is one WebSocket at [[PLACES]], opened with the same `Authorization` as every other request. Each
+/// message on it is one [[Up]] or one [[Down]]: a byte that says which, and what belongs to it. A side
+/// that is told something it does not know leaves it alone, so older and newer ones get along.
+///
+/// Either side says what it has dealt with, and the other sends no more than a window ahead of that. So
+/// neither a flood in a terminal nor a large download can fill anybody's memory.
+namespace muster.wire
+
+/// Followed by the thread's number.
+pub const PLACES: str = "/v1/places/"
+
+/// How much of a terminal's output may be on its way at once, and how much of one connection.
+pub const SCREEN_WINDOW: u64 = 262_144
+pub const TUBE_WINDOW: u64 = 262_144
+/// The most in one message, apart from a whole screen.
+pub const PIECE: u64 = 32_768
+/// The most a message may be. A screen with everything that scrolled off it is the largest.
+pub const MOST: u64 = 16_777_216
+
+@derive(Eq, Show, std.Json)
+pub struct Terminal {
+    pub id: i64,
+    pub since_ms: i64 = 0,
+    /// What it calls itself, as the programs in it say. It is only ever shown as text.
+    pub title: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Terminals {
+    pub terminals: Vec<Terminal> = [],
+    /// The one this line shows, or 0.
+    pub here: i64 = 0,
+}
+
+/// Something in the thread's folder that takes connections.
+@derive(Eq, Show, std.Json)
+pub struct Port { pub port: i64, pub program: str = "" }
+
+@derive(Eq, Show, std.Json)
+pub struct Ports {
+    pub ports: Vec<Port> = [],
+    /// Why nothing can be said about them, in a sentence.
+    pub why: str = "",
+}
+
+/// How an app wants a terminal to be.
+@derive(Copy, Eq, Show)
+pub struct Shape { pub rows: u16, pub cols: u16, pub dark: bool = false }
+
+/// What the app says.
+@derive(Eq, Show)
+pub enum Up {
+    /// Shows a terminal on this line, instead of any other. 0 opens a new one.
+    Attach { id: i64, shape: Shape },
+    Type { bytes: Vec<u8> },
+    Size { shape: Shape },
+    /// How much output has been dealt with since this line was opened, in all. Whole screens do not count.
+    Heard { total: u64 },
+    /// Ends a terminal and everything that runs in it.
+    End { id: i64 },
+    /// Asks what takes connections.
+    Look,
+    /// Connects to a port. `tube` is the app's name for the connection from now on.
+    Reach { tube: u32, port: u16 },
+    Tube(Tubing),
+}
+
+/// What the server says.
+@derive(Eq, Show)
+pub enum Down {
+    Terminals(Terminals),
+    /// A terminal as it is now. Everything before this is forgotten. It is replayed into an empty one of this size.
+    Screen { id: i64, shape: Shape, bytes: Vec<u8> },
+    Output { bytes: Vec<u8> },
+    /// The terminal is gone, or it is shown somewhere else now.
+    Ended { id: i64, why: str },
+    Ports(Ports),
+    /// Something that was asked for cannot be done, in a sentence for the person.
+    No { why: str },
+    Tube(Tubing),
+}
+
+/// What either side says about one connection.
+@derive(Eq, Show)
+pub enum Tubing {
+    Bytes { tube: u32, bytes: Vec<u8> },
+    /// This much more may be sent.
+    Room { tube: u32, more: u32 },
+    /// Nothing more comes from this side.
+    Done { tube: u32 },
+    /// The connection is over, or was never made. `why` is for the person, when there is something to say.
+    Gone { tube: u32, why: str },
+}
+
+priv fn put_shape(mut out: std.bytes.Bytes, s: Shape) { out.push_u16_be(s.rows); out.push_u16_be(s.cols); out.push_byte(if s.dark { 1 } else { 0 }) }
+
+pub fn Up.write(u: Up, mut out: std.bytes.Bytes) {
+    match u {
+        .Attach { id, shape } => { out.push_byte(1); out.push_u64_be(id.to_u64()); put_shape(mut out, shape) },
+        .Type { bytes } => { out.push_byte(2); out.push_bytes(bytes) },
+        .Size { shape } => { out.push_byte(3); put_shape(mut out, shape) },
+        .Heard { total } => { out.push_byte(4); out.push_u64_be(total) },
+        .End { id } => { out.push_byte(5); out.push_u64_be(id.to_u64()) },
+        .Look => out.push_byte(6),
+        .Reach { tube, port } => { out.push_byte(7); out.push_u32_be(tube); out.push_u16_be(port) },
+        .Tube(t) => put_tubing(mut out, t),
+    }
+}
+
+pub fn Down.write(d: Down, mut out: std.bytes.Bytes) {
+    match d {
+        .Terminals(t) => { out.push_byte(33); out.push_str(std.json.encode<Terminals>(t)) },
+        .Screen { id, shape, bytes } => { out.push_byte(34); out.push_u64_be(id.to_u64()); put_shape(mut out, shape); out.push_bytes(bytes) },
+        .Output { bytes } => { out.push_byte(35); out.push_bytes(bytes) },
+        .Ended { id, why } => { out.push_byte(36); out.push_u64_be(id.to_u64()); out.push_str(why) },
+        .Ports(p) => { out.push_byte(37); out.push_str(std.json.encode<Ports>(p)) },
+        .No { why } => { out.push_byte(38); out.push_str(why) },
+        .Tube(t) => put_tubing(mut out, t),
+    }
+}
+
+priv fn put_tubing(mut out: std.bytes.Bytes, t: Tubing) {
+    match t {
+        .Bytes { tube, bytes } => { out.push_byte(16); out.push_u32_be(tube); out.push_bytes(bytes) },
+        .Room { tube, more } => { out.push_byte(17); out.push_u32_be(tube); out.push_u32_be(more) },
+        .Done { tube } => { out.push_byte(18); out.push_u32_be(tube) },
+        .Gone { tube, why } => { out.push_byte(19); out.push_u32_be(tube); out.push_str(why) },
+    }
+}
+
+/// Reads what belongs to a message, and says so when there is less of it than there should be.
+priv struct Reader { bytes: Vec<u8>, at: u64 = 0, short: bool = false }
+
+priv fn Reader.number(mut r: Reader, width: u64) -> u64 {
+    if r.bytes.len() - r.at < width { r.short = true; r.at = r.bytes.len(); return 0 }
+    let n: u64 = 0
+    for i in 0..width { n = (n << 8) | r.bytes[r.at + i].to_u64() }
+    r.at += width
+    n
+}
+
+priv fn Reader.id(mut r: Reader) -> i64 {
+    let n: u64 = r.number(8)
+    // More than any number that is given out, and it has to fit.
+    if n > 0x1F_FFFF_FFFF_FFFF { r.short = true; return 0 }
+    n.to_i64()
+}
+
+priv fn Reader.shape(mut r: Reader) -> Shape {
+    let rows: u16 = r.number(2).to_u16()
+    let cols: u16 = r.number(2).to_u16()
+    Shape { rows, cols, dark: r.number(1) == 1 }
+}
+
+priv fn Reader.rest(mut r: Reader) -> Vec<u8> {
+    let out: Vec<u8> = r.bytes.view_of()[r.at..r.bytes.len()].to_vec()
+    r.at = r.bytes.len()
+    out
+}
+
+priv fn Reader.words(mut r: Reader) -> str { std.bytes.Bytes.from_vec(r.rest()).into_str_lossy() }
+
+/// `None` for anything it does not know or that is cut short.
+pub fn Up.read(bytes: [u8]) -> Option<Up> {
+    let r: Reader = Reader { bytes: bytes.to_vec() }
+    let u: Up = match r.number(1) {
+        1 => { let id: i64 = r.id(); .Attach { id, shape: r.shape() } },
+        2 => .Type { bytes: r.rest() },
+        3 => .Size { shape: r.shape() },
+        4 => .Heard { total: r.number(8) },
+        5 => .End { id: r.id() },
+        6 => .Look,
+        7 => { let tube: u32 = r.number(4).to_u32(); .Reach { tube, port: r.number(2).to_u16() } },
+        n => { let .Some(t) = read_tubing(n, mut r) else { return .None }; .Tube(t) },
+    }
+    if r.short { .None } else { .Some(u) }
+}
+
+pub fn Down.read(bytes: [u8]) -> Option<Down> {
+    let r: Reader = Reader { bytes: bytes.to_vec() }
+    let d: Down = match r.number(1) {
+        33 => { let .Ok(t) = try std.json.decode<Terminals>(r.words()) else { return .None }; .Terminals(t) },
+        34 => { let id: i64 = r.id(); let shape: Shape = r.shape(); .Screen { id, shape, bytes: r.rest() } },
+        35 => .Output { bytes: r.rest() },
+        36 => { let id: i64 = r.id(); .Ended { id, why: r.words() } },
+        37 => { let .Ok(p) = try std.json.decode<Ports>(r.words()) else { return .None }; .Ports(p) },
+        38 => .No { why: r.words() },
+        n => { let .Some(t) = read_tubing(n, mut r) else { return .None }; .Tube(t) },
+    }
+    if r.short { .None } else { .Some(d) }
+}
+
+priv fn read_tubing(kind: u64, mut r: Reader) -> Option<Tubing> {
+    if kind < 16 || kind > 19 { return .None }
+    let tube: u32 = r.number(4).to_u32()
+    .Some(match kind {
+        16 => .Bytes { tube, bytes: r.rest() },
+        17 => .Room { tube, more: r.number(4).to_u32() },
+        18 => .Done { tube },
+        _ => .Gone { tube, why: r.words() },
+    })
+}

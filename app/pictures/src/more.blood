@@ -1,0 +1,102 @@
+/// The screens in between: what is empty, half filled in or gone wrong, and the same screens in a small
+/// window, a large one, and one where every name is long.
+namespace muster.pictures
+
+/// Only the Mac draws these. The phone's pictures have their own.
+const MORE: [str; 24] = ["diff", "long-command", "snooze", "snoozed", "nothing-snoozed", "offline", "first", "forms", "typed", "search-none", "search-new", "schedule-form", "schedules-none", "board-none", "channel-new", "watching", "answering", "tasks-none", "tasks-channel", "agents-old", "sign-in-wrong", "models-none", "changes-wait", "folder-empty"]
+
+/// How large the window is. `small` is the smallest it gets.
+fn window_of(shape: str) -> (f32, f32) { if shape.contains("small") { (880.0, 560.0) } else if shape.contains("wide") { (1760.0, 1060.0) } else { (1240.0, 820.0) } }
+
+fn mac_scene(name: str, shape: str, dark: bool) -> muster.app.State {
+    let base: str = match name {
+        "long-command" | "snooze" => "thread",
+        "watching" | "channel-new" | "tasks-channel" => "channel",
+        "answering" => "topic",
+        "board-none" => "board",
+        "tasks-none" => "tasks",
+        "typed" => "inbox",
+        "search-none" | "search-new" => "search",
+        "schedule-form" | "schedules-none" => "schedules",
+        "agents-old" => "agents",
+        "sign-in-wrong" => "sign-in",
+        "models-none" => "models",
+        "changes-wait" => "changes",
+        "folder-empty" => "files",
+        _ => name.clone(),
+    }
+    let s: muster.app.State = scene(base, dark)
+    match name {
+        "long-command" => s.thread = .Some(asking()),
+        "snooze" => s.snoozing = 1,
+        "snoozed" => { s.scope = .Snoozed; for i in 5..8 { s.desk.cards[i].snoozed = true } },
+        "nothing-snoozed" => s.scope = .Snoozed,
+        "offline" => { s.offline = true; s.notice = "The server did not answer. Your words are still here, so you can send them again in a moment." },
+        "first" => { s.desk.projects = []; s.desk.cards = []; s.desk.inbox = []; s.desk.schedules = []; s.page = .New; s.into = 0 },
+        "forms" => { s.project_form = true; s.project_name = "Warehouse" },
+        "typed" => { s.draft = muster.app.Draft.new("Open the pull request, but leave the refund email to me."); s.draft.focused = true },
+        "search-none" => { s.find = "kubernetes"; s.found_for = "kubernetes"; s.found = [] },
+        "search-new" => { s.find = ""; s.found_for = ""; s.found = [] },
+        "schedule-form" => s.schedule_form = true,
+        "schedules-none" => s.desk.schedules = [],
+        "board-none" | "tasks-none" => s.board = .Some(muster.wire.Board { topics: [], open: [], watches: [] }),
+        "channel-new" => { s.channel = "storefront/returns"; s.as_task = false; s.channel_form = true; s.channel_name = "Storefront / Gift cards"; s.board = .Some(muster.wire.Board { topics: [], open: [], watches: [] }) },
+        "watching" => { s.as_task = false; s.watch_form = true; s.board = .Some(muster.wire.Board { topics: topics()[0..1].to_vec(), open: [], watches: [muster.wire.Watch { id: 1, path: "storefront/", agent: "codex", owner: "Tomás Rey", prompt: "Find the commit that caused it and say who should look. Do not change anything." }] }) },
+        "answering" => { s.editing = 42; s.assigning = true; s.label_form = true; s.label_text = "release=4.3"; s.post_menu = 42; s.draft = muster.app.Draft.new("The vault is up in staging. I’ll copy in batches of 5,000."); s.draft.focused = true },
+        "tasks-channel" => { s.page = .Tasks; s.whose = "" },
+        "agents-old" => s.doors = muster.app.DoorState { old: true, watching: true },
+        "sign-in-wrong" => { s.key = "mk_3f9c"; s.notice = "That key does not belong to anyone on this server." },
+        "models-none" => s.model_find = "gemini",
+        "changes-wait" => { s.peek.changes = .None; s.peek.path = ""; s.peek.diff = .None },
+        "folder-empty" => { s.peek.folder = "api/orders/migrations"; s.peek.folders = [muster.wire.Folder { path: "api/orders/migrations", items: [] }] },
+        _ => {},
+    }
+    if shape.contains("long") { lengthen(mut s) }
+    s
+}
+
+const LONG_NAME: str = "Maximiliana Okafor-Featherstonehaugh"
+const LONG_TAIL: str = ", and everything else that has to be true before the whole team can go home on Friday evening"
+
+/// Every name as long as somebody may well make it.
+fn lengthen(mut s: muster.app.State) {
+    s.desk.me.name = LONG_NAME
+    for x in mut s.desk.projects { x.name.push(" for every country and currency we sell in") }
+    for i in 0..s.desk.cards.len() { s.desk.cards[i].title.push(LONG_TAIL); s.desk.cards[i].owner = LONG_NAME; s.desk.cards[i].private = i % 2 == 0 }
+    for x in mut s.desk.inbox { for n in 0..x.steps.len() { x.steps[n].label.push(LONG_TAIL) } }
+    for x in mut s.desk.schedules { x.title.push(LONG_TAIL); x.owner = LONG_NAME }
+    for x in mut s.desk.channels { x.path.push("-and-the-new-vault-for-saved-cards") }
+    for x in mut s.desk.agents { x.name.push(" for the storefront") }
+    for x in mut s.desk.models { x.name.push(" Preview with 1M context") }
+    if s.channel.len() > 0 { s.channel.push("-and-the-new-vault-for-saved-cards") }
+    for x in mut s.found { x.title.push(LONG_TAIL); if x.who != "Agent" { x.who = LONG_NAME } }
+    for x in mut s.desk.board { grow(mut x.topic); x.who = LONG_NAME }
+    if s.board is .Some(b) {
+        let long: muster.wire.Board = b.clone()
+        for x in mut long.topics { grow(mut x) }
+        for x in mut long.open { grow(mut x.topic); for n in 0..x.posts.len() { x.posts[n].who = LONG_NAME }; for n in 0..x.events.len() { x.events[n].who = LONG_NAME } }
+        for x in mut long.watches { x.owner = LONG_NAME; x.prompt.push(LONG_TAIL) }
+        s.board = .Some(long)
+    }
+    if s.thread is .Some(t) {
+        let long: muster.wire.Thread = t.clone()
+        for x in mut long.entries { if x.who.len() > 0 && x.who != "Agent" { x.who = LONG_NAME } }
+        for x in mut long.steps { x.label.push(LONG_TAIL) }
+        s.thread = .Some(long)
+    }
+    if s.doors.known is .Some(k) {
+        let long: muster.wire.Logins = k.clone()
+        long.keeper = LONG_NAME
+        for x in mut long.logins { x.name.push(" for the storefront"); if x.kind.len() > 0 { x.kind = "the account maximiliana.okafor-featherstonehaugh@storefront.example.com" } }
+        s.doors.known = .Some(long)
+    }
+    if s.peek.changes is .Some(c) { let long: muster.wire.Changes = c.clone(); long.branch = "muster/thread-1-customers-charged-twice-after-a-retry"; s.peek.changes = .Some(long) }
+}
+
+fn grow(mut t: muster.wire.Topic) {
+    t.channel.push("-and-the-new-vault-for-saved-cards")
+    t.who = LONG_NAME
+    t.body = "${t.body.replace("\n\n", "$LONG_TAIL\n\n")}"
+    for x in mut t.labels { x.value.push(" until the second week of January") }
+    for x in mut t.task { if x.holder.len() > 0 { x.holder = LONG_NAME } }
+}

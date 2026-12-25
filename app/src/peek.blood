@@ -1,0 +1,225 @@
+/// Looking into the folder a thread works in: what is known of it, and how it is asked for.
+///
+/// The server compares and reads. What comes back is only ever held here, for as long as its thread is
+/// open: files may have secrets in them.
+namespace muster.app
+
+/// Somewhere to look in the folder of the open thread.
+@derive(Eq, Show)
+pub enum Glance {
+    /// Everything that changed.
+    Changes,
+    /// One file's changes. `was` is where it was before it moved.
+    Diff { path: str, was: str },
+    /// What is in a folder. The empty path is the thread's own.
+    Folder { path: str },
+    /// The text of a file.
+    Sheet { path: str },
+    /// Shows a folded stretch of unchanged lines, by the number of its first line.
+    Unfold { line: i64 },
+}
+
+/// One question to the server. `what` is `changes`, `diff`, `folder` or `file`.
+@derive(Eq, Show)
+pub struct Ask { pub thread: i64, pub what: str, pub path: str = "", pub was: str = "", pub ticket: i64 = 0 }
+
+/// What is known of the folder of the thread `thread`.
+pub struct Peek {
+    pub thread: i64 = 0,
+    pub changes: Option<muster.wire.Changes> = .None,
+    /// Why there are no changes to show.
+    pub changes_why: str = "",
+    /// The file whose changes are on screen. The list picks its first one, so that there is something beside it.
+    pub path: str = "",
+    pub was: str = "",
+    pub diff: Option<muster.wire.Diff> = .None,
+    pub diff_why: str = "",
+    /// The folds that were opened in it.
+    pub unfolded: Vec<i64> = [],
+    /// The folder on screen, and every one that was, so that going back does not wait.
+    pub folder: str = "",
+    pub folders: Vec<muster.wire.Folder> = [],
+    pub folder_why: str = "",
+    /// The file that is read. Its lines are kept the way a diff has them, because they are drawn the same.
+    pub file: str = "",
+    pub file_note: str = "",
+    pub text: Option<Vec<muster.wire.Hunk>> = .None,
+    pub file_why: str = "",
+    /// How the thread's changes were counted when this was last asked for.
+    pub tally: muster.wire.Tally = muster.wire.Tally {},
+    /// How far the list and the text are scrolled, in steps. Only what is near is drawn.
+    pub list_at: f32 = 0.0,
+    pub text_at: f32 = 0.0,
+}
+
+/// Whether a page shows the folder of the open thread.
+pub fn is_peek(page: Page) -> bool { page == .Changes || page == .Diff || page == .Files || page == .Sheet }
+
+/// How the open thread's changes were last counted.
+pub fn State.tally(s: State) -> muster.wire.Tally { if s.thread is .Some(t) && t.id == s.open { t.tally } else { muster.wire.Tally {} } }
+
+/// The folder on screen, once it is known.
+pub fn State.folder_here(s: State) -> Option<muster.wire.Folder> { s.peek.folders.find({ f => f.path == s.peek.folder }) }
+
+/// Goes to a page about the open thread's folder, and asks for what it shows. What is known already stays until the answer comes.
+fn State.glance(mut s: State, move what: Glance) {
+    if s.open == 0 { return }
+    if s.peek.thread != s.open { s.peek = Peek { thread: s.open } }
+    s.snoozing = 0
+    match move what {
+        .Changes => {
+            s.turn_to(.Changes)
+            s.ask("changes", "", "")
+            if s.peek.path.len() > 0 { s.ask("diff", s.peek.path, s.peek.was) }
+        },
+        .Diff { path, was } => {
+            s.turn_to(.Diff)
+            s.choose_diff(path, was)
+            // The list beside it, or behind it, is there when the diff was opened first.
+            if s.peek.changes is .None { s.ask("changes", "", "") }
+        },
+        .Folder { path } => {
+            if path != s.peek.folder { s.peek.list_at = 0.0 }
+            s.turn_to(.Files)
+            s.peek.folder = path.clone()
+            s.peek.folder_why = ""
+            s.ask("folder", path, "")
+        },
+        .Sheet { path } => {
+            s.turn_to(.Sheet)
+            if path != s.peek.file { s.peek.text = .None; s.peek.file_note = ""; s.peek.text_at = 0.0 }
+            s.peek.file = path.clone()
+            s.peek.file_why = ""
+            s.ask("file", path, "")
+            // What lies around it, for the list beside it.
+            let around: str = folder_part(path)
+            if s.peek.folder != around || s.folder_here() is .None { s.peek.folder = around.clone(); s.peek.folder_why = ""; s.peek.list_at = 0.0; s.ask("folder", around, "") }
+        },
+        .Unfold { line } => if !s.peek.unfolded.contains(line) { s.peek.unfolded.push(line) },
+    }
+}
+
+priv fn State.choose_diff(mut s: State, path: str, was: str) {
+    if path != s.peek.path { s.peek.diff = .None; s.peek.unfolded = []; s.peek.text_at = 0.0 }
+    s.peek.path = path.clone()
+    s.peek.was = was.clone()
+    s.peek.diff_why = ""
+    s.ask("diff", path, was)
+}
+
+priv fn State.ask(mut s: State, what: str, path: str, was: str) {
+    s.peek.tally = s.tally()
+    s.jobs.push(.Peer { ask: Ask { thread: s.open, what: what.clone(), path: path.clone(), was: was.clone() } })
+}
+
+/// Looks again at what is on screen once the server has counted something else, so that a page left open keeps up with the agent.
+fn State.keep_looking(mut s: State) {
+    if !is_peek(s.page) || s.tally() == s.peek.tally { return }
+    if s.page == .Changes || s.page == .Diff {
+        s.ask("changes", "", "")
+        if s.peek.path.len() > 0 { s.ask("diff", s.peek.path, s.peek.was) }
+    } else {
+        s.ask("folder", s.peek.folder, "")
+        if s.peek.file.len() > 0 { s.ask("file", s.peek.file, "") }
+    }
+}
+
+/// Takes in an answer, unless the page has moved on to something else since.
+fn State.sighted(mut s: State, ask: Ask, move sight: muster.wire.Sight) {
+    if ask.thread != s.open || ask.thread != s.peek.thread { return }
+    let wanted: bool = match ask.what {
+        w if w == "diff" => ask.path == s.peek.path,
+        w if w == "file" => ask.path == s.peek.file,
+        w if w == "folder" => ask.path == s.peek.folder,
+        _ => true,
+    }
+    if !wanted { return }
+    if !sight.ready { s.jobs.push(.Peer { ask: Ask { ticket: sight.ticket, ..ask.clone() } }); return }
+    if ask.what == "changes" {
+        s.peek.changes_why = sight.why.clone()
+        // Not reaching the server does not make what it said before untrue.
+        if sight.changes.len() == 0 { return }
+        let all: muster.wire.Changes = sight.changes[0].clone()
+        let there: bool = all.files.any({ f => f.path == s.peek.path })
+        s.peek.changes = .Some(all.clone())
+        if there || s.page == .Diff { return }
+        if all.files.len() > 0 { s.choose_diff(all.files[0].path, all.files[0].was) } else { s.peek.path = ""; s.peek.diff = .None }
+    } else if ask.what == "diff" {
+        s.peek.diff_why = sight.why.clone()
+        if sight.diffs.len() > 0 { s.peek.diff = .Some(sight.diffs[0].clone()) }
+    } else if ask.what == "folder" {
+        s.peek.folder_why = sight.why.clone()
+        if sight.folders.len() == 0 { return }
+        s.peek.folders.retain { f => f.path != ask.path }
+        s.peek.folders.push(muster.wire.Folder { path: ask.path.clone(), ..sight.folders[0].clone() })
+    } else {
+        s.peek.file_why = sight.why.clone()
+        if sight.sheets.len() == 0 { return }
+        s.peek.file_note = sight.sheets[0].note.clone()
+        let lines: Vec<str> = [" $t" for t in sight.sheets[0].lines]
+        s.peek.text = .Some(if lines.len() > 0 { [muster.wire.Hunk { old: 1, new: 1, lines }] } else { [] })
+    }
+}
+
+/// How far apart the places are at which what is near is drawn anew.
+const STRIDE: f32 = 320.0
+
+/// Takes over how far things are scrolled, and says whether that changes what has to be drawn.
+pub fn State.scrolled(mut s: State, list: f32, text: f32) -> bool {
+    let l: f32 = std.f32.floor(list / STRIDE) * STRIDE
+    let t: f32 = std.f32.floor(text / STRIDE) * STRIDE
+    if l == s.peek.list_at && t == s.peek.text_at { return false }
+    s.peek.list_at = l
+    s.peek.text_at = t
+    true
+}
+
+/// Whether something from `y` to `y + h` is near enough to a view `tall` points high to be drawn, `at` being where it is scrolled to.
+pub fn is_near_view(y: f32, h: f32, at: f32, tall: f32) -> bool { y + h > at - STRIDE && y < at + tall + 2.0 * STRIDE }
+
+/// The keys of what scrolls on these pages. Each list and each file keeps its own place.
+pub fn State.list_key(s: State) -> str { if s.page == .Files || s.page == .Sheet { "in-${s.peek.folder}" } else { "files" } }
+pub fn State.text_key(s: State) -> str { if s.page == .Files || s.page == .Sheet { "text-${s.peek.file}" } else { "diff-${s.peek.path}" } }
+
+/// `src/app/main.rs` is in `src/app`, and is called `main.rs`.
+pub fn folder_part(path: str) -> str {
+    let cut: u64 = last_slash(path)
+    if cut == 0 { "" } else { path[0..cut].clone() }
+}
+pub fn name_part(path: str) -> str {
+    let cut: u64 = last_slash(path)
+    if cut == 0 { path.clone() } else { path[cut + 1..].clone() }
+}
+priv fn last_slash(path: str) -> u64 {
+    let bytes: [u8] = path
+    let at: u64 = 0
+    for i in 0..bytes.len() { if bytes[i] == '/' { at = i } }
+    at
+}
+
+// ---- asking the server ----
+
+/// How long to wait before asking again whether an answer is ready. About a second in all, because the beat waits meanwhile.
+const PAUSES_MS: [u64; 6] = [40, 60, 100, 150, 250, 400]
+
+/// Asks, and asks again for a moment while the server is still looking.
+fn peer(l: Line, ask: Ask) -> News needs { http.Call } {
+    let looks: muster.wire.Looks.Client = muster.wire.Looks.Client { base: l.address.clone() }
+    let ticket: i64 = ask.ticket
+    let turn: u64 = 0
+    loop {
+        let sight: muster.wire.Sight = looks.look(ask.thread, ask.what, l.pass(), ask.path, ask.was, ticket) catch {
+            e => return .Sighted { ask: ask.clone(), sight: muster.wire.Sight { ready: true, why: reason(e).1 } },
+        }
+        if sight.ready || turn >= PAUSES_MS.len() { return .Sighted { ask: ask.clone(), sight } }
+        ticket = sight.ticket
+        pause(PAUSES_MS[turn])
+        turn += 1
+    }
+}
+
+priv fn pause(ms: u64) {
+    let never: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(ms * 1_000_000)
+    std.sync.WaitFlag.close(move never)
+}

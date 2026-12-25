@@ -1,0 +1,68 @@
+/// What a thread serves, as the app shows and opens it.
+namespace muster.app.tests
+
+fn port(n: i64, program: str) -> muster.wire.Port { muster.wire.Port { port: n, program: program.clone() } }
+
+/// Looking at the ports of thread 3.
+fn at_ports(ports: [muster.wire.Port]) -> muster.app.State {
+    let s: muster.app.State = at_terminal()
+    tell(mut s, .Place(.Ports))
+    hear_word(mut s, .Joined { thread: 3 })
+    hear_down(mut s, .Ports(muster.wire.Ports { ports: ports.to_vec() }))
+    s
+}
+
+fn looks(mut s: muster.app.State) -> u64 { let n: u64 = s.place.orders.count({ o => o is .Say { up: .Look, .. } }); s.place.orders.clear(); n }
+
+test "the page looks for ports when it opens, when the window comes back, and when asked" {
+    let s: muster.app.State = at_ports([])
+    assert s.page == .Ports && s.place.ports_known
+    assert looks(mut s) == 1
+    tell(mut s, .Place(.Look))
+    tell(mut s, .Place(.Look))
+    // One question at a time.
+    assert looks(mut s) == 1
+}
+
+test "a port opens in the browser once, where it was pressed" {
+    let s: muster.app.State = at_ports([port(8000, "python3")])
+    tell(mut s, .Place(.Reach(8000)))
+    assert s.place.orders.any({ o => o is .Serve { thread: 3, port: 8000 } })
+    assert s.wish is .Nothing
+    hear_word(mut s, .Served { thread: 3, port: 8000, here: 51_000, link: "http://127.0.0.1:51000/.muster/open?x" })
+    assert s.wish is .Open { link: "http://127.0.0.1:51000/.muster/open?x", copy: "" }
+    assert s.place.open_at(3, 8000) == 51_000 && s.place.open_at(2, 8000) == 0
+    s.wish = .Nothing
+    hear_word(mut s, .Served { thread: 3, port: 8000, here: 51_000, link: "http://127.0.0.1:51000/.muster/open?y" })
+    assert s.wish is .Nothing && s.place.served.len() == 1
+    tell(mut s, .Place(.Unreach { thread: 3, port: 8000 }))
+    assert s.place.orders.any({ o => o is .Unserve { thread: 3, port: 8000 } })
+    hear_word(mut s, .Unserved { thread: 3, port: 8000, why: "" })
+    assert s.place.served.len() == 0 && s.notice == ""
+}
+
+test "a port that could not be opened says so" {
+    let s: muster.app.State = at_ports([port(8000, "python3")])
+    tell(mut s, .Place(.Reach(8000)))
+    hear_word(mut s, .Unserved { thread: 3, port: 8000, why: "Your Mac could not open a port for this." })
+    assert s.notice == "Your Mac could not open a port for this."
+    assert s.place.opening is .None
+}
+
+test "what is open stays in the list when its program is gone, and in other threads too" {
+    let s: muster.app.State = at_ports([port(8000, "python3")])
+    hear_word(mut s, .Served { thread: 3, port: 5173, here: 5173, link: "" })
+    let rows: Vec<(muster.wire.Port, bool)> = s.place.port_rows()
+    assert rows.len() == 2 && rows[0].1 && rows[1].0.port == 5173 && !rows[1].1
+    tell(mut s, .Open(2))
+    tell(mut s, .Place(.Ports))
+    assert s.place.thread == 2 && s.place.ports.len() == 0
+    assert s.place.served.len() == 1 && s.place.port_rows().len() == 0
+}
+
+test "what is served by a thread that is not on screen cannot say anything here" {
+    let s: muster.app.State = at_ports([port(8000, "python3")])
+    hear_word(mut s, .Said { thread: 2, down: .Ports(muster.wire.Ports { ports: [port(1, "x"), port(2, "y")] }) })
+    hear_word(mut s, .Parted { thread: 2, why: "gone", again: false })
+    assert s.place.ports.len() == 1 && s.place.link == .Up
+}

@@ -1,0 +1,87 @@
+/// Who may come in at a port that is open on this Mac: the browser that Muster sent, and nothing else.
+namespace muster.app.tests
+
+const HERE: str = "GET / HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n"
+
+fn gate() -> muster.app.Gate { muster.app.Gate.new(4000, "topsecret") }
+
+fn judge(mut g: muster.app.Gate, text: str) -> muster.app.Verdict { g.judge(std.bytes.of_str(text), 1_000) }
+
+/// The status an answer has, `pass` when it goes on, and `wait`.
+fn said(v: muster.app.Verdict) -> str {
+    match v { .Wait => "wait", .Pass { .. } => "pass", .Answer { text } => text[9..12].clone() }
+}
+
+test "a link lets a browser in once, for two minutes, and hands it a cookie that scripts cannot read" {
+    let g: muster.app.Gate = gate()
+    let link: str = g.link("abc", 1_000)
+    assert link == "http://127.0.0.1:4000/.muster/open?abc"
+    let ask: str = "GET /.muster/open?abc HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n\r\n"
+    let .Answer { text } = judge(mut g, ask) else { assert false; return }
+    assert text.starts_with("HTTP/1.1 303")
+    // Nothing stays from whatever had this number before.
+    assert text.contains("Clear-Site-Data: \"cache\", \"storage\"\r\n")
+    assert text.contains("muster-4000=topsecret") && text.contains("HttpOnly") && text.contains("SameSite=Strict")
+    assert said(judge(mut g, ask)) == "403"
+    // Opening it once more does not throw away what its page keeps.
+    let _ = g.link("again", 1_000)
+    let .Answer { text: second } = judge(mut g, "GET /.muster/open?again HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n\r\n") else { assert false; return }
+    assert second.starts_with("HTTP/1.1 303") && !second.contains("Clear-Site-Data")
+    let _ = g.link("late", 1_000)
+    assert said(g.judge(std.bytes.of_str("GET /.muster/open?late HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n\r\n"), 200_000)) == "403"
+    assert said(judge(mut g, "GET /.muster/open? HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n\r\n")) == "403"
+}
+
+test "without the cookie, or with that of another port, nothing goes on" {
+    let g: muster.app.Gate = gate()
+    assert said(judge(mut g, "$HERE\r\n")) == "403"
+    assert said(judge(mut g, "${HERE}Cookie: muster-4000=wrong\r\n\r\n")) == "403"
+    assert said(judge(mut g, "${HERE}Cookie: muster-4001=topsecret\r\n\r\n")) == "403"
+    assert said(judge(mut g, "${HERE}Cookie: muster-4000=topsecret\r\n\r\n")) == "pass"
+}
+
+test "a page of somewhere else is turned away even when the browser sends the cookie along" {
+    let g: muster.app.Gate = gate()
+    let mine: str = "${HERE}Cookie: muster-4000=topsecret\r\n"
+    for bad in ["Origin: https://evil.example", "Origin: http://127.0.0.1:4001", "Origin: null", "Sec-Fetch-Site: cross-site", "Sec-Fetch-Site: same-site", "Origin: http://127.0.0.1:4000\r\nOrigin: https://evil.example"] {
+        assert said(judge(mut g, "$mine$bad\r\n\r\n")) == "403"
+    }
+    assert said(judge(mut g, "${mine}Origin: http://127.0.0.1:4000\r\nSec-Fetch-Site: same-origin\r\n\r\n")) == "pass"
+    // A worker would outlive the page, and see the next one at this number.
+    assert said(judge(mut g, "${mine}Service-Worker: script\r\nSec-Fetch-Site: same-origin\r\n\r\n")) == "403"
+    // A name that somebody points at this Mac is not this address.
+    for host in ["evil.example:4000", "127.0.0.1", "127.0.0.1:4001", "127.0.0.1:4000.evil.example"] {
+        assert said(judge(mut g, "GET / HTTP/1.1\r\nHost: $host\r\nCookie: muster-4000=topsecret\r\n\r\n")) == "403"
+    }
+    assert said(judge(mut g, "GET / HTTP/1.1\r\nCookie: muster-4000=topsecret\r\n\r\n")) == "403"
+}
+
+test "Muster's own cookies never reach what is served, and other cookies do" {
+    let g: muster.app.Gate = gate()
+    let ask: str = "POST /a?b=c HTTP/1.1\r\nHost: 127.0.0.1:4000\r\nCookie: theme=dark; muster-4000=topsecret; muster-4001=other; id=7\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nhello"
+    let .Pass { head, taken, body, upgrade } = judge(mut g, ask) else { assert false; return }
+    assert head.starts_with("POST /a?b=c HTTP/1.1\r\n") && head.ends_with("\r\n\r\n")
+    assert head.contains("cookie: theme=dark; id=7\r\n") && !head.contains("muster-") && !head.contains("topsecret")
+    // One request for each connection, so nothing that follows gets by unread.
+    assert head.contains("connection: close") && !head.contains("keep-alive")
+    assert taken == ask.len() - 5 && body == 5 && !upgrade
+    let .Pass { head: ws, upgrade: up, .. } = judge(mut g, "${HERE}Cookie: muster-4000=topsecret\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n") else { assert false; return }
+    assert up && ws.contains("upgrade: websocket")
+}
+
+test "heads that can be read in two ways, and what is no request, get no further" {
+    let g: muster.app.Gate = gate()
+    let mine: str = "${HERE}Cookie: muster-4000=topsecret\r\n"
+    assert said(judge(mut g, "${mine}Transfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n")) == "411"
+    for bad in ["Content-Length: 4\r\nContent-Length: 40", "Content-Length: +4", "Content-Length: 99999999999999999999999", "Content-Length : 4", "X: a\nContent-Length: 4", " folded: x", "nothing", "X: \u{0}"] {
+        assert said(judge(mut g, "$mine$bad\r\n\r\n")) == "400"
+    }
+    assert said(judge(mut g, "GET http://127.0.0.1:4000/ HTTP/1.1\r\n\r\n")) == "400"
+    assert said(judge(mut g, "GET / HTTP/2\r\nHost: 127.0.0.1:4000\r\n\r\n")) == "400"
+    // A connection that begins as TLS does.
+    assert said(g.judge([0x16, 0x03, 0x01], 0)) == "400"
+    assert said(g.judge([0xFF, 0xFE, 13, 10, 13, 10], 0)) == "400"
+    assert said(judge(mut g, "GET / HT")) == "wait"
+    assert said(g.judge([], 0)) == "wait"
+    assert said(judge(mut g, "GET / HTTP/1.1\r\nX: ${"a".repeat(40_000)}")) == "431"
+}

@@ -1,0 +1,92 @@
+/// Which ports count as a thread's.
+namespace muster.tests
+
+fn ear(port: i64, ours: bool, six: bool) -> muster.Ear { muster.Ear { port, program: "node", six, ours } }
+
+fn numbers(list: [muster.Found]) -> Vec<i64> { [f.port for f in list] }
+
+test "only what works in the folder counts, and never Muster itself" {
+    let ears: Vec<muster.Ear> = [ear(8000, true, false), ear(5432, false, false), ear(4242, true, false), ear(3000, true, true), ear(0, true, false)]
+    assert numbers(muster.choose(ears, 4242)) == [3000i64, 8000]
+    // Another program on the same port could be the one that answers.
+    assert numbers(muster.choose([ear(8000, true, false), ear(8000, false, false)], 1)) == []
+    // One at 127.0.0.1 and somebody else's at ::1 are two different things.
+    assert muster.choose([ear(8000, true, false), ear(8000, false, true)], 1) == [muster.Found { port: 8000, program: "node", six: false }]
+    assert muster.choose([ear(8000, true, true), ear(8000, true, false)], 1) == [muster.Found { port: 8000, program: "node", six: false }]
+}
+
+test "a folder that only begins the same is another one" {
+    assert muster.inside("/w/thread-1", "/w/thread-1") && muster.inside("/w/thread-1/a/b", "/w/thread-1")
+    assert !muster.inside("/w/thread-12", "/w/thread-1") && !muster.inside("/w", "/w/thread-1") && !muster.inside("/", "/") && !muster.inside("/x", "")
+}
+
+test "only what this machine reaches by itself matters" {
+    for host in ["192.168.1.4", "10.0.0.1", "[fe80::1]", "169.254.169.254", ""] { assert muster.way_in(host, false) is .None }
+    assert muster.way_in("*", true) == .Some(true) && muster.way_in("*", false) == .Some(false)
+    assert muster.way_in("127.0.0.1", false) == .Some(false) && muster.way_in("[::1]", true) == .Some(true)
+}
+
+const SOCKETS: str = """
+p10
+cpython3.12
+f3
+tIPv4
+n127.0.0.1:8000
+f4
+tIPv6
+n[::1]:8000
+p20
+cpostgres
+f5
+tIPv4
+n127.0.0.1:5432
+p30
+cnode
+f9
+tIPv6
+n*:5173
+f10
+tIPv4
+n192.168.1.4:9000
+p40
+czsh
+f1
+tIPv4
+n127.0.0.1:7000
+"""
+const FOLDERS: str = """
+p10
+fcwd
+n/w/thread-1
+p20
+fcwd
+n/
+p30
+fcwd
+n/w/thread-1/web app
+p40
+fcwd
+n/w/thread-1
+"""
+
+test "what macOS says about programs and their folders is put together" {
+    let ears: Vec<muster.Ear> = muster.ears_of(muster.read_lsof(SOCKETS), muster.read_lsof(FOLDERS), "/w/thread-1", ["40"])
+    let found: Vec<muster.Found> = muster.choose(ears, 1)
+    assert found == [muster.Found { port: 5173, program: "node", six: true }, muster.Found { port: 8000, program: "python3.12", six: false }]
+    // Nonsense is no port.
+    for odd in ["", "n", "p\nn:\ntIPv4", "x\u{fffd}\np1\nn*:abc\nn:5", "nééé"] { assert muster.ears_of(muster.read_lsof(odd), muster.read_lsof(FOLDERS), "/w/thread-1", []).len() == 0 }
+}
+
+test "what Linux says about sockets is read, and only listening ones" {
+    let text: str = """
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4001 1 0 100 0 0 10 0
+   1: 00000000:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4002 1 0 100 0 0 10 0
+   2: 0100007F:1F40 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 4003 1 0 100 0 0 10 0
+   3: 0401A8C0:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4004 1 0 100 0 0 10 0
+   4: broken
+"""
+    assert muster.read_proc_net(text, false) == [(8000i64, false, "4001"), (5173i64, false, "4002")]
+    let six: str = "   0: 00000000000000000000000001000000:0BB8 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 77 1"
+    assert muster.read_proc_net(six, true) == [(3000i64, true, "77")]
+}

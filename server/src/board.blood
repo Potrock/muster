@@ -1009,6 +1009,7 @@ pub fn mark_topic(member: i64, id: i64, mark: str) needs { sql.Db } fails { sql.
             else if mark == "follow" { sql"follows = 1" }
             else if mark == "unfollow" { sql"follows = 0" }
             else { fail Refused.Missing }
+        if mark == "unread" { hush(tx, member, "topic-${t.id}", tx.scalar<i64>(sql"SELECT attention_event FROM topics WHERE id = ${t.id}")?)? }
         let _ = tx.exec(sql"UPDATE topic_readers SET ${q} WHERE topic_id = ${t.id} AND member_id = $member")?
         touch(tx)?
     })?

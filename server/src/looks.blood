@@ -1,0 +1,192 @@
+/// Where requests to look into a thread's folder meet the thread of the server that does the looking.
+///
+/// The server answers one request at a time, so nobody may wait in it for git. A request leaves what
+/// it wants to see at the hatch and goes; [[look_out]] works through them, and the next request takes
+/// the answer away. Answers are only ever in memory, because files can hold secrets.
+namespace muster
+
+/// How long looking may take, how long an answer waits to be fetched, and how many may ask at once.
+const LOOK_FOR_MS: i64 = 20_000
+const KEPT_MS: i64 = 30_000
+const MOST_ASKS: u64 = 40
+
+struct Ask { ticket: i64, member: i64, thread: i64, what: str, path: str, was: str, at_ms: i64 }
+struct Glimpse { ticket: i64, member: i64, thread: i64, sight: muster.wire.Sight, at_ms: i64 }
+
+pub struct Hatch {
+    last: i64 = 0,
+    asks: Vec<Ask> = [],
+    /// The one being worked on.
+    busy: i64 = 0,
+    seen: Vec<Glimpse> = [],
+}
+
+/// Leaves `ask`, or takes the answer to it away. Nothing when too many are waiting.
+priv fn Hatch.visit(mut h: Hatch, move ask: Ask) -> Option<muster.wire.Sight> {
+    h.seen = [s.clone() for s in h.seen if ask.at_ms - s.at_ms < KEPT_MS]
+    if ask.ticket > 0 {
+        let mine: Option<Glimpse> = h.seen.find({ s => s.ticket == ask.ticket && s.member == ask.member && s.thread == ask.thread })
+        if mine is .Some(s) {
+            h.seen = [x.clone() for x in h.seen if x.ticket != ask.ticket]
+            return .Some(s.sight)
+        }
+        if h.busy == ask.ticket || h.asks.any({ a => a.ticket == ask.ticket && a.member == ask.member }) { return .Some(muster.wire.Sight { ticket: ask.ticket }) }
+    }
+    if h.asks.len() >= MOST_ASKS { return .None }
+    h.last += 1
+    h.asks.push(Ask { ticket: h.last, ..ask })
+    .Some(muster.wire.Sight { ticket: h.last })
+}
+
+priv fn Hatch.take(mut h: Hatch) -> Option<Ask> {
+    let ask: Ask = h.asks.remove(0) catch { NotFound => return .None }
+    h.busy = ask.ticket
+    .Some(ask)
+}
+
+/// Does what one request asked for.
+pub fn see(l: Lookout, thread: i64, what: str, path: str, was: str) -> muster.wire.Sight
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error }
+{
+    let until: i64 = now_ms() + LOOK_FOR_MS
+    let project: str = project_folder(thread_by_id(thread)?.project_id)?
+    try {
+        match what {
+            w if w == "changes" => {
+                let at: i64 = last_event(thread)?
+                let found: muster.wire.Changes = changes_of(l, thread, project, "look", until)?
+                keep_tally(thread, at, found.tally)?
+                muster.wire.Sight { ready: true, changes: [found] }
+            },
+            w if w == "diff" => muster.wire.Sight { ready: true, diffs: [diff_of(l, thread, project, path, was, until)?] },
+            w if w == "folder" => muster.wire.Sight { ready: true, folders: [folder_of(l, thread, project, path, until)?] },
+            _ => muster.wire.Sight { ready: true, sheets: [sheet_of(l, thread, project, path, until)?] },
+        }
+    } catch { Unseen.Unseen { why } => muster.wire.Sight { ready: true, why }, _ => ? }
+}
+
+/// Answers the next request, if there is one.
+pub fn look_once(l: Lookout, hatch: std.sync.Shared<std.sync.Mutex<Hatch>>) -> bool
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    let .Some(ask) = std.sync.Shared.with_mutex<Hatch, Option<Ask>>(hatch, |mut h: Hatch| -> Option<Ask> { h.take() }) else { return false }
+    let sight: muster.wire.Sight = see(l, ask.thread, ask.what, ask.path, ask.was) catch {
+        // Which thread, but not which file: names say a lot too.
+        e => { log_event("error", "could not look into a folder", [("thread", "${ask.thread}"), ("error", "$e")]); muster.wire.Sight { ready: true, why: "Muster could not look into this folder. Try again in a moment." } },
+    }
+    std.sync.Shared.with_mutex<Hatch, ()>(hatch, |mut h: Hatch| {
+        h.busy = 0
+        h.seen.push(Glimpse { ticket: ask.ticket, member: ask.member, thread: ask.thread, sight: sight.clone(), at_ms: now_ms() })
+    })
+    true
+}
+
+/// The answers to [[muster.wire.Looks]].
+pub layer Looker(hatch: std.sync.Shared<std.sync.Mutex<Hatch>>): muster.wire.Looks needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    fn look(thread: i64, what: str, pass: str, path: str, was: str, ticket: i64) -> muster.wire.Sight fails { http.Answered } {
+        if !["changes", "diff", "folder", "file"].any({ w => w == what }) { fail missing() }
+        let me: Member = reader(pass)?
+        // The same rule as for the thread itself, every time.
+        let _ = try { thread_for(.Member { id: me.id }, thread)? } catch {
+            Refused.SignedOut | Refused.Missing | Refused.TooLate | Refused.Invalid { .. } => fail missing(),
+            e => fail trouble("look", "$e"),
+        }
+        let ask: Ask = Ask { ticket, member: me.id, thread, what: what.clone(), path: path.clone(), was: was.clone(), at_ms: now_ms() }
+        std.sync.Shared.with_mutex<Hatch, Option<muster.wire.Sight>>(hatch, |mut h: Hatch| -> Option<muster.wire.Sight> { h.visit(ask.clone()) })
+            ?? fail no(503, "Many people are looking at files right now. Try again in a moment.")
+    }
+}
+
+/// Answers what is under `/v1/looks`, and leaves everything else to the app it wraps.
+pub layer WithLooks(hatch: std.sync.Shared<std.sync.Mutex<Hatch>>): http.App needs { http.App, sql.Db, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if !(std.bytes.to_str(req.path()) ?? "").starts_with("/v1/looks/") { return http.App.handle(mut req) }
+        provide { Looker(hatch), muster.wire.Looks.App } {
+            let router: http.Router = http.compile_app() catch { _ => return http.Response.status(500) }
+            http.dispatch(router, mut req)
+        }
+    }
+}
+
+// ---- how much has changed ----
+
+@derive(sql.Row, Eq, Show)
+struct Count { files: i64, added: i64, removed: i64 }
+
+/// What the thread itself says about its changes. It is counted beforehand, since this is asked for with every
+/// change on screen.
+priv fn tally_of(thread: i64) -> muster.wire.Tally needs { sql.Db } fails { sql.Error } {
+    let c: Count = sql"SELECT files, added, removed FROM trails WHERE thread_id = $thread".query_opt<Count>()? ?? Count { files: 0, added: 0, removed: 0 }
+    let worked: bool = sql"SELECT count(*) FROM turns WHERE thread_id = $thread AND started_ms > 0".scalar<i64>()? > 0
+    muster.wire.Tally { files: c.files, added: c.added, removed: c.removed, open: worked }
+}
+
+priv fn last_event(thread: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(max(id), 0) FROM events WHERE thread_id = $thread".scalar<i64>()?
+}
+
+/// Writes down what was counted when `at` was the thread's last event. Open pages only hear of it when
+/// it is different.
+priv fn keep_tally(thread: i64, at: i64, t: muster.wire.Tally) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO trails(thread_id) VALUES($thread)")?
+        let changed: bool = tx.exec(sql"UPDATE trails SET files = ${t.files}, added = ${t.added}, removed = ${t.removed} WHERE thread_id = $thread AND (files != ${t.files} OR added != ${t.added} OR removed != ${t.removed})")? > 0
+        let _ = tx.exec(sql"UPDATE trails SET counted = max(counted, $at) WHERE thread_id = $thread")?
+        if changed { touch(tx)? }
+    })?
+}
+
+@derive(sql.Row, Eq, Show)
+struct Stale { id: i64, folder: str, last: i64 }
+
+/// Counts again wherever something happened since the last time. Every step of an agent is an event, so
+/// this follows it at work too. Returns how many threads it looked at.
+pub fn count_changes(l: Lookout) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+    let due: Vec<Stale> = sql.query_as<Stale>(
+        "SELECT t.id AS id, p.folder AS folder, (SELECT max(e.id) FROM events e WHERE e.thread_id = t.id) AS last FROM threads t JOIN projects p ON p.id = t.project_id LEFT JOIN trails r ON r.thread_id = t.id WHERE p.folder != '' AND (SELECT max(e.id) FROM events e WHERE e.thread_id = t.id) > coalesce(r.counted, 0) AND EXISTS (SELECT 1 FROM turns u WHERE u.thread_id = t.id AND u.started_ms > 0) ORDER BY t.updated_ms DESC LIMIT 5",
+        [],
+    )?
+    for d in due {
+        // What cannot be counted has no changes to show, and is not tried again before something happens.
+        let t: muster.wire.Tally = try { changes_of(l, d.id, d.folder, "count", now_ms() + LOOK_FOR_MS)?.tally } catch { Unseen.Unseen { .. } => muster.wire.Tally {}, _ => ? }
+        keep_tally(d.id, d.last, t)?
+    }
+    due.len()
+}
+
+/// Looks into folders for whoever asks, until the process ends.
+pub fn look_out(data: str, l: Lookout, hatch: std.sync.Shared<std.sync.Mutex<Hatch>>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        try {
+            provide { sql.sqlite.Open("$data/muster.db", .{}) } {
+                settle_disk()?
+                loop {
+                    if std.tasks.scope_cancelled() { return }
+                    if !look_once(l, hatch) { std.sys.Clock.sleep(std.time.millis(20)) }
+                }
+            }
+        } catch { _ => std.sys.Clock.sleep(std.time.millis(200)) }
+    }
+}
+
+/// Keeps the numbers up to date until the process ends.
+pub fn keep_count(data: str, l: Lookout) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        let began: i64 = now_ms()
+        try {
+            provide { sql.sqlite.Open("$data/muster.db", .{}) } {
+                settle_disk()?
+                loop {
+                    if std.tasks.scope_cancelled() { return }
+                    began = now_ms()
+                    let _ = count_changes(l)?
+                    // A large repository gets proportionally longer rests.
+                    std.sys.Clock.sleep(std.time.millis(1_500 + 4 * (now_ms() - began)))
+                }
+            }
+        } catch { _ => std.sys.Clock.sleep(std.time.millis(1_000)) }
+    }
+}

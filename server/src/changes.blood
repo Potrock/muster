@@ -1,0 +1,503 @@
+/// What changed in a thread's folder since its work began.
+///
+/// Agents can write everything in that folder and in the repository behind it, and git does what a
+/// repository's configuration says: it starts hooks, monitors, filters, and programs of its own to
+/// compare files with. So git never runs inside either of them here, except to look up names of commits.
+/// It runs in a room of its own, an empty repository that belongs to Muster and only borrows the
+/// project's objects. The room has its own index too, so an agent at work never notices.
+namespace muster
+
+/// The most files a list names, and the most changed lines one page of a diff has.
+const MOST_FILES: u64 = 1_000
+const MOST_LINES: u64 = 6_000
+const MOST_DIFF: u64 = 600_000
+/// No line is shown further than this. Generated files have some of a megabyte.
+const LONG_LINE: u64 = 2_000
+/// What git calls a folder with nothing in it, for repositories with short and with long names.
+const EMPTY_40: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+const EMPTY_64: str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+
+/// Where to look, and what git may know of this machine.
+pub struct Lookout {
+    /// The folder that holds each thread's own.
+    pub work: str,
+    /// Where the rooms are.
+    pub rooms: str,
+    /// The environment agents get. Git is only told the few names in [[GIT_KNOWS]].
+    pub env: Vec<str>,
+    /// Whether agents work in sandboxes.
+    pub away: bool = false,
+}
+
+const GIT_KNOWS: [str; 5] = ["PATH=", "HOME=", "XDG_CONFIG_HOME=", "TMPDIR=", "DEVELOPER_DIR="]
+
+pub fn Lookout.of(o: Office, rooms: str) -> Lookout {
+    Lookout { work: o.work.clone(), rooms: rooms.clone(), env: o.env.clone(), away: o.sandboxes is .Some(_) }
+}
+
+/// Nothing to see, and the sentence that says so.
+@derive(Eq, Show)
+pub enum Unseen { Unseen { why: str } }
+
+priv fn unseen(why: str) -> Unseen { Unseen.Unseen { why: why.clone() } }
+
+/// What git printed. `cut` when that was not all of it.
+struct Said { ok: bool, out: Vec<u8>, cut: bool }
+
+fn Said.text(s: Said) -> str { std.sys.decode_utf8_lossy(s.out).trim().clone() }
+
+/// Runs git with exactly these arguments, for at most until `until_ms`.
+fn Lookout.git(l: Lookout, folder: str, args: [str], more: [str], most: u64, until_ms: i64) -> Said
+    needs { std.sys.Process, std.sys.Clock } fails { Unseen }
+{
+    let cmd: std.sys.Command = std.sys.command("git")
+    for a in ["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false"] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    let env: Vec<str> = [e.clone() for e in l.env if GIT_KNOWS.any({ k => e.starts_with(k) })]
+    // Nothing may ask for a password, or fetch what is missing.
+    for e in ["LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=none", "GIT_ATTR_NOSYSTEM=1", "GIT_LITERAL_PATHSPECS=1"] { env.push(e.clone()) }
+    for e in more { env.push(e.clone()) }
+    cmd.env = .Some(env)
+    std.sys.in_dir(mut cmd, folder)
+    let left: i64 = until_ms - now_ms()
+    if left <= 0 { fail unseen("There is too much in this folder to compare it in time.") }
+    std.sys.timeout(mut cmd, left.to_u64() * 1_000_000)
+    let done: std.sys.BytesOutput = std.sys.run_bytes(cmd, most) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { fail unseen("There is too much in this folder to compare it in time.") }
+            fail unseen("Muster could not run git: $kind.")
+        },
+    }
+    if done.timed_out { fail unseen("There is too much in this folder to compare it in time.") }
+    Said { ok: done.truncated || done.status is .Code { code: 0 }, out: done.stdout.clone(), cut: done.truncated }
+}
+
+/// Asks the project's repository for a name or a setting. None of the questions asked here makes git
+/// start another program.
+fn Lookout.ask(l: Lookout, project: str, args: [str], until_ms: i64) -> Option<str> needs { std.sys.Process, std.sys.Clock } fails { Unseen } {
+    let said: Said = l.git(project, args, ["GIT_OPTIONAL_LOCKS=0"], 1_000_000, until_ms)?
+    if said.ok && !said.cut { .Some(said.text()) } else { .None }
+}
+
+/// The commit a name stands for.
+fn Lookout.commit(l: Lookout, project: str, name: str, until_ms: i64) -> str needs { std.sys.Process, std.sys.Clock } fails { Unseen } {
+    let found: str = l.ask(project, ["rev-parse", "-q", "--verify", "--end-of-options", "$name^{commit}"], until_ms)? ?? ""
+    if is_commit(found) { found } else { "" }
+}
+
+/// Where two lines of work parted, or empty.
+fn Lookout.fork_of(l: Lookout, project: str, one: str, other: str, until_ms: i64) -> str needs { std.sys.Process, std.sys.Clock } fails { Unseen } {
+    if one.len() == 0 || other.len() == 0 { return "" }
+    let found: str = l.ask(project, ["merge-base", one.clone(), other.clone()], until_ms)? ?? ""
+    if is_commit(found) { found } else { "" }
+}
+
+// ---- where a thread's files are ----
+
+/// The files of a thread, as far as they are on this machine.
+@derive(Eq, Show)
+enum Ground {
+    /// A working copy of the project, with the commit and the branch that are checked out.
+    Copy { folder: str, tip: str, branch: str },
+    /// Files that belong to no repository.
+    Plain { folder: str, note: str },
+    /// Only commits: the folder is gone, or it is in a sandbox.
+    Commits { tip: str, branch: str, note: str },
+}
+
+const NO_REPOSITORY: str = "This project has no repository, so there is nothing to compare the files with."
+const IN_SANDBOX: str = "The files are in this thread's sandbox. Here is what has come back from it: the commits made there."
+const FOLDER_GONE: str = "This thread's folder is gone from the server. Here is what was committed on its branch."
+
+/// The thread's own folder with every link on the way to it resolved, if it is a folder.
+fn Lookout.folder(l: Lookout, thread: i64) -> Option<str> needs { std.sys.Fs } {
+    let work: str = std.sys.Fs.resolve(l.work) catch { _ => return .None }
+    let folder: str = "$work/thread-$thread"
+    let there: std.sys.Stat = std.sys.Fs.stat(folder) catch { _ => return .None }
+    if there.kind is .Dir { .Some(folder) } else { .None }
+}
+
+/// The commit and branch checked out in `folder`, as the project's repository has it. The folder's own
+/// `.git` could say anything.
+fn Lookout.checked_out(l: Lookout, project: str, folder: str, until_ms: i64) -> Option<(str, str)>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Unseen }
+{
+    let list: str = l.ask(project, ["worktree", "list", "--porcelain", "-z"], until_ms)? ?? ""
+    for one in list.split("\0\0") {
+        let (at, tip, branch): (str, str, str) = ("", "", "")
+        for line in one.split("\0") {
+            if line.starts_with("worktree ") { at = line[9..].clone() }
+            else if line.starts_with("HEAD ") { tip = line[5..].trim().clone() }
+            else if line.starts_with("branch refs/heads/") { branch = line[18..].trim().clone() }
+        }
+        if at.len() == 0 { continue }
+        let real: str = std.sys.Fs.resolve(at) catch { _ => continue }
+        // All zeros: nothing has been committed yet.
+        if real == folder { return .Some((if is_commit(tip) && tip.replace("0", "").len() > 0 { tip } else { "" }, branch)) }
+    }
+    .None
+}
+
+/// Finds the thread's files. This never wakes a sandbox.
+fn Lookout.ground(l: Lookout, thread: i64, project: str, until_ms: i64) -> Ground
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error, Unseen }
+{
+    let slept: bool = sql"SELECT count(*) FROM sandboxes WHERE thread_id = $thread".scalar<i64>()? > 0
+    let away: bool = l.away && slept
+    if !away {
+        if l.folder(thread) is .Some(folder) {
+            if project.len() == 0 { return .Plain { folder, note: NO_REPOSITORY.clone() } }
+            if l.checked_out(project, folder, until_ms)? is .Some((tip, branch)) { return .Copy { folder, tip, branch } }
+            return .Plain { folder, note: "This folder is not a working copy of the project's repository, so there is nothing to compare the files with." }
+        }
+    }
+    if project.len() > 0 {
+        let branch: str = branch_of(thread)
+        let ours: str = l.commit(project, "refs/heads/$branch", until_ms)?
+        let kept: str = l.commit(project, "refs/sandbox/thread-$thread", until_ms)?
+        // What came back is on the branch too, unless somebody was working there.
+        let tip: str = if ours.len() == 0 || kept.len() > 0 && l.fork_of(project, ours, kept, until_ms)? != kept { kept.clone() } else { ours.clone() }
+        if tip.len() > 0 { return .Commits { tip: tip.clone(), branch: if tip == ours { branch } else { "" }, note: if slept { IN_SANDBOX.clone() } else { FOLDER_GONE.clone() } } }
+    }
+    if slept && project.len() == 0 { fail unseen("The files are in this thread's sandbox. Its project has no repository that commits could come back to.") }
+    if slept { fail unseen("The files are in this thread's sandbox, and no commit has come back from it yet.") }
+    if sql"SELECT count(*) FROM turns WHERE thread_id = $thread AND started_ms > 0".scalar<i64>()? > 0 { fail unseen("This thread's folder is gone from the server.") }
+    fail unseen("There are no files yet. They come when an agent starts on this thread.")
+}
+
+// ---- where its work began ----
+
+/// Remembers where a thread's work begins, the first time an agent starts on it. Later on the
+/// project moves, and this could only be guessed.
+pub fn begin_trail(l: Lookout, thread: i64, project: str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+    if project.len() == 0 || sql"SELECT count(*) FROM trails WHERE thread_id = $thread AND base != ''".scalar<i64>()? > 0 { return }
+    let until: i64 = now_ms() + 10_000
+    let base: str = try {
+        let tip: str = if l.away { sql"SELECT base FROM sandboxes WHERE thread_id = $thread".scalar_opt<str>()? ?? "" }
+            else if l.folder(thread) is .Some(folder) { (l.checked_out(project, folder, until)? ?? ("", "")).0 }
+            else { "" }
+        let parted: str = l.fork_of(project, tip, l.commit(project, "HEAD", until)?, until)?
+        if parted.len() > 0 { parted } else { tip }
+    } catch { Unseen.Unseen { .. } => return, _ => ? }
+    if !is_commit(base) { return }
+    let _ = sql"INSERT INTO trails(thread_id, base) VALUES($thread, $base) ON CONFLICT(thread_id) DO UPDATE SET base = excluded.base WHERE trails.base = ''".exec()?
+}
+
+/// The commit to compare `tip` with: where the work began or, when the project's own work was taken in
+/// since, up to where it was.
+fn Lookout.base(l: Lookout, thread: i64, project: str, tip: str, until_ms: i64) -> str
+    needs { sql.Db, std.sys.Process, std.sys.Clock } fails { sql.Error, Unseen }
+{
+    let began: str = l.commit(project, sql"SELECT base FROM trails WHERE thread_id = $thread".scalar_opt<str>()? ?? "HEAD", until_ms)?
+    if tip.len() == 0 { return if began.len() == 64 { EMPTY_64.clone() } else { EMPTY_40.clone() } }
+    let parted: str = l.fork_of(project, tip, l.commit(project, "HEAD", until_ms)?, until_ms)?
+    if began.len() == 0 { return if parted.len() > 0 { parted } else { tip } }
+    // Merging the thread's work into the project does not make that work disappear.
+    if parted.len() == 0 || parted == tip { return began }
+    if l.fork_of(project, began, parted, until_ms)? == began || l.fork_of(project, began, tip, until_ms)? != began { parted } else { began }
+}
+
+// ---- the room ----
+
+/// A repository of Muster's own, looking at `folder` with the project's objects.
+struct Room { lookout: Lookout, at: str, folder: str, env: Vec<str>, settings: Vec<str>, until: i64 }
+
+/// How the project's repository writes files, which decides whether two of them are the same. These
+/// can only be single words.
+const HABITS: str = "^core\\.(autocrlf|eol|ignorecase|precomposeunicode|filemode|symlinks)$$"
+
+/// `who` keeps two looks at the same thread apart, since each needs an index to itself.
+fn Lookout.room(l: Lookout, thread: i64, who: str, project: str, folder: str, long_names: bool, until_ms: i64) -> Room
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Unseen }
+{
+    let at: str = "${l.rooms}/thread-$thread-$who"
+    let shared: str = l.ask(project, ["rev-parse", "--path-format=absolute", "--git-common-dir"], until_ms)? ?? ""
+    if !shared.starts_with("/") || shared.contains("\n") { fail unseen("Muster could not read the project's repository.") }
+    let settings: Vec<str> = ["core.bigFileThreshold=8m", "core.quotePath=false", "diff.suppressBlankEmpty=false"]
+    for line in (l.ask(project, ["config", "--get-regexp", HABITS.clone()], until_ms)? ?? "").lines() {
+        let pair = line.split_once(" ") catch { _ => continue }
+        let value: str = pair.after.trim()
+        if value.len() > 0 && value.len() < 12 && tame_word(value) { settings.push("${pair.before}=$value") }
+    }
+    let ignored: str = l.ask(project, ["config", "--type=path", "--get", "core.excludesFile"], until_ms)? ?? ""
+    if ignored.starts_with("/") && !ignored.contains("\n") { settings.push("core.excludesFile=$ignored") }
+    try {
+        make_profile(l.rooms)?
+        for d in ["refs", "objects/info", "info", "empty"] { std.sys.Fs.make_dir_all("$at/$d")? }
+        std.sys.write_text("$at/HEAD", "ref: refs/heads/none\n")?
+        std.sys.write_text("$at/config", if long_names { "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectFormat = sha256\n" } else { "[core]\n\trepositoryformatversion = 0\n" })?
+        std.sys.write_text("$at/objects/info/alternates", "$shared/objects\n")?
+        let rules: Vec<u8> = std.sys.Fs.read("$shared/info/exclude") catch { _ => [] }
+        std.sys.Fs.write("$at/info/exclude", rules)?
+        // Left behind when git was stopped for taking too long. Nobody else uses this room.
+        if std.sys.Fs.exists("$at/index.lock")? { std.sys.Fs.remove("$at/index.lock")? }
+    } catch { std.sys.IoError { kind, .. } => fail unseen("Muster has no room to compare files in: $kind.") }
+    let place: str = if folder.len() > 0 { folder.clone() } else { "$at/empty" }
+    let env: Vec<str> = ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_DIR=$at", "GIT_WORK_TREE=$place", "GIT_INDEX_FILE=$at/index"]
+    Room { lookout: l.clone(), at, folder: place, env, settings, until: until_ms }
+}
+
+priv fn tame_word(s: str) -> bool {
+    for i in 0..s.len() { let b: u8 = s.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9') { return false } }
+    true
+}
+
+fn Room.git(r: Room, args: [str], most: u64) -> Said needs { std.sys.Process, std.sys.Clock } fails { Unseen } {
+    let all: Vec<str> = []
+    for s in r.settings { all.push("-c"); all.push(s.clone()) }
+    for a in args { all.push(a.clone()) }
+    r.lookout.git(r.folder, all, r.env, most, r.until)?
+}
+
+/// Tells the room's index what is committed, and which files are new. `paths` narrows the search.
+fn Room.settle(r: Room, tip: str, paths: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Unseen } {
+    let from: str = if tip.len() > 0 { tip.clone() } else { "--empty" }
+    if tip.len() == 0 || !r.git(["read-tree", "-m", from.clone()], 1_000)?.ok {
+        std.sys.Fs.remove("${r.at}/index") ?? ()
+        if !r.git(["read-tree", from], 1_000)?.ok { fail unseen("Muster could not read the commit this thread is at.") }
+    }
+    let add: Vec<str> = ["add", "--intent-to-add", "--ignore-errors", "--"]
+    for p in paths { add.push(p.clone()) }
+    // One file that cannot be read does not hide the others, and one that was deleted is no news here.
+    let _ = r.git(add, 1_000)?
+}
+
+const COMPARE: [str; 7] = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=all", "--find-renames", "-l400"]
+
+// ---- the list ----
+
+/// `count` numbers as git prints them, with `-` for a file without lines.
+priv fn lines_in(s: str) -> i64 { std.text.parse_i64(s) catch { _ => 0 } }
+
+/// Reads what `git diff --raw --numstat -z` printed. The second of each pair is the name of the file's
+/// earlier content.
+fn read_changes(bytes: [u8]) -> Vec<(muster.wire.Changed, str)> {
+    let words: Vec<str> = std.sys.decode_utf8_lossy(bytes.to_vec()).split("\0")
+    let out: Vec<(muster.wire.Changed, str)> = []
+    let place: Map<str, u64> = Map.new()
+    loop (i: u64 = 0) {
+        if i >= words.len() { break }
+        let w: str = words[i]
+        if w.starts_with(":") {
+            let parts: Vec<str> = w.split(" ")
+            if parts.len() < 5 { break }
+            let moved: bool = parts[4].starts_with("R") || parts[4].starts_with("C")
+            let last: u64 = if moved { i + 2 } else { i + 1 }
+            if last >= words.len() { break }
+            let kind: str = if parts[4].starts_with("A") { "new" } else if parts[4].starts_with("D") { "gone" } else if moved { "moved" } else { "changed" }
+            place.insert(words[last].clone(), out.len())
+            out.push((muster.wire.Changed { path: words[last].clone(), was: if moved { words[i + 1].clone() } else { "" }, kind }, parts[2].clone()))
+            continue(last + 1)
+        }
+        let parts: Vec<str> = w.split("\t")
+        if parts.len() < 3 { continue(i + 1) }
+        let moved: bool = parts.len() == 3 && parts[2].len() == 0
+        let last: u64 = if moved { i + 2 } else { i }
+        if last >= words.len() { break }
+        let name: str = if moved { words[last].clone() } else { std.text.join(parts.slice(2, parts.len()), "\t") }
+        if place.lookup(name) is .Some(at) {
+            out[at].0.added = lines_in(parts[0])
+            out[at].0.removed = lines_in(parts[1])
+            out[at].0.binary = parts[0] == "-"
+        }
+        continue(last + 1)
+    }
+    out
+}
+
+/// The files that differ between `base` and the folder or, with a `tip`, that commit.
+fn Room.changed(r: Room, base: str, tip: str) -> (Vec<muster.wire.Changed>, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Unseen } {
+    let args: Vec<str> = COMPARE.to_vec()
+    for a in ["--raw", "--numstat", "-z", "--no-abbrev", base.clone()] { args.push(a.clone()) }
+    if tip.len() > 0 { args.push(tip.clone()) }
+    args.push("--")
+    let said: Said = r.git(args, 4_000_000)?
+    if !said.ok { fail unseen("Muster could not compare the files with where this thread began.") }
+    let found: Vec<(muster.wire.Changed, str)> = read_changes(said.out)
+    if tip.len() == 0 { r.settle_large(mut found)? }
+    ([c.0.clone() for c in found], said.cut)
+}
+
+/// Git LFS keeps large files elsewhere and commits a note about each instead. Without its filter, which
+/// does not run here, every one of them looks changed. The note says what the file should be.
+fn Room.settle_large(r: Room, mut found: Vec<(muster.wire.Changed, str)>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Unseen } {
+    let args: Vec<str> = ["check-attr", "-z", "filter", "--"]
+    for (c, _) in found { if c.kind == "changed" && args.len() < 300 { args.push(c.path.clone()) } }
+    if args.len() == 4 { return }
+    let words: Vec<str> = std.sys.decode_utf8_lossy(r.git(args, 1_000_000)?.out).split("\0")
+    let large: Set<str> = Set.new()
+    loop (i: u64 = 0) {
+        if i + 2 >= words.len() { break }
+        if words[i + 2] == "lfs" { let _ = large.insert(words[i].clone()) }
+        continue(i + 3)
+    }
+    if large.len() == 0 { return }
+    let kept: Vec<(muster.wire.Changed, str)> = []
+    for (c, before) in found {
+        if !large.contains(c.path) { kept.push((c.clone(), before.clone())); continue }
+        let note: str = r.git(["cat-file", "blob", before.clone()], 1_000)?.text()
+        if note.starts_with("version https://git-lfs") {
+            if note.contains("oid sha256:${file_sum("${r.folder}/${c.path}")}") { continue }
+            kept.push((muster.wire.Changed { added: 0, removed: 0, binary: true, ..c.clone() }, before.clone()))
+        } else { kept.push((c.clone(), before.clone())) }
+    }
+    found = kept
+}
+
+/// The SHA-256 of a file that is not a link, or `-`.
+priv fn file_sum(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer { std.sys.Fs.close(move fd) ?? () }
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) || st.len > 1_073_741_824 { return "-" }
+        let sum: std.crypto.Sha256 = std.crypto.Sha256.new()
+        let at: u64 = 0
+        loop {
+            let part: std.bytes.Bytes = std.bytes.Bytes.new()
+            let n: u64 = std.sys.Fs.read_at(fd, at, 1_048_576, mut part)?
+            if n == 0 { break }
+            sum.update(part.view_of())
+            at += n
+        }
+        std.enc.hex_str(sum.finish())
+    } catch { std.sys.IoError { .. } => "-" }
+}
+
+/// Adds the files up, and leaves out of the list what would make it too long.
+priv fn listed(all: Vec<muster.wire.Changed>, cut: bool, branch: str, note: str) -> muster.wire.Changes {
+    let tally: muster.wire.Tally = muster.wire.Tally { files: all.len().to_i64(), open: true }
+    for c in all { tally.added += c.added; tally.removed += c.removed }
+    let notes: Vec<str> = if note.len() > 0 { [note.clone()] } else { [] }
+    if cut { notes.push("So much has changed that this is only a part of it.") }
+    else if all.len() > MOST_FILES { notes.push("These are the first $MOST_FILES files of ${all.len()}.") }
+    muster.wire.Changes { branch: branch.clone(), note: std.text.join(notes, " "), files: all.slice(0, std.num.min(all.len(), MOST_FILES)), tally }
+}
+
+/// Everything that is different in a thread's folder.
+pub fn changes_of(l: Lookout, thread: i64, project: str, who: str, until_ms: i64) -> muster.wire.Changes
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error, Unseen }
+{
+    match l.ground(thread, project, until_ms)? {
+        .Plain { note, .. } => muster.wire.Changes { note, compared: false, tally: muster.wire.Tally { open: true } },
+        .Copy { folder, tip, branch } => {
+            let base: str = l.base(thread, project, tip, until_ms)?
+            let r: Room = l.room(thread, who, project, folder, base.len() == 64, until_ms)?
+            r.settle(tip, ["."])?
+            let (all, cut): (Vec<muster.wire.Changed>, bool) = r.changed(base, "")?
+            listed(all, cut, branch, if branch.len() == 0 { "No branch is checked out in this folder." } else { "" })
+        },
+        .Commits { tip, branch, note } => {
+            let base: str = l.base(thread, project, tip, until_ms)?
+            let r: Room = l.room(thread, who, project, "", base.len() == 64, until_ms)?
+            let (all, cut): (Vec<muster.wire.Changed>, bool) = r.changed(base, tip)?
+            listed(all, cut, branch, note)
+        },
+    }
+}
+
+// ---- one file ----
+
+/// A line as it can be shown: without the characters that would move or hide text, since a diff must
+/// not look like something else than it is.
+fn shown_line(s: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    for c in s.chars() {
+        if at >= LONG_LINE { out.push(" … (${s.len()} characters in this line)"); break }
+        if c == 9 { let n: u64 = 4 - at % 4; for _ in 0..n { out.push(" ") }; at += n; continue }
+        if c == 13 { continue }
+        let odd: bool = c < 32 || c >= 127 && c < 160 || c >= 0x200b && c <= 0x200f || c >= 0x202a && c <= 0x202e || c >= 0x2060 && c <= 0x2069 || c == 0xfeff
+        std.text.push_scalar(mut out, if odd { 0xfffd } else { c })
+        at += 1
+    }
+    out
+}
+
+/// Reads the part of a patch that has lines, and says whether it calls the file binary.
+fn read_hunks(text: str, most: u64) -> (Vec<muster.wire.Hunk>, bool) {
+    let out: Vec<muster.wire.Hunk> = []
+    let binary: bool = false
+    let (old, new): (i64, i64) = (0, 0)
+    let count: u64 = 0
+    for line in text.split("\n") {
+        if old <= 0 && new <= 0 && !line.starts_with("\\") {
+            if line.starts_with("@@ -") {
+                let ends: Vec<str> = line.split(" ")
+                if ends.len() < 3 { continue }
+                let (a, b): ((i64, i64), (i64, i64)) = (span(ends[1]), span(ends[2]))
+                old = a.1
+                new = b.1
+                out.push(muster.wire.Hunk { old: a.0, new: b.0, lines: [] })
+            } else if line.starts_with("Binary files ") { binary = true }
+            continue
+        }
+        if out.len() == 0 { continue }
+        if count >= most { break }
+        count += 1
+        let mark: str = if line.len() == 0 { " " } else { line[0..line.floor_char_boundary(1)].clone() }
+        if mark == "\\" { out[out.len() - 1].lines.push("\\No newline at the end"); continue }
+        if mark == "+" { new -= 1 } else if mark == "-" { old -= 1 } else if mark == " " { old -= 1; new -= 1 } else { continue }
+        out[out.len() - 1].lines.push("$mark${shown_line(if line.len() > 0 { line[1..].clone() } else { "" })}")
+    }
+    (out, binary)
+}
+
+/// `-12,5` is five lines from line 12, and `+3` is one.
+priv fn span(s: str) -> (i64, i64) {
+    let parts: Vec<str> = s[1..].clone().split(",")
+    (lines_in(parts[0]), if parts.len() > 1 { lines_in(parts[1]) } else { 1 })
+}
+
+/// How one file differs. The whole file comes along where it is not too long, so that the app can fold
+/// what did not change and open it again.
+pub fn diff_of(l: Lookout, thread: i64, project: str, path: str, was: str, until_ms: i64) -> muster.wire.Diff
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error, Unseen }
+{
+    let paths: Vec<str> = [inner_path(path)?]
+    if was.len() > 0 { paths.push(inner_path(was)?) }
+    // The list still names it: people should know that an agent touched it.
+    if paths.any({ p => is_hidden(p) }) { fail unseen(HIDDEN) }
+    let (folder, tip, note): (str, str, str) = match l.ground(thread, project, until_ms)? {
+        .Plain { note, .. } => fail unseen(note),
+        .Copy { folder, tip, .. } => (folder, tip, ""),
+        .Commits { tip, note, .. } => ("", tip, note),
+    }
+    let base: str = l.base(thread, project, tip, until_ms)?
+    let r: Room = l.room(thread, "look", project, folder, base.len() == 64, until_ms)?
+    if folder.len() > 0 { r.settle(tip, paths)? }
+    // Git takes a folder for everything in it, which would show what is hidden there.
+    let names: Vec<str> = COMPARE.to_vec()
+    for a in ["--name-only", "-z", base.clone()] { names.push(a.clone()) }
+    if folder.len() == 0 { names.push(tip.clone()) }
+    names.push("--")
+    names.append_cloned(paths)
+    let which: Said = r.git(names, 100_000)?
+    if !which.ok { fail unseen("Muster could not compare this file.") }
+    if std.sys.decode_utf8_lossy(which.out).split("\0").any({ n => n.len() > 0 && !paths.contains(n) }) { fail unseen("This is a folder.") }
+    for around in ["-U1000000", "-U3"] {
+        let args: Vec<str> = COMPARE.to_vec()
+        args.push(around.clone())
+        args.push(base.clone())
+        if folder.len() == 0 { args.push(tip.clone()) }
+        args.push("--")
+        args.append_cloned(paths)
+        let said: Said = r.git(args, MOST_DIFF)?
+        if !said.ok { fail unseen("Muster could not compare this file.") }
+        let text: str = std.sys.decode_utf8_lossy(said.out)
+        let (hunks, binary): (Vec<muster.wire.Hunk>, bool) = read_hunks(text, MOST_LINES + 1)
+        let count: u64 = 0
+        for h in hunks { count += h.lines.len() }
+        let long: bool = said.cut || count > MOST_LINES
+        if long && around != "-U3" { continue }
+        let why: str = if binary { "This is not text, or it is too large to compare line by line." }
+            else if long { "This change is too long to show all of it. Here is how it begins." }
+            else if hunks.len() > 0 { "" }
+            else if text.trim().len() == 0 { "This file is the same as when the thread began." }
+            else if text.contains("\nrename from ") { "It was moved, and nothing in it changed." }
+            else if text.contains("\nold mode ") { "Only who may run it changed, not what is in it." }
+            else { "The file is empty." }
+        return muster.wire.Diff { path: path.clone(), note: why, hunks }
+    }
+    fail unseen(note)
+}

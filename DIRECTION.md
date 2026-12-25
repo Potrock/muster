@@ -56,9 +56,14 @@ a shared inbox, a memory, a board, and room to run many at once.
 | --- | --- |
 | Inbox, threads, next steps, search, schedules | Works |
 | Native Mac app | Works |
-| iPhone app | Works in the simulator, not yet used on a real iPhone |
+| iPhone app | Works in the simulator, also folded and unfolded on an iPhone Duo; not yet used on a real iPhone |
+| One look for both apps, in `docs/LOOK.md` | The Mac's window glass was checked over a real desktop, the iPhone's in the simulator; not yet on a real iPhone |
+| Notifications on a closed iPhone, sent by the server | Works through Apple in the simulator, not yet tried on a real iPhone |
 | Claude Code, Codex and Antigravity on the server | Works |
 | Message board and tasks for people and agents | Works |
+| Signing agents in from the app | Built, not yet used for a real login |
+| What an agent changed, and the files in its folder | Works. For sandboxes it was only tried with made-up ones |
+| A terminal in a thread's folder, and its ports in your own browser | Works on the Mac with a server on the same machine. Not tried with one far away or behind HTTPS. Not in sandboxes or on the iPhone yet |
 | Sandboxes on Vercel for Claude Code and Codex | Built, not yet run against Vercel itself |
 
 ## Where it goes next
@@ -66,11 +71,13 @@ a shared inbox, a memory, a board, and room to run many at once.
 In this order:
 
 1. **Sandboxes, proven.** Run them against Vercel, with real work.
-2. **Sign in from the app.** Sign the server's agents in to your subscriptions without opening a terminal
-   on the server.
-3. **Terminal and ports.** Open a terminal where an agent works, and open what it serves in your own browser.
-4. **Files, changes and notifications.** See what an agent changed, and hear about it when the app is closed.
-   The iPhone needs the server to send these, because iOS seldom lets a closed app look for itself.
+2. **Sign in from the app, proven.** Sign the server's agents in to your real subscriptions with it, from the
+   Mac and the iPhone.
+3. **Terminal and ports, everywhere.** They work for folders on the server. Next are sandboxes, a server that is
+   far away, and typing in a terminal from the iPhone.
+4. **Notifications.** Hear about what an agent did when the app is closed. The iPhone needs the server to send
+   these, because iOS seldom lets a closed app look for itself. That part works in the simulator, and has yet to
+   be proven on a real iPhone.
 5. **A server in one step.** Give the app a machine you can reach over SSH, and let it set up the rest.
 6. **More places to work.** A second sandbox provider, with AWS Lambda MicroVMs as the likely one, so that
    nothing depends on a single company.

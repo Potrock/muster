@@ -12,6 +12,24 @@ pub struct Pen {
     pub keyboard: f32,
     pub scale: f32,
     pub live: bool,
+    /// Where its pane begins in the window, and how much of the window is below it.
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub under: f32 = 0.0,
+    /// How far it is from there to the screen's right edge, for what goes all the way across.
+    pub past: f32 = 0.0,
+    /// Whether another page is next to it.
+    pub two: bool = false,
+    /// Whether the bar with the pages floats over its end.
+    pub foot: bool = false,
+    /// Whether iOS lays its glass under what floats here. Without it, that is solid.
+    pub glass: bool = false,
+    /// Whether edges should stand out more.
+    pub sharp: bool = false,
+    /// The middle of the bar at the screen's right edge, when this page's buttons go there, and where it begins.
+    pub edge: f32 = 0.0,
+    pub rail: f32 = 0.0,
+    pub leave: Leave = .Back,
 }
 
 pub const SIDE: f32 = 16.0
@@ -21,10 +39,16 @@ pub const TOUCH: f32 = 44.0
 pub const TABS: f32 = 60.0
 pub const HEAD: f32 = 52.0
 
+/// The longest a line may get before it is hard to read.
+const MOST: f32 = 600.0
+
+/// The same pen for a list that stands beside a page: on what lies behind the paper, as the Mac app's sidebar does.
+pub fn Pen.on_ground(p: Pen) -> Pen { Pen { l: muster.app.Look { panel: p.l.ground.0, ..p.l }, ..p } }
 /// How wide the composer at the bottom is.
-pub fn Pen.dock_w(p: Pen) -> f32 { p.w - 20.0 }
-/// How wide a page's column is.
-pub fn Pen.col(p: Pen) -> f32 { p.w - 2.0 * SIDE }
+pub fn Pen.dock_w(p: Pen) -> f32 { p.col() + (if p.two { 0.0 } else { 12.0 }) }
+/// How wide a page's column is, and how much is left on either side.
+pub fn Pen.col(p: Pen) -> f32 { p.w - 2.0 * p.side() }
+pub fn Pen.side(p: Pen) -> f32 { if p.w - 2.0 * SIDE > MOST { (p.w - MOST) / 2.0 } else { SIDE } }
 /// A type size, larger or smaller when the person asked iOS for that.
 pub fn Pen.z(p: Pen, size: f32) -> f32 { std.f32.round(size * p.scale * 2.0) / 2.0 }
 /// The space under a page that scrolls behind the bar.
@@ -32,12 +56,31 @@ pub fn Pen.under_tabs(p: Pen) -> f32 { p.tabs_up() + TABS + 24.0 }
 /// How far the bar floats above the bottom edge.
 pub fn Pen.tabs_up(p: Pen) -> f32 { if p.bottom > 20.0 { p.bottom - 12.0 } else { 12.0 } }
 
-/// The app's colours. Behind everything is solid, and what floats lets it through.
-pub fn look(dark: bool) -> muster.app.Look {
-    let solid: muster.app.Look = muster.app.Look.of(dark, false)
-    muster.app.Look { glass: true, afloat: muster.app.Look.of(dark, true).afloat.with_alpha(if dark { 0.72 } else { 0.70 }), raised: if dark { ui.Color.from_rgb(0xBFEFF2, 0.045) } else { ui.Color.from_rgb(0xFFFFFF, 0.92) }, ..solid }
+/// The app's colours, all of them solid. Glass is not a colour here: iOS lays its own under what floats, and
+/// [[Pen.afloat]] then leaves that empty. `sharp` is for somebody who asked iOS for more contrast.
+pub fn look(dark: bool, sharp: bool) -> muster.app.Look {
+    let l: muster.app.Look = muster.app.Look.of(dark, false)
+    if !sharp { return l }
+    muster.app.Look { line: l.line.with_alpha(l.line.a * 4.0), rim: l.rim.with_alpha(l.rim.a * 4.0), soft: l.text, faint: l.soft, ..l }
 }
 
+/// Something that floats. On glass it has nothing of its own: a frosted overlay with no fill is what
+/// [[muster_glass]] looks for, and iOS brings the light, the edge and the shadow. Only somebody who asked for
+/// more contrast gets a line around it.
+pub fn Pen.afloat(p: Pen, radius: f32) -> ui.Style {
+    if p.glass { ui.Style { overlay: true, blocks_input: true, frost: 1.0, radius, corners: .Squircle, border_w: if p.sharp { 1.0 } else { 0.0 }, border: .Some(p.l.rim) } } else { ui.Style { blocks_input: true, ..p.l.sheet(radius) } }
+}
+
+/// The fill of something chosen or held down on what floats. iOS mixes what is drawn over glass by its plain
+/// numbers and the library by the light it gives off. Dark ink comes out heavier that way and white lighter,
+/// so on glass both are corrected to look as they do elsewhere.
+pub fn Pen.veil(p: Pen, strength: f32) -> ui.Color {
+    if !p.glass { return p.l.tint(strength) }
+    if !p.l.dark { return p.l.text.with_alpha(1.0 - std.f32.pow(1.0 - strength, 1.0 / 2.2)) }
+    let n: u32 = (strength * 255.0 + 0.5).to_u32()
+    let c: ui.Color = ui.Color.from_rgb((n << 16) | (n << 8) | n, 1.0)
+    ui.Color { r: c.r / strength, g: c.g / strength, b: c.b / strength, a: strength }
+}
 
 /// A paragraph in the column.
 pub fn say(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, text: str, size: f32, color: ui.Color, width: f32) {
@@ -45,13 +88,21 @@ pub fn say(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, text: str, size: f3
     muster.app.plain(mut v, p.l, key, text, z, std.f32.round(z * 1.42), color, width)
 }
 
-/// A card that things sit on.
+/// An icon in the middle of the first line of what is said next to it with [[say]], in the same `size`.
+pub fn sign(mut v: ui.View<muster.app.Msg>, p: Pen, glyph: muster.app.Glyph, size: f32, ink: ui.Color) {
+    v.row("g", ui.Box { w: .Hug, h: muster.app.pt(std.f32.round(p.z(size) * 1.42)), align: .Center }) { mut v => muster.app.icon(mut v, "g", glyph, 17.0, ink) }
+}
+
+/// A card around something to decide or to look after. What is only there to be read or opened has none.
 pub fn card(p: Pen) -> ui.Style {
     ui.Style { bg: .Some(p.l.raised), radius: 20.0, corners: .Squircle, border_w: 1.0, border: .Some(p.l.line), pad: ui.Insets.all(16.0) }
 }
 
-/// The same card, for something that can be pressed.
-pub fn pressable(p: Pen) -> ui.Style { ui.Style { pressed_bg: .Some(p.l.tint(0.08)), ..card(p) } }
+/// Something in a list that can be pressed. The space around it sets it apart.
+pub fn pressable(p: Pen) -> ui.Style { ui.Style { pressed_bg: .Some(p.l.tint(0.08)), radius: 16.0, corners: .Squircle, pad: ui.Insets.all(16.0) } }
+
+/// The same for one of a list, when what it leads to is open next to it.
+pub fn chosen(p: Pen, lit: bool) -> ui.Style { if lit { ui.Style { bg: .Some(p.l.accent_wash), border: .Some(p.l.accent.with_alpha(0.45)), ..pressable(p) } } else { pressable(p) } }
 
 /// A wide button. `width` is what it fills.
 pub fn button(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, label: str, weight: muster.app.Weight, width: f32, move msg: muster.app.Msg) {
@@ -59,8 +110,8 @@ pub fn button(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, label: str, weig
     let base: ui.Style = ui.Style { radius: 15.0, corners: .Squircle }
     let (style, ink): (ui.Style, ui.Color) = match weight {
         .Primary => (ui.Style { bg: .Some(l.accent), pressed_bg: .Some(l.accent.with_alpha(0.75)), ..base }, l.on_accent),
-        .Plain => (ui.Style { bg: .Some(l.raised), border_w: 1.0, border: .Some(l.line), pressed_bg: .Some(l.tint(0.1)), ..base }, l.text),
-        .Quiet => (ui.Style { bg: .Some(l.tint(0.05)), pressed_bg: .Some(l.tint(0.12)), ..base }, l.text),
+        .Plain => (ui.Style { bg: .Some(l.tint(0.09)), pressed_bg: .Some(l.tint(0.16)), ..base }, l.text),
+        .Quiet => (ui.Style { bg: .Some(l.tint(0.06)), pressed_bg: .Some(l.tint(0.12)), ..base }, l.text),
     }
     v.row(key, ui.Box { w: muster.app.pt(width), h: muster.app.pt(p.z(48.0)), align: .Center, justify: .Center, style: v.style(style) }) { mut v =>
         v.on_click(move msg)
@@ -71,11 +122,11 @@ pub fn button(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, label: str, weig
 
 /// A round button with an icon in it. `name` is what VoiceOver says.
 pub fn round(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, name: str, glyph: muster.app.Glyph, on: bool, move msg: muster.app.Msg) {
-    let style: ui.Style = ui.Style { corners: .Circle, bg: if on { .Some(p.l.accent_wash) } else { .None }, pressed_bg: .Some(p.l.tint(0.12)) }
+    let style: ui.Style = ui.Style { corners: .Circle, bg: if on { .Some(p.veil(0.07)) } else { .None }, pressed_bg: .Some(p.veil(0.12)) }
     v.row(key, ui.Box { w: muster.app.pt(TOUCH), h: muster.app.pt(TOUCH), align: .Center, justify: .Center, style: v.style(style) }) { mut v =>
         v.on_click(move msg)
         v.describe(if on { ui.SELECTED } else { 0 }, name)
-        muster.app.icon(mut v, "g", glyph, 21.0, if on { p.l.accent } else { p.l.soft })
+        muster.app.icon(mut v, "g", glyph, 21.0, if on { p.l.text } else { p.l.soft })
     }
 }
 
@@ -103,13 +154,13 @@ pub fn chips(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, list: [Chip], wid
 
 priv fn chip(mut v: ui.View<muster.app.Msg>, p: Pen, c: Chip, font: ui.Font, width: f32) {
     let l: muster.app.Look = p.l
-    let style: ui.Style = ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(if c.on { l.accent.with_alpha(0.55) } else { l.line }), bg: .Some(if c.on { l.accent_wash } else { l.raised }), pressed_bg: .Some(l.tint(0.1)), pad: ui.Insets.xy(14.0, 0.0) }
+    let style: ui.Style = ui.Style { corners: .Capsule, bg: .Some(if c.on { l.accent_wash } else { l.tint(0.07) }), pressed_bg: .Some(l.tint(0.1)), pad: ui.Insets.xy(14.0, 0.0) }
     v.row(c.key, ui.Box { w: .Hug, h: muster.app.pt(p.z(38.0)), align: .Center, gap: 8.0, style: v.style(style) }) { mut v =>
         v.on_click(c.msg.clone())
         v.describe(if c.on { ui.SELECTED } else { 0 }, "")
         if c.glyph is .Some(g) { muster.app.icon(mut v, "g", g, 15.0, if c.on { l.accent } else { l.soft }) }
         if c.project > 0 { muster.app.chip(mut v, l, "p", c.project, 10.0) }
-        muster.app.words(mut v, "t", muster.app.elide(mut v, c.label, font, width - 60.0), p.z(14.5), muster.app.MEDIUM, if c.on { l.accent } else { l.text })
+        muster.app.words(mut v, "t", muster.app.elide(mut v, c.label, font, width - 60.0), p.z(14.5), if c.on { muster.app.MEDIUM } else { muster.app.REGULAR }, if c.on { l.accent } else { l.text })
         if c.dot { muster.app.dot(mut v, "d", 7.0, l.accent) }
     }
 }
@@ -120,7 +171,7 @@ pub fn segments(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, list: [Chip], 
     let each: f32 = (width - 6.0) / list.len().to_f32()
     v.row(key, ui.Box { w: muster.app.pt(width), h: muster.app.pt(p.z(42.0)), align: .Center, style: v.style(ui.Style { bg: .Some(l.tint(0.07)), corners: .Capsule, pad: ui.Insets.all(3.0) }) }) { mut v =>
         for c in list {
-            let style: ui.Style = if c.on { ui.Style { corners: .Capsule, bg: .Some(if l.dark { ui.Color.from_rgb(0xBFEFF2, 0.14) } else { ui.Color.from_rgb(0xFFFFFF, 1.0) }), shadow_blur: 6.0, shadow_dy: 1.0, shadow_alpha: 0.1 } } else { ui.Style { corners: .Capsule, pressed_bg: .Some(l.tint(0.06)) } }
+            let style: ui.Style = if c.on { l.thumb() } else { ui.Style { corners: .Capsule, pressed_bg: .Some(l.tint(0.06)) } }
             v.row(c.key, ui.Box { w: muster.app.pt(each), h: .Fill, align: .Center, justify: .Center, gap: 7.0, style: v.style(style) }) { mut v =>
                 v.on_click(c.msg.clone())
                 v.describe(if c.on { ui.SELECTED } else { 0 }, "")
@@ -133,7 +184,7 @@ pub fn segments(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, list: [Chip], 
 
 /// The name over a group of things.
 pub fn heading(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, name: str) {
-    v.row(key, ui.Box { h: muster.app.pt(p.z(30.0)), align: .End, pad: ui.Insets { left: 4.0, bottom: 4.0 } }) { mut v => muster.app.words(mut v, "t", name, p.z(14.0), muster.app.SEMIBOLD, p.l.soft) }
+    v.row(key, ui.Box { h: muster.app.pt(p.z(30.0)), align: .End, pad: ui.Insets { bottom: 4.0 } }) { mut v => muster.app.words(mut v, "t", name, p.z(14.0), muster.app.MEDIUM, p.l.soft) }
 }
 
 pub fn waiting(mut v: ui.View<muster.app.Msg>, p: Pen) {
@@ -151,7 +202,7 @@ pub const TYPED: f32 = 17.0
 /// A box for one line.
 pub fn entry(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, key: str, field: Field, hint: str, width: f32) {
     let l: muster.app.Look = p.l
-    let style: ui.Style = ui.Style { bg: .Some(l.raised), border_w: 1.0, border: .Some(l.line), radius: 15.0, corners: .Squircle, pad: ui.Insets.xy(15.0, 0.0) }
+    let style: ui.Style = ui.Style { pad: ui.Insets.xy(15.0, 0.0), ..l.quote(15.0) }
     v.row(key, ui.Box { w: muster.app.pt(width), h: muster.app.pt(p.z(50.0)), align: .Center, style: v.style(style) }) { mut v =>
         typed(mut v, p, ph, field, hint, width - 30.0, p.z(26.0))
     }
@@ -161,8 +212,10 @@ pub fn entry(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, key: str, field:
 priv fn typed(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, field: Field, hint: str, width: f32, height: f32) {
     let text: str = ph.text(field)
     v.col(INK, ui.Box { w: muster.app.pt(width), h: muster.app.pt(height), justify: if field == .Composer { .Start } else { .Center } }) { mut v =>
-        if text.len() == 0 && height > p.z(40.0) { say(mut v, p, "hint", hint, TYPED, p.l.faint, width) }
-        else if text.len() == 0 { muster.app.line(mut v, "hint", hint, p.z(TYPED), muster.app.REGULAR, p.l.faint, width) }
+        // What passes under glass takes a little from the words on it.
+        let ink: ui.Color = if p.glass { p.l.soft } else { p.l.faint }
+        if text.len() == 0 && height > p.z(40.0) { say(mut v, p, "hint", hint, TYPED, ink, width) }
+        else if text.len() == 0 { muster.app.line(mut v, "hint", hint, p.z(TYPED), muster.app.REGULAR, ink, width) }
         else if !p.live { say(mut v, p, "t", if field == .Key { "••••••••••••" } else { text }, TYPED, p.l.text, width) }
     }
     // The real field says what it is.
@@ -174,8 +227,8 @@ pub fn composer(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, hint: str, le
     let l: muster.app.Look = p.l
     let s: muster.app.State = ph.s
     let pad: ui.Insets = ui.Insets { left: 16.0, right: 8.0, top: 12.0, bottom: 8.0 }
-    let lit: ui.Color = if s.draft.focused { l.accent.with_alpha(0.5) } else if afloat { l.brink() } else { l.line }
-    let style: ui.StyleId = v.style(if afloat { ui.Style { pad, blocks_input: true, border: .Some(lit), ..l.sheet(25.0) } } else { ui.Style { pad, border: .Some(lit), ..card(p) } })
+    let lit: ui.Color = if s.draft.focused { l.accent.with_alpha(0.42) } else { l.rim }
+    let style: ui.StyleId = v.style(if afloat { if p.glass { ui.Style { pad, ..p.afloat(27.0) } } else { ui.Style { pad, border: .Some(lit), ..p.afloat(27.0) } } } else { ui.Style { pad, border_w: 1.0, border: .Some(lit), bg: .Some(l.raised), radius: 27.0, corners: .Squircle } })
     let tall: f32 = ph.composer_text(p, least, width - 32.0, mut v)
     v.col("composer", ui.Box { w: muster.app.pt(width), gap: 6.0, style }) { mut v =>
         v.on_click(.Focus)
@@ -185,7 +238,7 @@ pub fn composer(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, hint: str, le
             tools(mut v)
             v.space()
             let ready: bool = !s.draft.is_blank()
-            v.row("send", ui.Box { w: muster.app.pt(38.0), h: muster.app.pt(38.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(if ready { l.accent } else { l.tint(0.08) }), pressed_bg: .Some(l.accent.with_alpha(0.75)) }) }) { mut v =>
+            v.row("send", ui.Box { w: muster.app.pt(38.0), h: muster.app.pt(38.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(if ready { l.accent } else { p.veil(0.07) }), pressed_bg: .Some(l.accent.with_alpha(0.75)) }) }) { mut v =>
                 v.on_click(.Send)
                 v.describe(if ready { 0 } else { ui.DISABLED }, verb)
                 muster.app.icon(mut v, "g", .Send, 20.0, if ready { l.on_accent } else { l.faint })
@@ -207,47 +260,113 @@ priv fn Phone.composer_text(ph: Phone, p: Pen, least: f32, width: f32, mut v: ui
 /// A small choice in the composer's row.
 pub fn tool(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, label: str, glyph: muster.app.Glyph, on: bool, move msg: muster.app.Msg) {
     let l: muster.app.Look = p.l
-    v.row(key, ui.Box { w: .Hug, h: muster.app.pt(36.0), align: .Center, gap: 6.0, style: v.style(ui.Style { corners: .Capsule, pad: ui.Insets.xy(10.0, 0.0), bg: if on { .Some(l.tint(0.08)) } else { .None }, pressed_bg: .Some(l.tint(0.12)) }) }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: muster.app.pt(36.0), align: .Center, gap: 6.0, style: v.style(ui.Style { corners: .Capsule, pad: ui.Insets.xy(10.0, 0.0), bg: if on { .Some(p.veil(0.07)) } else { .None }, pressed_bg: .Some(p.veil(0.12)) }) }) { mut v =>
         v.on_click(move msg)
         v.describe(if on { ui.SELECTED } else { 0 }, "")
         muster.app.icon(mut v, "g", glyph, 15.0, if on { l.text } else { l.soft })
-        if label.len() > 0 { muster.app.words(mut v, "t", label, 14.0, muster.app.MEDIUM, if on { l.text } else { l.soft }) }
+        if label.len() > 0 { muster.app.words(mut v, "t", label, 14.0, if on { muster.app.MEDIUM } else { muster.app.REGULAR }, if on { l.text } else { l.soft }) }
     }
 }
 
 // ---- what floats ----
 
-/// The composer at the bottom of a page, over what scrolls there.
-pub fn dock(mut v: ui.View<muster.app.Msg>, p: Pen, body: |mut ui.View<muster.app.Msg>| -> ()) {
-    let up: f32 = if p.keyboard > p.bottom { p.keyboard + 8.0 } else if p.bottom > 0.0 { p.bottom } else { 12.0 }
-    let over: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: false })
-    v.col("dock", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, pad: ui.Insets { bottom: up }, style: over }) { mut v => body(mut v) }
+/// How far a page goes out before it reaches something solid that floats over it.
+pub const FADE: f32 = 26.0
+
+/// What a page goes out in. It belongs to the page, so glass that floats there shows it as well.
+priv fn dusk(p: Pen, down: bool) -> ui.Style { ui.Style { overlay: false, ..p.l.fade(down) } }
+
+/// Takes the page away under something that floats at the bottom, `tall` points high and `up` from the edge.
+/// It is gone before it gets to anything solid. Glass shows the last of it pass beneath its upper edge, and
+/// no more: iOS blurs so little that whole words would stay readable under those on the glass.
+pub fn under(mut v: ui.View<muster.app.Msg>, p: Pen, up: f32, tall: f32) {
+    let deep: f32 = if p.glass { std.f32.round(tall * 0.45) } else { 0.0 }
+    // The buttons at the right edge do not scroll, so nothing goes out under them.
+    v.col("under", ui.Box { w: if p.edge > 0.0 { muster.app.pt(p.w) } else { .Fill }, h: .Fill, justify: .End }) { mut v =>
+        v.rect("fade", ui.Box { w: .Fill, h: muster.app.pt(FADE + deep), style: v.style(dusk(p, true)) })
+        v.rect("floor", ui.Box { w: .Fill, h: muster.app.pt(up + tall - deep), style: v.style(ui.Style { bg: .Some(p.l.panel) }) })
+    }
 }
+
+/// The same at the top, for the first `tall` points of a page.
+pub fn over(mut v: ui.View<muster.app.Msg>, p: Pen, tall: f32, fade: f32) {
+    v.col("over", ui.Box { w: muster.app.pt(p.w + p.past), h: .Fill }) { mut v =>
+        v.rect("cover", ui.Box { w: .Fill, h: muster.app.pt(tall), style: v.style(ui.Style { bg: .Some(p.l.panel) }) })
+        v.rect("fade", ui.Box { w: .Fill, h: muster.app.pt(fade), style: v.style(dusk(p, false)) })
+    }
+}
+
+/// The composer at the bottom of a page, over what scrolls there. `tall` is how high it is.
+pub fn dock(mut v: ui.View<muster.app.Msg>, p: Pen, tall: f32, body: |mut ui.View<muster.app.Msg>| -> ()) {
+    let up: f32 = p.dock_up()
+    under(mut v, p, up, tall)
+    v.col("dock", ui.Box { w: muster.app.pt(p.w), h: .Fill, justify: .End, align: .Center, pad: ui.Insets { bottom: up }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v => body(mut v) }
+}
+
+/// How far the composer stands above the bottom of a page.
+priv fn Pen.dock_up(p: Pen) -> f32 { if p.keyboard > p.bottom { p.keyboard + 8.0 } else if p.bottom > 0.0 { p.bottom } else { 12.0 } }
+
+/// How high the composer is: its text, the row of choices, and the space around both.
+pub fn Phone.dock_tall(ph: Phone, p: Pen, mut v: ui.View<muster.app.Msg>) -> f32 { ph.composer_text(p, 1.0, p.dock_w() - 32.0, mut v) + 64.0 }
 
 /// How much of a page the composer covers, for the space at the page's end.
 pub fn Phone.dock_room(ph: Phone, p: Pen, mut v: ui.View<muster.app.Msg>) -> f32 {
-    let up: f32 = if p.keyboard > p.bottom { p.keyboard + 8.0 } else { p.bottom }
-    up + ph.composer_text(p, 1.0, p.dock_w() - 32.0, mut v) + 64.0 + 26.0
+    p.dock_up() + ph.dock_tall(p, mut v) + FADE
 }
 
-/// The bar at the top of a page that Back leaves.
+/// The bar at the top of a page that Back leaves. Where iOS keeps the right edge for a bar, the buttons go
+/// there: a thumb reaches them, and the page is taller for it.
 pub fn head(mut v: ui.View<muster.app.Msg>, p: Pen, title: str, sub: str, actions: f32, buttons: |mut ui.View<muster.app.Msg>| -> ()) {
     let l: muster.app.Look = p.l
-    let bar: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(l.pane.with_alpha(0.82)), frost: 1.0 })
+    let edge: bool = p.edge > 0.0
+    over(mut v, p, p.top + HEAD - 4.0, 22.0)
     v.col("top", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
-        v.col("bar", ui.Box { w: muster.app.pt(p.w), h: muster.app.pt(p.top + HEAD), style: bar }) { mut v =>
+        v.col("bar", ui.Box { w: muster.app.pt(p.w + p.past), h: muster.app.pt(p.top + HEAD), style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
             v.spacer("status", muster.app.pt(1.0), muster.app.pt(p.top))
-            v.row("in", ui.Box { w: muster.app.pt(p.w), h: muster.app.pt(HEAD - 1.0), align: .Center, pad: ui.Insets { left: 6.0, right: 6.0 } }) { mut v =>
-                round(mut v, p, "back", "Back", .Back, false, .Escape)
-                let room: f32 = p.w - 12.0 - TOUCH * (1.0 + actions) - 10.0
-                v.col("t", ui.Box { w: muster.app.pt(room), pad: ui.Insets { left: 4.0 }, gap: 1.0 }) { mut v =>
-                    muster.app.line(mut v, "t", title, 16.5, muster.app.SEMIBOLD, l.text, room - 4.0)
-                    if sub.len() > 0 { muster.app.line(mut v, "s", sub, 12.5, muster.app.REGULAR, l.soft, room - 4.0) }
+            v.row("in", ui.Box { w: muster.app.pt(p.w), h: muster.app.pt(HEAD - 1.0), align: .Center, pad: ui.Insets.xy(p.side(), 0.0) }) { mut v =>
+                let out: bool = !edge && p.leave != .Nowhere
+                let acts: bool = !edge && actions > 0.0
+                if out { v.row("out", ui.Box { w: .Hug, style: v.style(p.afloat(TOUCH / 2.0)) }) { mut v => leaver(mut v, p) } }
+                let from: f32 = if out { 12.0 } else { 0.0 }
+                let room: f32 = p.col() - (if acts { TOUCH * actions + 12.0 } else { 0.0 }) - (if out { TOUCH } else { 0.0 })
+                v.col("t", ui.Box { w: muster.app.pt(room), pad: ui.Insets { left: from }, gap: 1.0 }) { mut v =>
+                    muster.app.line(mut v, "t", title, 16.5, muster.app.SEMIBOLD, l.text, room - from)
+                    if sub.len() > 0 { muster.app.line(mut v, "s", sub, 12.5, muster.app.REGULAR, l.soft, room - from) }
                 }
                 v.space()
-                buttons(mut v)
+                if acts { v.row("do", ui.Box { w: .Hug, style: v.style(p.afloat(TOUCH / 2.0)) }) { mut v => buttons(mut v) } }
             }
-            v.rect("rule", ui.Box { w: muster.app.pt(p.w), h: muster.app.pt(1.0), style: v.style(ui.Style { overlay: true, bg: .Some(l.line) }) })
         }
     }
+    if edge {
+        on_edge(mut v, p) { mut v =>
+            group(mut v, p, "out") { mut v => leaver(mut v, p) }
+            if actions > 0.0 { group(mut v, p, "do") { mut v => buttons(mut v) } }
+        }
+    }
+}
+
+/// The button that leaves a page.
+priv fn leaver(mut v: ui.View<muster.app.Msg>, p: Pen) {
+    match p.leave {
+        .Nowhere => {},
+        .Back => round(mut v, p, "back", "Back", .Back, false, .Escape),
+        .Close => round(mut v, p, "back", "Close", .Close, false, .Escape),
+        // Something else is open next to this list, and Escape would leave that.
+        .Root { page } => round(mut v, p, "back", "Back", .Back, false, if page == .Board { .Channel("") } else { .Go(page) }),
+    }
+}
+
+/// What a page puts in the bar at the right edge, from under the clock down.
+pub fn on_edge(mut v: ui.View<muster.app.Msg>, p: Pen, body: |mut ui.View<muster.app.Msg>| -> ()) {
+    let place: ui.Insets = ui.Insets { left: p.edge - EDGE / 2.0, top: p.rail + 2.0 }
+    v.col("edge", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: place, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v => body(mut v) }
+}
+
+/// How wide a group of buttons is there.
+pub const EDGE: f32 = 52.0
+
+/// Buttons that belong together, on one sheet.
+pub fn group(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, body: |mut ui.View<muster.app.Msg>| -> ()) {
+    v.col(key, ui.Box { w: muster.app.pt(EDGE), align: .Center, style: v.style(ui.Style { pad: ui.Insets.all(4.0), ..p.afloat(EDGE / 2.0) }) }) { mut v => body(mut v) }
 }

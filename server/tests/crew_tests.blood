@@ -329,3 +329,30 @@ test "Antigravity: signed out is said at once, and a question's answer reaches i
         }?
     }
 }
+
+test "full access given while an agent waits settles its permissions, and nothing that leaves Muster" {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
+        std.test.with_temp_dir("muster-crew") { root =>
+            let c: Crew = crew()?
+            set_stage(root)?
+            let terms: muster.Terms = muster.Terms { agents: office(root, 0).agents.clone() }
+            let t: i64 = asked_of_claude(c, "MAKE it")?
+            assert attend_next(office(root, 0))?
+            assert muster.open_approvals(t)?.len() == 1
+            // Something that would leave Muster waits next to it.
+            let turn: i64 = sql"SELECT id FROM turns WHERE thread_id = $t".scalar<i64>()?
+            let _ = sql"INSERT INTO calls(turn_id, thread_id, call_key, tool, input, state) VALUES($turn, $t, 'x', 'use_connector', '{}', 'held')".exec()?
+            let _ = sql"INSERT INTO approvals(call_id, thread_id, title, detail) SELECT id, thread_id, 'news: Hi', 'Hello' FROM calls WHERE call_key = 'x'".exec()?
+            muster.choose_run(c.ana, t, muster.Pick { agent: "claude", access: "edits" }, terms)?
+            assert muster.open_approvals(t)?.len() == 2
+            muster.choose_run(c.ana, t, muster.Pick { agent: "claude", access: "full" }, terms)?
+            let left: Vec<muster.Approval> = muster.open_approvals(t)?
+            assert left.len() == 1 && !left[0].permission
+            muster.decide(c.ana, left[0].id, false, "")?
+            // The script only makes when it is told the whole story again.
+            std.sys.Fs.remove("$root/session")?
+            assert attend_next(office(root, 60_000))?
+            assert std.sys.Fs.read_text("$root/made")? == "ran\n"
+        }?
+    }
+}

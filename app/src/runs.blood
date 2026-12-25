@@ -89,20 +89,20 @@ fn run_tools(mut v: ui.View<Msg>, l: Look, s: State, tight: bool) {
     if s.desk.models.len() == 0 { return }
     let run: muster.wire.Run = s.run_here()
     let agent: str = if s.card(s.run_thread()) is .Some(c) { c.agent.clone() } else { "" }
-    v.row("model", ui.Box { w: .Hug, h: pt(26.0), align: .Center, gap: 6.0, style: v.style(chooser(l, s.choosing == .Model)) }) { mut v =>
+    v.row("model", ui.Box { w: .Hug, h: pt(28.0), align: .Center, gap: 5.0, style: v.style(chooser(l, s.choosing == .Model)) }) { mut v =>
         v.on_click(.Choosing(.Model))
         if run.fast { icon(mut v, "fast", .Bolt, 12.0, l.accent) }
-        words(mut v, "t", s.model_name(run, agent), 12.5, MEDIUM, l.text)
-        if run.effort.len() > 0 { words(mut v, "e", muster.wire.effort_name(run.effort), 12.5, REGULAR, l.soft) }
+        let _ = facts(mut v, [Fact { key: "t", text: s.model_name(run, agent), face: MEDIUM, color: l.text }], 0.0, if tight { 104.0 } else { 200.0 })
+        if run.effort.len() > 0 { words(mut v, "e", muster.wire.effort_name(run.effort), LABEL, REGULAR, l.soft) }
         icon(mut v, "g", .Down, 11.0, l.faint)
     }
     v.describe(0, "Model and reasoning")
     let access: str = s.access_of(run)
     if access.len() > 0 {
-        v.row("access", ui.Box { w: .Hug, h: pt(26.0), align: .Center, gap: 6.0, style: v.style(chooser(l, s.choosing == .Access)) }) { mut v =>
+        v.row("access", ui.Box { w: .Hug, h: pt(28.0), align: .Center, gap: 5.0, style: v.style(chooser(l, s.choosing == .Access)) }) { mut v =>
             v.on_click(.Choosing(.Access))
             icon(mut v, "s", .Shield, 13.0, if access == "full" { l.amber } else { l.soft })
-            if !tight { words(mut v, "t", muster.wire.access_name(access), 12.5, MEDIUM, l.text) }
+            if !tight { words(mut v, "t", muster.wire.access_name(access), LABEL, REGULAR, l.text) }
             icon(mut v, "g", .Down, 11.0, l.faint)
         }
         v.describe(0, "Permission")
@@ -111,7 +111,7 @@ fn run_tools(mut v: ui.View<Msg>, l: Look, s: State, tight: bool) {
 }
 
 fn chooser(l: Look, on: bool) -> ui.Style {
-    ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(l.line), pad: ui.Insets { left: 11.0, right: 9.0 }, bg: .Some(l.tint(if on { 0.08 } else { 0.0 })), hover_bg: .Some(l.tint(0.05)) }
+    ui.Style { corners: .Capsule, pad: ui.Insets { left: 10.0, right: 8.0 }, bg: .Some(l.tint(if on { 0.08 } else { 0.0 })), hover_bg: .Some(l.tint(0.05)) }
 }
 
 // ---- the sheet ----
@@ -121,11 +121,13 @@ const LEVELS_W: f32 = 212.0
 
 /// Floats over the window while something is being chosen.
 fn chooser_sheet(mut v: ui.View<Msg>, l: Look, s: State) {
-    let room: f32 = v.vp().h
+    let (room, across): (f32, f32) = (v.vp().h, v.vp().w)
     let tall: f32 = if room < 620.0 { room - 180.0 } else { 440.0 }
     let whole: f32 = if s.choosing == .Model { tall + 62.0 } else { 236.0 }
+    // In the middle of the page it belongs to, or of a window too small for that.
+    let over_page: bool = s.choosing != .Model || across - SIDE_W >= SHEET_W + 32.0
     let veil: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, if l.dark { 0.4 } else { 0.12 })), fade_enter: true })
-    v.col("choosing", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: SIDE_W, top: std.f32.floor((room - whole) * 0.42) }, style: veil }) { mut v =>
+    v.col("choosing", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: if over_page { SIDE_W } else { 0.0 }, top: std.f32.floor((room - whole) * 0.42) }, style: veil }) { mut v =>
         v.on_click(.Choosing(.Nothing))
         // While this is up, only what is inside it hears the keyboard.
         v.key(.Escape, ui.Mods {}, .Escape)
@@ -136,20 +138,20 @@ fn chooser_sheet(mut v: ui.View<Msg>, l: Look, s: State) {
 fn model_sheet(mut v: ui.View<Msg>, l: Look, s: State, tall: f32) {
     let run: muster.wire.Run = s.run_here()
     let list_w: f32 = SHEET_W - LEVELS_W - 1.0
-    let card: ui.StyleId = v.style(ui.Style { blocks_input: true, clip_children: true, bg: .Some(l.dense()), ..l.sheet(20.0) })
+    let card: ui.StyleId = v.style(ui.Style { blocks_input: true, clip_children: true, bg: .Some(l.dense()), ..l.sheet(18.0) })
     v.col("card", ui.Box { w: pt(SHEET_W), style: card }) { mut v =>
         v.on_click(.Again)
-        v.field("find", "Find a model", s.model_find, ui.FieldSpec { h: pt(50.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 0.0, pressed_border: .None, pad: ui.Insets.xy(20.0, 14.0), ..field_style(l, 15.0, 50.0, s.model_find.len() == 0) }) }) { move t => .Fill(.ModelFind, move t) }
+        v.field("find", "Find a model", s.model_find, ui.FieldSpec { h: pt(50.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 0.0, pressed_border: .None, pad: ui.Insets.xy(20.0, 14.0), ..field_style(l, READ, 50.0, s.model_find.len() == 0) }) }) { move t => .Fill(.ModelFind, move t) }
         v.on_key(.Enter, ui.Mods {}, .TakeModel)
         v.rect("rule", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
         v.row("both", ui.Box { h: pt(tall) }) { mut v =>
             v.scroll("models", ui.Box { w: pt(list_w), h: .Fill }) { mut v =>
                 v.col("in", ui.Box { w: pt(list_w), gap: 12.0, pad: ui.Insets.all(10.0) }) { mut v =>
                     let shelves: Vec<(str, Vec<muster.wire.Model>)> = s.shelves()
-                    if shelves.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v => words(mut v, "t", "No model by that name.", 13.0, REGULAR, l.faint) } }
+                    if shelves.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v => words(mut v, "t", "No model by that name.", ROW, REGULAR, l.faint) } }
                     for (agent, models) in shelves {
                         v.col("g$agent", ui.Box { gap: 1.0 }) { mut v =>
-                            v.row("head", ui.Box { h: pt(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => words(mut v, "t", agent, 12.0, MEDIUM, l.faint) }
+                            v.row("head", ui.Box { h: pt(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => words(mut v, "t", agent, LABEL, REGULAR, l.faint) }
                             for m in models { model_row(mut v, l, m, m.id == run.model, list_w - 20.0) }
                         }
                     }
@@ -157,7 +159,7 @@ fn model_sheet(mut v: ui.View<Msg>, l: Look, s: State, tall: f32) {
                         v.row("older", ui.Box { h: pt(30.0), align: .Center, gap: 7.0, style: v.style(row_style(l, false)) }) { mut v =>
                             v.on_click(.OlderModels(!s.older_models))
                             icon(mut v, "g", if s.older_models { .Down } else { .Chevron }, 12.0, l.faint)
-                            words(mut v, "t", if s.older_models { "Hide older models" } else { "Older models" }, 12.5, MEDIUM, l.soft)
+                            words(mut v, "t", if s.older_models { "Hide older models" } else { "Older models" }, LABEL, MEDIUM, l.soft)
                         }
                         v.describe(if s.older_models { ui.EXPANDED } else { 0 }, "")
                     }
@@ -170,15 +172,15 @@ fn model_sheet(mut v: ui.View<Msg>, l: Look, s: State, tall: f32) {
 }
 
 fn row_style(l: Look, on: bool) -> ui.Style {
-    ui.Style { radius: 11.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 0.0), bg: if on { .Some(l.accent_wash) } else { .None }, hover_bg: .Some(if on { l.accent_wash } else { l.tint(0.05) }) }
+    ui.Style { radius: 10.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 0.0), bg: if on { .Some(l.tint(0.07)) } else { .None }, hover_bg: .Some(l.tint(if on { 0.07 } else { 0.05 })) }
 }
 
 fn model_row(mut v: ui.View<Msg>, l: Look, m: muster.wire.Model, on: bool, w: f32) {
     v.row("m${m.id}", ui.Box { h: pt(if m.about.len() > 0 { 46.0 } else { 34.0 }), align: .Center, gap: 8.0, style: v.style(row_style(l, on)) }) { mut v =>
         v.on_click(.ChooseModel(m.id.clone()))
         v.col("what", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
-            line(mut v, "t", m.name, 13.5, MEDIUM, l.text, w - 60.0)
-            if m.about.len() > 0 { line(mut v, "a", m.about, 12.0, REGULAR, l.faint, w - 60.0) }
+            line(mut v, "t", m.name, ROW, MEDIUM, l.text, w - 60.0)
+            if m.about.len() > 0 { line(mut v, "a", m.about, LABEL, REGULAR, l.faint, w - 60.0) }
         }
         v.space()
         if on { icon(mut v, "g", .Check, 14.0, l.accent) }
@@ -189,11 +191,11 @@ fn model_row(mut v: ui.View<Msg>, l: Look, m: muster.wire.Model, on: bool, w: f3
 /// How hard and how fast the chosen model works.
 fn levels(mut v: ui.View<Msg>, l: Look, s: State, run: muster.wire.Run) {
     let .Some(m) = s.model(run.model) else {
-        plain(mut v, l, "none", "Choose a model to set how hard it thinks.", 12.5, 18.0, l.faint, LEVELS_W - 20.0)
+        plain(mut v, l, "none", "Choose a model to set how hard it thinks.", LABEL, 18.0, l.faint, LEVELS_W - 20.0)
         return
     }
-    v.row("head", ui.Box { h: pt(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => words(mut v, "t", "Reasoning", 12.0, MEDIUM, l.faint) }
-    if m.efforts.len() == 0 { v.row("fixed", ui.Box { pad: ui.Insets.xy(10.0, 4.0) }) { mut v => plain(mut v, l, "t", "This model decides by itself.", 12.5, 18.0, l.soft, LEVELS_W - 40.0) } }
+    v.row("head", ui.Box { h: pt(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => words(mut v, "t", "Reasoning", LABEL, REGULAR, l.faint) }
+    if m.efforts.len() == 0 { v.row("fixed", ui.Box { pad: ui.Insets.xy(10.0, 4.0) }) { mut v => plain(mut v, l, "t", "This model decides by itself.", LABEL, 18.0, l.soft, LEVELS_W - 40.0) } }
     // Some agents do not say what they use when nobody chooses.
     if m.efforts.len() > 0 && m.effort.len() == 0 { level_row(mut v, l, "", "Automatic", false, run.effort.len() == 0) }
     for e in m.efforts { level_row(mut v, l, e, muster.wire.effort_name(e), e == m.effort, e == run.effort) }
@@ -201,8 +203,8 @@ fn levels(mut v: ui.View<Msg>, l: Look, s: State, run: muster.wire.Run) {
         v.rect("rule", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
         v.row("fast", ui.Box { h: pt(52.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
             v.col("t", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
-                words(mut v, "t", "Fast", 13.5, MEDIUM, l.text)
-                words(mut v, "a", "Quicker, uses more", 12.0, REGULAR, l.faint)
+                words(mut v, "t", "Fast", ROW, MEDIUM, l.text)
+                words(mut v, "a", "Quicker, uses more", LABEL, REGULAR, l.faint)
             }
             v.space()
             toggle(mut v, l, "on", run.fast, "Fast", .ChooseFast(!run.fast))
@@ -210,14 +212,14 @@ fn levels(mut v: ui.View<Msg>, l: Look, s: State, run: muster.wire.Run) {
     }
     v.space()
     let working: bool = s.card(s.run_thread()) is .Some(c) && (busy(c) || c.status == "waiting")
-    if working { v.row("when", ui.Box { pad: ui.Insets.xy(10.0, 4.0) }) { mut v => plain(mut v, l, "t", "Changes take effect with its next turn.", 12.0, 17.0, l.faint, LEVELS_W - 40.0) } }
+    if working { v.row("when", ui.Box { pad: ui.Insets.xy(10.0, 4.0) }) { mut v => plain(mut v, l, "t", "Changes take effect with its next turn.", LABEL, 17.0, l.faint, LEVELS_W - 40.0) } }
 }
 
 fn level_row(mut v: ui.View<Msg>, l: Look, effort: str, name: str, usual: bool, on: bool) {
     v.row("l$name", ui.Box { h: pt(32.0), align: .Center, gap: 8.0, style: v.style(row_style(l, on)) }) { mut v =>
         v.on_click(.ChooseEffort(effort.clone()))
-        words(mut v, "t", name, 13.5, MEDIUM, l.text)
-        if usual { words(mut v, "u", "Default", 12.0, REGULAR, l.faint) }
+        words(mut v, "t", name, ROW, MEDIUM, l.text)
+        if usual { words(mut v, "u", "Default", LABEL, REGULAR, l.faint) }
         v.space()
         if on { icon(mut v, "g", .Check, 14.0, l.accent) }
     }
@@ -232,16 +234,16 @@ const GRANTS: [(str, str); 3] = [
 
 fn access_sheet(mut v: ui.View<Msg>, l: Look, s: State) {
     let now: str = s.access_of(s.run_here())
-    let card: ui.StyleId = v.style(ui.Style { blocks_input: true, pad: ui.Insets.all(8.0), bg: .Some(l.dense()), ..l.sheet(20.0) })
+    let card: ui.StyleId = v.style(ui.Style { blocks_input: true, pad: ui.Insets.all(8.0), bg: .Some(l.dense()), ..l.sheet(18.0) })
     v.col("card", ui.Box { w: pt(360.0), gap: 1.0, style: card }) { mut v =>
         v.on_click(.Again)
-        v.row("head", ui.Box { h: pt(34.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => words(mut v, "t", "Permission", 15.0, SEMIBOLD, l.text) }
+        v.row("head", ui.Box { h: pt(34.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => words(mut v, "t", "Permission", READ, SEMIBOLD, l.text) }
         for (grant, about) in GRANTS {
             v.row("a$grant", ui.Box { h: pt(50.0), align: .Center, gap: 8.0, style: v.style(row_style(l, grant == now)) }) { mut v =>
                 v.on_click(.ChooseAccess(grant.clone()))
                 v.col("what", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
-                    words(mut v, "t", muster.wire.access_name(grant), 13.5, MEDIUM, l.text)
-                    words(mut v, "a", about, 12.0, REGULAR, l.faint)
+                    words(mut v, "t", muster.wire.access_name(grant), ROW, MEDIUM, l.text)
+                    words(mut v, "a", about, LABEL, REGULAR, l.faint)
                 }
                 v.space()
                 if grant == now { icon(mut v, "g", .Check, 14.0, l.accent) }

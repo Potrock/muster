@@ -1,0 +1,234 @@
+/// That what is written can be read on what it is written on, and that nothing moves by itself.
+namespace muster.app.look.tests
+
+/// How bright a colour is, as WCAG counts it. `ui.Color` is linear already.
+fn light_of(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+fn over(top: ui.Color, under: ui.Color) -> ui.Color {
+    let rest: f32 = 1.0 - top.a
+    ui.Color { r: top.r * top.a + under.r * rest, g: top.g * top.a + under.g * rest, b: top.b * top.a + under.b * rest, a: 1.0 }
+}
+
+/// A linear part of a colour as the plain number macOS works with, and back.
+fn plain(x: f32) -> f32 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 } }
+fn linear(x: f32) -> f32 { let y: f32 = if x > 1.0 { 1.0 } else { x }; if y <= 0.04045 { y / 12.92 } else { std.f32.pow((y + 0.055) / 1.055, 2.4) } }
+
+/// The window over the desktop, as macOS mixes them.
+fn window_over(top: ui.Color, desktop: ui.Color) -> ui.Color {
+    let rest: f32 = 1.0 - top.a
+    ui.Color { r: linear(plain(top.r * top.a) + plain(desktop.r) * rest), g: linear(plain(top.g * top.a) + plain(desktop.g) * rest), b: linear(plain(top.b * top.a) + plain(desktop.b) * rest), a: 1.0 }
+}
+
+fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y): (f32, f32) = (light_of(a) + 0.05, light_of(b) + 0.05)
+    if x > y { x / y } else { y / x }
+}
+
+test "everything written can be read on everything it is written on" {
+    for dark in [false, true] {
+        for glass in [false, true] {
+            let l: muster.app.Look = muster.app.Look.of(dark, glass)
+            // Behind a dark window could be a bright desktop, and behind a light one a black desktop. Either
+            // comes through the system's blur as about this grey, as measured on macOS 26.
+            let desktop: ui.Color = ui.Color.from_rgb(0x808080, 1.0)
+            let sidebar: ui.Color = window_over(l.ground.0, desktop)
+            let foot: ui.Color = window_over(l.ground.1, desktop)
+            let floating: ui.Color = over(l.afloat, desktop)
+            let inks: [(str, ui.Color); 7] = [("text", l.text), ("soft", l.soft), ("faint", l.faint), ("accent", l.accent), ("amber", l.amber), ("red", l.red), ("green", l.green)]
+            for (what, ground) in [("sidebar", sidebar), ("foot", foot), ("pane", l.pane), ("card", l.raised), ("sheet", l.dense()), ("floating", floating), ("quote on a card", over(l.sunken, l.raised)), ("gold", over(l.amber_wash, l.pane)), ("teal", over(l.accent_wash, l.raised))] {
+                for (ink, color) in inks {
+                    let r: f32 = contrast(color, ground)
+                    assert r >= 4.5
+                }
+            }
+            // The place somebody is in, with the time beside it, and a button at rest.
+            for ground in [over(l.tint(0.07), sidebar), over(l.tint(0.09), l.raised)] { assert contrast(l.text, ground) >= 4.5; assert contrast(l.soft, ground) >= 4.5 }
+            assert contrast(l.faint, over(l.tint(0.07), sidebar)) >= 4.5
+            assert contrast(l.on_accent, l.accent) >= 4.5
+            assert contrast(l.on_ink, l.ink) >= 4.5
+        }
+    }
+}
+
+test "the sidebar is not the white of the page beside it, whatever the desktop is" {
+    let l: muster.app.Look = muster.app.Look.of(false, true)
+    let sidebar: ui.Color = window_over(l.ground.0, ui.Color.from_rgb(0xFFFFFF, 1.0))
+    assert plain(sidebar.r) < 0.96
+    // The row somebody is in has to be seen on it.
+    assert plain(over(l.tint(0.07), sidebar).r) < plain(sidebar.r) - 0.02
+}
+
+test "signing in again is being back online" {
+    let s: muster.app.State = muster.app.State { page: .SignIn, offline: true }
+    let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+    muster.app.update(mut s, .Heard(.SignedIn { address: "http://a", token: "t" }), mut cmds)
+    assert !s.offline
+}
+
+test "only what is behind everything lets the desktop through" {
+    for dark in [false, true] {
+        let l: muster.app.Look = muster.app.Look.of(dark, true)
+        assert l.pane.a == 1.0 && l.panel.a == 1.0 && l.raised.a == 1.0 && l.dense().a == 1.0
+        assert l.ground.0.a < 1.0 && l.afloat.a >= 0.9
+        let solid: muster.app.Look = muster.app.Look.of(dark, false)
+        assert solid.ground.0.a == 1.0 && solid.ground.1.a == 1.0 && solid.afloat.a == 1.0
+    }
+}
+
+fn card(id: i64, status: str, unread: bool) -> muster.wire.Card {
+    muster.wire.Card { id, title: "Thread $id", project: 1, owner: "Ana Ortiz", private: id == 3, status: status.clone(), updated_ms: 0, unread, follows: true, pinned: id == 3, snoozed: false }
+}
+
+fn entry(id: i64, kind: str, who: str, body: str, detail: str, amount: i64) -> muster.wire.Entry {
+    muster.wire.Entry { id, kind: kind.clone(), who: who.clone(), body: body.clone(), detail: detail.clone(), amount, at_ms: 0 }
+}
+
+/// A desk with something of everything on it, and nobody at work.
+fn full(page: muster.app.Page, dark: bool) -> muster.app.State {
+    let s: muster.app.State = muster.app.State { page, dark, starting: false }
+    s.desk = muster.app.nothing()
+    s.desk.beat = 1
+    s.desk.me.name = "Ana Ortiz"
+    s.desk.projects = [muster.wire.Project { id: 1, slug: "web", name: "Web" }]
+    s.desk.cards = [card(1, "waiting", true), card(2, "resting", true), card(3, "resting", false)]
+    let steps: Vec<muster.wire.Step> = [muster.wire.Step { position: 1, label: "Ship it", prompt: "Ship it", recommended: true }, muster.wire.Step { position: 2, label: "Wait", prompt: "Wait", recommended: false }]
+    let ask: muster.wire.Approval = muster.wire.Approval { id: 9, title: "Run a command", detail: "rm -r out", permission: true }
+    s.desk.inbox = [muster.wire.Item { thread: 1, word: "", turn: 1, steps: [], approvals: [ask.clone()] }, muster.wire.Item { thread: 2, word: "Done, with `code` and:\n\n- one\n- two", turn: 1, steps: steps.clone(), approvals: [] }]
+    s.picked = 2
+    s.open = 1
+    s.thread = .Some(muster.wire.Thread { id: 1, turn: 1, steps, approvals: [ask], since_ms: 0, doing: "", entries: [
+        entry(1, "message", "Ana Ortiz", "Do it", "", 0), entry(2, "note", "Tomas Rey", "Careful", "", 0), entry(3, "command", "Agent", "make", "no", 2), entry(4, "finish", "Agent", "# Done\n\nIt works.", "", 9000), entry(5, "trouble", "Agent", "It broke.", "", 0),
+    ] })
+    s
+}
+
+const LONG: str = ", and everything else that has to be true before the whole team can go home on Friday"
+
+fn topic(id: i64, state: str, tail: str) -> muster.wire.Topic {
+    let task: muster.wire.Task = muster.wire.Task { state: state.clone(), owner: "Ana Ortiz", for_agent: "codex", for_name: "", holder: "Ana Ortiz", holder_agent: "", thread: 1, note: "Copy them too?$tail", needs: [muster.wire.Need { id: 9, title: "Set it up$tail", state: "completed" }] }
+    muster.wire.Topic { id, channel: "web/errors", who: "Ana Ortiz$tail", agent: "codex", body: "Move the cards$tail\n\nWith `code` in it.", at_ms: 0, updated_ms: 0, replies: 3, labels: [muster.wire.Label { key: "priority", value: "high$tail" }, muster.wire.Label { key: "release", value: "4.2$tail" }], task: if state.len() > 0 { [task] } else { [] } }
+}
+
+/// The desk of [[full]] with everything the rest of the pages show. `tail` is put behind every name.
+fn furnished(page: muster.app.Page, dark: bool, tail: str) -> muster.app.State {
+    let s: muster.app.State = full(page, dark)
+    s.desk.me.name.push(tail)
+    s.desk.projects[0].name.push(tail)
+    for i in 0..s.desk.cards.len() { s.desk.cards[i].title.push(tail); s.desk.cards[i].owner.push(tail) }
+    s.desk.agents = [muster.wire.Agent { id: "claude", name: "Claude Code$tail" }, muster.wire.Agent { id: "codex", name: "Codex$tail" }]
+    s.desk.channels = [muster.wire.Channel { id: 1, path: "web/errors", project: 1, topics: 3, unread: true, follows: true }]
+    s.desk.schedules = [muster.wire.Schedule { id: 1, title: "Morning check$tail", prompt: "Look$tail", project: 1, owner: "Ana Ortiz$tail", every_min: 1440, next_ms: 0, enabled: true }, muster.wire.Schedule { id: 2, title: "Weekly", prompt: "Sum up", project: 1, owner: "Ana Ortiz", every_min: 10_080, next_ms: 0, enabled: false }]
+    let all: Vec<muster.wire.Topic> = [topic(1, "blocked", tail), topic(2, "ready", tail), topic(3, "waiting", tail), topic(4, "completed", tail), topic(5, "", tail)]
+    s.desk.board = [muster.wire.BoardItem { why: "blocked", topic: topic(1, "blocked", tail), word: "Well?", who: "Ana Ortiz", agent: "" }, muster.wire.BoardItem { why: "news", topic: topic(5, "", tail), word: "It is out$tail", who: "Tomas Rey$tail", agent: "" }]
+    let post: muster.wire.Post = muster.wire.Post { id: 1, who: "Ana Ortiz$tail", agent: "", thread: 1, body: "Hello", at_ms: 0, edited: true, removed: false, mine: true, reactions: [muster.wire.Reaction { emoji: "+", count: 2, mine: true }, muster.wire.Reaction { emoji: "-", count: 1, mine: false }] }
+    let open: muster.wire.OpenTopic = muster.wire.OpenTopic { topic: topic(1, "blocked", tail), follows: true, posts: [post], events: [entry(1, "blocked", "Ana Ortiz", "Copy them too?", "", 1), entry(2, "completed", "Ana Ortiz", "", "", 1), entry(3, "failed", "", "No", "", 1)] }
+    s.board = .Some(muster.wire.Board { topics: all, open: [open], watches: [muster.wire.Watch { id: 1, path: "web/", agent: "codex", owner: "Ana Ortiz", prompt: "Say who should look$tail" }] })
+    s.topic = 1
+    s.post_menu = 1
+    s.assigning = true
+    if page == .Board { s.channel = "web/errors"; s.watch_form = true }
+    if page == .Tasks { s.channel = "web/errors" }
+    let login: muster.wire.Login = muster.wire.Login { agent: "claude", name: "Claude Code", state: "in", kind: "Max$tail" }
+    s.doors = muster.app.DoorState { watching: true, leaving: "claude", known: .Some(muster.wire.Logins { may: true, logins: [login, muster.wire.Login { agent: "codex", name: "Codex", state: "out", stage: "late" }, muster.wire.Login { agent: "agy", name: "Antigravity", state: "missing" }] }) }
+    s.found_for = "it"
+    s.find = "it"
+    s.found = [muster.wire.Found { thread: 1, title: "Thread 1$tail", who: "Ana Ortiz$tail", kind: "message", text: "Do it", at_ms: 0 }]
+    let files: Vec<muster.wire.Changed> = [muster.wire.Changed { path: "src/a.py", kind: "changed", added: 3, removed: 2 }, muster.wire.Changed { path: "src/${tail.replace(" ", "_")}b.py", kind: "gone", removed: 9 }]
+    s.peek.thread = 1
+    s.peek.changes = .Some(muster.wire.Changes { compared: true, branch: "muster/thread-1${tail.replace(" ", "-")}", tally: muster.wire.Tally { open: true, files: 2, added: 3, removed: 11 }, files })
+    s.peek.folders = [muster.wire.Folder { path: "", items: [muster.wire.Leaf { name: "src", kind: "folder" }, muster.wire.Leaf { name: "a.py", kind: "file", size: 2_000 }] }]
+    s
+}
+
+const PAGES: [muster.app.Page; 11] = [.Inbox, .Thread, .New, .Search, .Schedules, .Board, .Topic, .Tasks, .Agents, .Changes, .Files]
+
+fn draw(s: muster.app.State, mut v: ui.View<muster.app.Msg>) { muster.app.draw(s, mut v) }
+
+test "no word on a page is fainter than it may be, as the page is really drawn" {
+    for page in PAGES {
+        for dark in [false, true] {
+            let s: muster.app.State = furnished(page, dark, "")
+            let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, 1240.0, 820.0)
+            let shell: ui.FakeShell = ui.FakeShell {}
+            let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+            let found: Vec<ui.LayoutFinding> = []
+            ui.lint_contrast(w, ui.ContrastConfig { theme: if dark { .Dark } else { .Light } }, mut found)
+            let said: Vec<str> = ["${f.detail} ${f.measured}" for f in found]
+            assert std.text.join(said, "\n") == ""
+        }
+    }
+}
+
+test "a window where nobody is at work asks for no frames" {
+    for page in PAGES {
+        let s: muster.app.State = furnished(page, true, "")
+        let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, 1240.0, 820.0)
+        let shell: ui.FakeShell = ui.FakeShell {}
+        for _ in 0..3 { let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw) }
+        assert !w.wants_frame()
+    }
+}
+
+/// Where words go on past the end of a box they are in. The library's own check does not see this.
+fn spilled(w: ui.Scene<muster.app.Msg>) -> Vec<str> {
+    let d: ui.engine.Decl = w.slab.v.decl
+    let out: Vec<str> = []
+    for i in 0..d.len() {
+        // Words on more than one line are as wide as their box, whatever they measure on one.
+        if d.text_len[i] == 0 || w.slab.shown.presented[i].h > d.font[i].effective_pt() * 2.2 { continue }
+        let end: f32 = w.slab.shown.presented[i].x + w.slab.laid.line[i]
+        let up: u32 = d.parent[i]
+        while up != ui.NO_NODE {
+            let box: ui.Rect = w.slab.shown.presented[up.to_u64()]
+            if end > box.x + box.w + 1.0 { out.push("the words at ${w.slab.shown.presented[i].x}, ${w.slab.shown.presented[i].y} end at $end, and what they are in at ${box.x + box.w}"); break }
+            up = d.parent[up.to_u64()]
+        }
+    }
+    out
+}
+
+test "no words run out of what they are in, in the smallest window and with the longest names" {
+    for page in PAGES {
+        for tail in ["", LONG] {
+            let s: muster.app.State = furnished(page, false, tail)
+            let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, 880.0, 560.0)
+            let shell: ui.FakeShell = ui.FakeShell {}
+            for _ in 0..2 { let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw) }
+            assert ("$page", std.text.join(spilled(w), "\n")) == ("$page", "")
+        }
+    }
+}
+
+test "a line is shared so that a long name leaves room for the short ones" {
+    assert muster.app.shares([40.0, 500.0, 60.0], 300.0) == [40.0, 200.0, 60.0]
+    assert muster.app.shares([500.0, 400.0], 300.0) == [150.0, 150.0]
+    assert muster.app.shares([40.0, 60.0], 300.0) == [40.0, 60.0]
+    assert muster.app.in_rows([100.0, 100.0, 100.0], 10.0, 215.0) == [(0, 2), (2, 3)]
+    assert muster.app.in_rows([900.0, 100.0], 10.0, 215.0) == [(0, 1), (1, 2)]
+}
+
+/// Whether each of `ids` is on the screen that `s` gives.
+fn holds(s: muster.app.State, ids: Vec<ui.Id>) -> Vec<bool> {
+    let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, 1240.0, 820.0)
+    let shell: ui.FakeShell = ui.FakeShell {}
+    for _ in 0..2 { let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw) }
+    [w.slab.v.decl.id.contains(id) for id in ids]
+}
+
+test "every field the keyboard is moved to is where it is looked for" {
+    for page in [muster.app.Page.Inbox, .Thread, .New, .Schedules, .Board, .Topic, .Tasks] {
+        let s: muster.app.State = furnished(page, false, "")
+        s.schedule_form = true
+        assert (page, holds(s, [muster.app.composer_id(page)])) == (page, [true])
+    }
+    assert holds(furnished(.Search, false, ""), [muster.app.find_id()]) == [true]
+    let s: muster.app.State = furnished(.Board, false, "")
+    s.channel_form = true
+    assert holds(s, [muster.app.channel_field(), muster.app.watch_field()]) == [true, true]
+    s = furnished(.Topic, false, "")
+    s.label_form = true
+    assert holds(s, [muster.app.label_field()]) == [true]
+    s = furnished(.New, false, "")
+    s.choosing = .Model
+    assert holds(s, [muster.app.model_find_id()]) == [true]
+}

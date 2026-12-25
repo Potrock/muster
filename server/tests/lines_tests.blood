@@ -1,0 +1,410 @@
+/// A line to a thread's folder, over a real socket and with a real shell: who gets one, what goes over
+/// it, and what is refused.
+namespace muster.tests
+
+fn grounds(root: str, trust: muster.Trust) -> muster.Grounds {
+    let env: Vec<(str, str)> = [("PATH", "/usr/bin:/bin:/usr/sbin"), ("HOME", root.clone()), ("TERM", "xterm-256color"), ("PS1", "ready> ")]
+    muster.Grounds { trust, work: "$root/work", shell: "/bin/sh", env, marks: "$root/terminals", port: 1 }
+}
+
+/// The app's end of a line.
+struct Phone { fd: i32, rx: std.bytes.Bytes }
+
+fn shut(p: Phone) needs { std.sys.Net } { std.sys.Net.close(std.os.from_raw(p.fd)) ?? () }
+
+fn send_on(p: Phone, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.os.from_raw(p.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.send(fd, bytes)?
+}
+
+fn hear_on(mut p: Phone) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.os.from_raw(p.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.recv_upto(fd, mut p.rx, 65_536)?
+}
+
+fn dial(port: u16, ask: str) -> (Phone, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(ask))?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let end: u64 = 0
+    while end == 0 {
+        if std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { break }
+        let so_far: str = std.bytes.Bytes.from_vec(rx.view_of().to_vec()).into_str_lossy()
+        if so_far.contains("\r\n\r\n") { end = (so_far.find("\r\n\r\n") ?? 0) + 4 }
+    }
+    let head: str = std.bytes.Bytes.from_vec(rx.view_of()[0..end].to_vec()).into_str_lossy()
+    (Phone { fd: std.os.into_raw(move fd), rx: std.bytes.Bytes.from_vec(rx.view_of()[end..rx.len()].to_vec()) }, head)
+}
+
+fn asking(thread: str, pass: str, more: str) -> str {
+    "GET ${muster.wire.PLACES}$thread HTTP/1.1\r\nHost: x\r\nAuthorization: $pass\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n$more\r\n"
+}
+
+/// The status that a request for a line gets.
+fn status(port: u16, ask: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let (p, head): (Phone, str) = dial(port, ask)?
+    shut(p)
+    if head.len() < 12 { "none" } else { head[9..12].clone() }
+}
+
+fn say_up(p: Phone, u: muster.wire.Up) needs { std.sys.Net } fails { std.sys.IoError } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    u.write(mut body)
+    send_on(p, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, body.view_of(), .Some([1u8, 2, 3, 4])).view_of())?
+}
+
+/// The next message, or nothing once the server hung up.
+fn next_down(mut p: Phone) -> Option<muster.wire.Down> needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        match http.ws_decode_frame(p.rx.view_of(), 10_000_000) {
+            .Frame { frame, consumed } => {
+                p.rx = std.bytes.Bytes.from_vec(p.rx.view_of()[consumed..p.rx.len()].to_vec())
+                if frame.opcode == http.WS_OPCODE_BINARY { return muster.wire.Down.read(frame.payload) }
+                if frame.opcode == http.WS_OPCODE_CLOSE { return .None }
+            },
+            _ => if hear_on(mut p)? == 0 { return .None },
+        }
+    }
+}
+
+/// Reads until the shell has written `needle`, and returns everything that came until then.
+fn until_shown(mut p: Phone, needle: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let text: str = ""
+    while !text.contains(needle) {
+        let .Some(d) = next_down(mut p)? else { return "hung up after: $text" }
+        match d {
+            .Output { bytes } | .Screen { bytes, .. } => text.push(std.bytes.Bytes.from_vec(bytes.clone()).into_str_lossy()),
+            .Ended { why, .. } => return "ended: $why",
+            .No { why } => return "no: $why",
+            _ => {},
+        }
+    }
+    text
+}
+
+fn type_on(p: Phone, text: str) needs { std.sys.Net } fails { std.sys.IoError } { say_up(p, .Type { bytes: std.bytes.of_str(text) })? }
+
+const SMALL: muster.wire.Shape = muster.wire.Shape { rows: 24, cols: 80 }
+
+/// Which terminal is on screen now.
+fn attach(mut p: Phone, id: i64) -> i64 needs { std.sys.Net } fails { std.sys.IoError } {
+    say_up(p, .Attach { id, shape: SMALL })?
+    loop {
+        let .Some(d) = next_down(mut p)? else { return -1 }
+        match d { .Screen { id: got, .. } => return got, .Ended { id: gone, .. } => if gone == id { return 0 }, .No { .. } => return 0, _ => {} }
+    }
+}
+
+/// What the test's people are called with.
+struct Keys { ana: str, ben: str, thread: i64, secret: i64, bare: i64, port: u16, root: str }
+
+fn answer_all(db: str, trust: muster.Trust, yard: std.sync.Shared<std.sync.Mutex<muster.Yard>>, at: std.sync.Channel<u16>) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    defer muster.close_yard(yard)
+    let o: http.ServeOptions = http.ServeOptions {}
+    loop {
+        try {
+            provide { sql.sqlite.Open(db, .{}), muster.Front(muster.Terms { agents: [known("claude")], terminals: trust }), muster.wire.Api.App, muster.Switch(yard, trust), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let listener: std.os.Fd = http.listen_on(o.addr, 0)?
+                let port: u16 = std.sys.Net.local_port(listener) ?? 0
+                let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.from_listener(move listener, .Tcp { addr: o.addr, port }, http.ServerConfig { addr: o.addr, port, config: o.config, max_conns: 64, drain_ms: 200 })
+                defer http.ServerHandle.release(move handle)
+                muster.note_server(yard, handle)
+                let _ = at.send(port)
+                http.BoundServer.run(move server)?
+            }
+            return
+        } catch { sql.Error.Busy => std.sys.Clock.sleep(std.time.millis(20)), _ => { assert false; return } }
+    }
+}
+
+fn come_and_go(visit: str, k: Keys, db: str, at: std.sync.Channel<u16>, yard: std.sync.Shared<std.sync.Mutex<muster.Yard>>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let here: Keys = k.clone()
+    here.port = at.recv() ?? 0
+    // The keeper has to be there too.
+    std.sys.Clock.sleep(std.time.millis(100))
+    loop {
+        try { provide { sql.sqlite.Open(db, .{}) } { pay_visit(visit, here) }; break } catch { sql.Error.Busy => std.sys.Clock.sleep(std.time.millis(20)), _ => { assert false; break } }
+    }
+    muster.stop_server(yard)
+}
+
+fn pay_visit(which: str, k: Keys) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio, sql.Db } {
+    try {
+        match which {
+            w if w == "strangers" => strangers(k)?,
+            w if w == "work" => work(k)?,
+            w if w == "back" => come_back(k)?,
+            w if w == "ports" => ports(k)?,
+            w if w == "rough" => rough(k)?,
+            w if w == "stop" => leave_one(k)?,
+            _ => nobody(k)?,
+        }
+    } catch { sql.Error.Busy => { std.sys.Stdio.eprintln("the database was busy"); assert false }, _ => { std.sys.Stdio.eprintln("the visit '$which' failed"); assert false } }
+}
+
+fn strangers(k: Keys) needs { std.sys.Net, sql.Db, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+    let t: str = "${k.thread}"
+    assert status(k.port, asking(t, "", ""))? == "401"
+    assert status(k.port, asking(t, "Bearer nope", ""))? == "401"
+    // The second member, who may see the thread.
+    assert status(k.port, asking(t, k.ben, ""))? == "403"
+    // Not even the first member's own session helps a page in a browser.
+    assert status(k.port, asking(t, k.ana, "Origin: http://127.0.0.1:${k.port}\r\n"))? == "403"
+    for odd in ["999", "x", "", "-1", "$t/", "$t?key=${k.ana}"] { assert status(k.port, asking(odd, if odd.contains("?") { "" } else { k.ana }, ""))? != "101" }
+    assert status(k.port, asking(t, k.ana, "").replace("Sec-WebSocket-Version: 13", "Sec-WebSocket-Version: 8"))? == "426"
+    assert status(k.port, asking(t, k.ana, "").replace("Upgrade: websocket\r\n", ""))? == "426"
+    assert status(k.port, asking("${k.secret}", k.ana, ""))? == "101"
+
+    // Where there is no folder there is no shell either.
+    let (p, _): (Phone, str) = dial(k.port, asking("${k.bare}", k.ana, ""))?
+    assert attach(mut p, 0)? == 0
+    // Another's terminal is as good as none, and so is one of another thread.
+    let (q, _): (Phone, str) = dial(k.port, asking(t, k.ana, ""))?
+    let mine: i64 = attach(mut q, 0)?
+    assert mine > 0
+    let (r, _): (Phone, str) = dial(k.port, asking("${k.secret}", k.ana, ""))?
+    assert attach(mut r, mine)? == 0 && attach(mut r, mine + 1)? == 0
+    say_up(r, .End { id: mine })?
+
+    // An ended session ends the line within a moment, whatever is typed.
+    let _ = sql"UPDATE sessions SET expires_ms = 1 WHERE member_id = 1".exec()?
+    std.sys.Clock.sleep(std.time.millis(1_100))
+    type_on(q, "echo still here\r")?
+    let hung: bool = false
+    loop { match next_down(mut q)? { .None => { hung = true; break }, .Some(.Output { bytes }) => { assert !std.bytes.Bytes.from_vec(bytes.clone()).into_str_lossy().contains("still") }, _ => {} } }
+    assert hung
+    for x in [p, q, r] { shut(x) }
+}
+
+fn nobody(k: Keys) needs { std.sys.Net } fails { std.sys.IoError } {
+    assert status(k.port, asking("${k.thread}", k.ana, ""))? == "403"
+    assert status(k.port, asking("${k.thread}", k.ben, ""))? == "403"
+}
+
+fn work(k: Keys) needs { std.sys.Net, sql.Db } fails { std.sys.IoError, sql.Error } {
+    let (p, head): (Phone, str) = dial(k.port, asking("${k.thread}", k.ana, ""))?
+    // From the text of the standard.
+    assert head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    let id: i64 = attach(mut p, 0)?
+    assert id > 0
+    // It is written down who opened it.
+    let noted: i64 = sql"SELECT count(*) FROM events WHERE thread_id = ${k.thread} AND kind = 'terminal' AND member_id = 1".scalar<i64>()?
+    assert noted == 1
+    type_on(p, "pwd; env | sort | cut -d= -f1 | tr '\\n' ' '; stty size; echo o''ver\r")?
+    let shown: str = until_shown(mut p, "over")?
+    assert shown.contains("/work/thread-${k.thread}") && shown.contains("24 80") && !shown.contains("MUSTER")
+    say_up(p, .Size { shape: muster.wire.Shape { rows: 40, cols: 132 } })?
+    type_on(p, "stty size; echo o''ver\r")?
+    assert until_shown(mut p, "over")?.contains("40 132")
+    // Shapes that no terminal has are made to fit.
+    say_up(p, .Size { shape: muster.wire.Shape { rows: 0, cols: 65_535 } })?
+    type_on(p, "stty size; echo o''ver\r")?
+    assert until_shown(mut p, "over")?.contains("2 1000")
+    // What a program asks of the terminal is answered here, by the server.
+    say_up(p, .Size { shape: SMALL })?
+    type_on(p, "stty raw -echo; printf '\\033[6n'; head -c 4 | od -An -c; stty sane; echo o''ver\r")?
+    assert until_shown(mut p, "over")?.contains("033   [")
+    // Rubbish on the line is passed over, and a frame that is not hidden ends it.
+    send_on(p, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, [1u8, 2, 3], .Some([9u8, 9, 9, 9])).view_of())?
+    type_on(p, "echo o''ver\r")?
+    let _ = until_shown(mut p, "over")?
+    type_on(p, "exit\r")?
+    assert until_shown(mut p, "never")? == "ended: The shell has ended."
+    send_on(p, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, [6u8], .None).view_of())?
+    let left: bool = false
+    for _ in 0..50 { if next_down(mut p)? is .None { left = true; break } }
+    assert left
+    shut(p)
+}
+
+/// Whether a file turns up in the thread's folder within a few seconds.
+fn comes(k: Keys, name: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0..100 { if std.sys.Fs.exists("${k.root}/work/thread-${k.thread}/$name") ?? false { return true }; std.sys.Clock.sleep(std.time.millis(50)) }
+    false
+}
+
+/// Leaves a program that saves its work when it is asked to end, for the server to stop with.
+fn leave_one(k: Keys) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let (p, _): (Phone, str) = dial(k.port, asking("${k.thread}", k.ana, ""))?
+    assert attach(mut p, 0)? > 0
+    type_on(p, "sh -c 'trap \"echo so > kept; exit\" TERM; echo so > ready; while :; do sleep 0.1; done'\r")?
+    assert comes(k, "ready")
+    shut(p)
+}
+
+fn come_back(k: Keys) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let ask: str = asking("${k.thread}", k.ana, "")
+    let (p, _): (Phone, str) = dial(k.port, ask)?
+    let id: i64 = attach(mut p, 0)?
+    type_on(p, "echo fir''st; (sleep 0.3; echo la''ter) &\r")?
+    let _ = until_shown(mut p, "first")?
+    shut(p)
+    std.sys.Clock.sleep(std.time.millis(600))
+    // What was there, and what came while nobody looked.
+    let (q, _): (Phone, str) = dial(k.port, ask)?
+    say_up(q, .Attach { id, shape: SMALL })?
+    let shown: str = until_shown(mut q, "later")?
+    assert shown.contains("first")
+    // A second window takes it over, and the first is told.
+    let (r, _): (Phone, str) = dial(k.port, ask)?
+    assert attach(mut r, id)? == id
+    assert until_shown(mut q, "never")? == "ended: This terminal is open in another window now."
+    // There is a limit for each thread.
+    let last: i64 = 0
+    for _ in 0..3 { last = attach(mut q, 0)?; assert last > 0 }
+    assert attach(mut q, 0)? == 0
+    // Ending one ends what runs in it.
+    // That goes for what its shell no longer knows of, which is asked first.
+    let work: str = "${k.root}/work/thread-${k.thread}"
+    type_on(r, "(sh -c 'trap \"echo so > saved; exit\" TERM; echo so > ready; while :; do sleep 0.1; done' &); echo o''ver\r")?
+    let _ = until_shown(mut r, "over")?
+    assert comes(k, "ready")
+    say_up(r, .End { id })?
+    assert until_shown(mut r, "never")?.starts_with("ended: ")
+    assert comes(k, "saved")
+    // What was typed right before an app went away still counts.
+    for i in 0..10 {
+        let (s, _): (Phone, str) = dial(k.port, ask)?
+        assert attach(mut s, last)? == last
+        type_on(s, "echo so > typed$i\r")?
+        shut(s)
+        assert comes(k, "typed$i")
+    }
+    assert until_shown(mut q, "never")? == "ended: This terminal is open in another window now."
+    // One whose folder is gone goes too.
+    assert attach(mut q, last)? == last
+    std.sys.Fs.remove_tree(work)?
+    assert until_shown(mut q, "never")? == "ended: This thread's folder is gone, and the terminal with it."
+    shut(q)
+    shut(r)
+}
+
+/// Terminals that end out of turn, and an app that asks and never listens.
+fn rough(k: Keys) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let ask: str = asking("${k.thread}", k.ana, "")
+    let (p, _): (Phone, str) = dial(k.port, ask)?
+    let ids: Vec<i64> = [attach(mut p, 0)?, attach(mut p, 0)?, attach(mut p, 0)?]
+    // Something holds on to each terminal after its shell is gone.
+    for id in [ids[2], ids[1], ids[0]] {
+        assert attach(mut p, id)? == id
+        type_on(p, "(trap '' HUP TERM; sleep 3) & exit\r")?
+    }
+    std.sys.Clock.sleep(std.time.millis(4_500))
+    let fresh: i64 = attach(mut p, 0)?
+    assert fresh > 0
+    type_on(p, "yes 0123456789-0123456789-0123456789-0123456789 | head -n 4000; echo o''ver\r")?
+    let _ = until_shown(mut p, "over")?
+    let (q, _): (Phone, str) = dial(k.port, ask)?
+    let cut: bool = false
+    for _ in 0..2_000 { try { say_up(q, .Attach { id: fresh, shape: SMALL })? } catch { std.sys.IoError { .. } => { cut = true; break } } }
+    std.sys.Clock.sleep(std.time.millis(1_500))
+    let screens: u64 = 0
+    while !cut { try { if next_down(mut q)? is .Some(d) { if d is .Screen { .. } { screens += 1 } } else { cut = true } } catch { std.sys.IoError { .. } => cut = true } }
+    assert screens < 1_000
+    // The server is still there for everyone else.
+    let (r, _): (Phone, str) = dial(k.port, ask)?
+    assert attach(mut r, fresh)? == fresh
+    for x in [p, q, r] { shut(x) }
+}
+
+/// Greets whoever says a name.
+const GREETER: str = r#"use IO::Socket::INET;
+my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 0, Listen => 5) or die;
+while (my $c = $s->accept) { my $n = <$c>; print $c "hello $n"; close $c; }
+"#
+
+fn ports(k: Keys) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let (p, _): (Phone, str) = dial(k.port, asking("${k.thread}", k.ana, ""))?
+    // This program listens, and does not work in the thread's folder. So does the server itself.
+    let mine: std.os.Fd = http.listen_on(http.ServeOptions {}.addr, 0)?
+    let port: u16 = std.sys.Net.local_port(mine) ?? 0
+    let kept: Phone = Phone { fd: std.os.into_raw(move mine), rx: std.bytes.Bytes.new() }
+    say_up(p, .Look)?
+    loop { if next_down(mut p)? is .Some(.Ports(list)) { assert list.ports == [] && list.why == ""; break } }
+    for (tube, to) in [(1u32, port), (2u32, k.port), (3u32, 0u16), (4u32, 22u16)] {
+        say_up(p, .Reach { tube, port: to })?
+        loop { if next_down(mut p)? is .Some(.Tube(.Gone { tube: gone, .. })) { assert gone == tube; break } }
+    }
+    shut(kept)
+
+    // One that a program in the folder listens on is found and opened.
+    std.sys.Fs.write("${k.root}/work/thread-${k.thread}/serve.pl", std.bytes.of_str(GREETER))?
+    let shell: i64 = attach(mut p, 0)?
+    type_on(p, "perl serve.pl &\r")?
+    std.sys.Clock.sleep(std.time.millis(1_000))
+    let theirs: i64 = 0
+    for _ in 0..5 {
+        say_up(p, .Look)?
+        loop { if next_down(mut p)? is .Some(.Ports(list)) { if list.ports.len() > 0 { theirs = list.ports[0].port; assert list.ports[0].program.contains("perl") }; break } }
+        if theirs > 0 { break }
+        std.sys.Clock.sleep(std.time.millis(1_500))
+    }
+    assert theirs > 0
+    say_up(p, .Reach { tube: 9, port: theirs.to_u16() })?
+    say_up(p, .Tube(.Bytes { tube: 9, bytes: std.bytes.of_str("ana\n") }))?
+    let got: str = ""
+    loop {
+        match next_down(mut p)? {
+            .Some(.Tube(.Bytes { bytes, .. })) => got.push(std.bytes.Bytes.from_vec(bytes.clone()).into_str_lossy()),
+            .Some(.Tube(.Done { .. })) => break,
+            .Some(.Tube(.Gone { .. })) | .None => break,
+            _ => {},
+        }
+    }
+    assert got == "hello ana\n"
+    say_up(p, .End { id: shell })?
+    shut(p)
+}
+
+/// Everything around a line but the app: the server in a task of its own, and the keeper here, since only
+/// this one may start shells. A visitor comes, looks around, and has the server stop.
+test "a line lets the right ones in, shows them their shells, keeps those going, and reaches only the thread's ports" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (visit, trust) in [("strangers", muster.Trust.First), ("off", muster.Trust.Nobody), ("work", muster.Trust.First), ("back", muster.Trust.First), ("ports", muster.Trust.First), ("rough", muster.Trust.First), ("stop", muster.Trust.First)] {
+            std.test.with_temp_dir("muster-lines") { dir =>
+                let root: str = std.sys.Fs.resolve(dir)?
+                let db: str = "$root/muster.db"
+                let k: Keys = Keys { ana: "", ben: "", thread: 0, secret: 0, bare: 0, port: 0, root: root.clone() }
+                provide { sql.sqlite.Open(db, .{}) } {
+                    let c: Crew = crew()?
+                    k.ana = "Bearer ${muster.sign_in(muster.rekey_member("ana")?)? ?? ""}"
+                    k.ben = "Bearer ${muster.sign_in(muster.rekey_member("ben")?)? ?? ""}"
+                    k.thread = opened(c, "Checkout", false)?
+                    k.secret = opened(c, "Salaries", true)?
+                    k.bare = opened(c, "No folder", false)?
+                }
+                std.sys.Fs.make_dir_all("$root/work/thread-${k.thread}")?
+                std.sys.Fs.make_dir_all("$root/work/thread-${k.secret}")?
+                let at: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1)
+                defer std.sync.Channel.release(move at)
+                let yard: std.sync.Shared<std.sync.Mutex<muster.Yard>> = muster.Yard.new()
+                defer muster.Yard.release(move yard)
+                let jobs: std.sync.Channel<muster.LongJob> = std.sync.Channel.unbounded<muster.LongJob>()
+                defer std.sync.Channel.release(move jobs)
+                let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Hup])?
+                defer signals.close() ?? ()
+                let g: muster.Grounds = grounds(root, trust)
+                scope {
+                    let serving: std.tasks.Task<(), std.tasks.NoError> = fork { provide { std.sys.Host } { answer_all(db, trust, yard, at) } }
+                    let working: std.tasks.Task<(), std.tasks.NoError> = fork { provide { std.sys.Host } { muster.run_long_jobs(jobs, yard, 1) } }
+                    let visiting: std.tasks.Task<(), std.tasks.NoError> = fork { provide { std.sys.Host } { come_and_go(visit, k, db, at, yard) } }
+                    // Three that open the database at once can be in each other's way, as in the server itself.
+                    loop {
+                        try { provide { sql.sqlite.Open(db, .{}), pty.PtySys, std.os.Libc } { muster.keep_lines(g, yard, jobs, signals)? }; break } catch {
+                            sql.Error.Busy => std.sys.Clock.sleep(std.time.millis(20)),
+                            _ => { assert false; break },
+                        }
+                    }
+                    std.tasks.Task.join_ok(move visiting)
+                    std.tasks.Task.join_ok(move serving)
+                    jobs.close()
+                    std.tasks.Task.join_ok(move working)
+                }
+                if visit == "stop" { assert std.sys.Fs.exists("$root/work/thread-${k.thread}/kept")? }
+            }?
+        }
+    }
+}

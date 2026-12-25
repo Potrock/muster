@@ -2,15 +2,16 @@
 namespace muster.app
 
 /// `Threads` and `You` are what the Mac keeps in its sidebar: pages of their own on a phone.
+/// The last six are about the folder of the open thread, which stays open behind them.
 @derive(Copy, Eq, Show)
-pub enum Page { SignIn, Inbox, Thread, New, Search, Schedules, Board, Topic, Tasks, Threads, You }
+pub enum Page { SignIn, Inbox, Thread, New, Search, Schedules, Board, Topic, Tasks, Threads, You, Agents, Changes, Diff, Files, Sheet, Terminal, Ports }
 
 @derive(Copy, Eq, Show)
 pub enum Scope { Yours, Everyone, Snoozed }
 
 /// The forms' single-line boxes.
 @derive(Copy, Eq, Show)
-pub enum Box { Address, Key, Find, Title, ProjectName, ChannelName, LabelText, WatchPrompt, ModelFind }
+pub enum Box { Address, Key, Find, Title, ProjectName, ChannelName, LabelText, WatchPrompt, ModelFind, LoginCode }
 
 pub enum Msg {
     Go(Page),
@@ -56,6 +57,8 @@ pub enum Msg {
     ProjectForm(bool),
     AddProject,
     CopyText(str),
+    /// Looks into the open thread's folder.
+    Peek(Glance),
     /// Shows a channel of the board, or everything under one when it ends in `/`, or all of them when empty.
     Channel(str),
     OpenTopic(i64),
@@ -80,6 +83,10 @@ pub enum Msg {
     SignOut,
     Heard(News),
     Window(ui.WindowInfo),
+    /// Something about an agent's login.
+    Door(DoorMsg),
+    /// Something about terminals and ports.
+    Place(PlaceMsg),
     Dismiss,
     Tick,
     /// Nothing happened, but the window should take another turn.
@@ -102,6 +109,8 @@ pub struct State {
     pub open: i64 = 0,
     pub thread: Option<muster.wire.Thread> = .None,
     pub unfolded: Vec<i64> = [],
+    /// What is known of the open thread's folder.
+    pub peek: Peek = Peek {},
     pub draft: Draft = Draft.new(""),
     /// Unsent words for threads other than the one being written to. 0 is the new thread.
     pub kept: Vec<(i64, str)> = [],
@@ -148,6 +157,8 @@ pub struct State {
     pub assigning: bool = false,
     pub watch_form: bool = false,
     pub watch_prompt: str = "",
+    pub doors: DoorState = DoorState {},
+    pub place: Place = Place {},
     /// Something that went wrong, shown until it is read.
     pub notice: str = "",
     pub offline: bool = false,
@@ -217,7 +228,7 @@ priv fn State.queue(s: State) -> Vec<muster.wire.Card> {
 }
 
 /// Whether plain letters are shortcuts right now, rather than something being typed.
-pub fn State.keys_are_free(s: State) -> bool { !s.draft.focused && !s.project_form && (s.page == .Inbox || s.page == .Thread) }
+pub fn State.keys_are_free(s: State) -> bool { !s.draft.focused && !s.project_form && s.asking().len() == 0 && (s.page == .Inbox || s.page == .Thread) }
 
 /// The thread that shortcuts and next steps act on.
 pub fn State.subject(s: State) -> i64 { if s.page == .Thread { s.open } else if s.page == .Inbox { s.picked } else { 0 } }
@@ -320,7 +331,7 @@ priv fn State.write_to(mut s: State, thread: i64) {
 }
 
 /// Changes page. The composer of the page being left goes away without ever hearing that it lost the keyboard.
-priv fn State.turn_to(mut s: State, page: Page) {
+fn State.turn_to(mut s: State, page: Page) {
     if s.page != page { s.draft.focused = false }
     s.page = page
 }
@@ -350,6 +361,7 @@ priv fn State.leave_thread(mut s: State) {
     if s.open == 0 { return }
     s.open = 0
     s.thread = .None
+    s.peek = Peek {}
     s.jobs.push(.Look { thread: 0 })
 }
 
@@ -449,11 +461,13 @@ pub fn slug_of(name: str) -> str {
 
 priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
     match move news {
-        .Stranger { address } => { s.keep = .Some(""); s.starting = false; s.signing_in = false; s.address = address; s.turn_to(.SignIn); s.desk = nothing(); s.thread = .None; s.open = 0 },
-        .SignedIn { address, token } => { s.keep = .Some("$address\n$token"); s.starting = false; s.signing_in = false; s.address = address; s.key = ""; s.notice = ""; if s.page == .SignIn { s.turn_to(.Inbox) } },
-        .SignedOut { why } => { s.keep = .Some(""); s.starting = false; s.signing_in = false; s.notice = why; s.turn_to(.SignIn); s.desk = nothing(); s.thread = .None; s.open = 0 },
+        .Stranger { address } => { s.move_place("", ""); s.peek = Peek {}; s.keep = .Some(""); s.starting = false; s.signing_in = false; s.address = address; s.turn_to(.SignIn); s.desk = nothing(); s.thread = .None; s.open = 0 },
+        .SignedIn { address, token } => { s.move_place(address, token); s.keep = .Some("$address\n$token"); s.starting = false; s.signing_in = false; s.offline = false; s.address = address; s.key = ""; s.notice = ""; if s.page == .SignIn { s.turn_to(.Inbox) } },
+        .SignedOut { why } => { s.move_place("", ""); s.peek = Peek {}; s.keep = .Some(""); s.starting = false; s.signing_in = false; s.notice = why; s.turn_to(.SignIn); s.desk = nothing(); s.thread = .None; s.open = 0 },
         .Offline { yes } => s.offline = yes,
+        .Sighted { ask, sight } => s.sighted(ask, move sight),
         .Dark { yes } => s.dark = yes,
+        .Doors { logins } => s.hear_doors(logins),
         .Found { text, found } => if text == s.find.trim() { s.found = found; s.found_for = text },
         .Opened { thread } => { s.turn_to(.Thread); s.draft.focused = false; s.keep_typing = true; s.open = thread; s.writing_to = thread; s.thread = .None; s.unfolded = []; s.to_end = true; },
         .Refused { why, deed } => {
@@ -462,6 +476,7 @@ priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
                 .Open { ask } => s.run = ask.run.clone(),
                 .AddSchedule { ask } => s.run = ask.run.clone(),
                 .ChooseRun { thread, was, .. } => s.set_run(thread, was),
+                .Door { what: .Begin, .. } => s.doors.entering = "",
                 _ => {},
             }
             // Give the words back rather than losing them.
@@ -500,6 +515,7 @@ priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
             // Looking at a thread is reading it.
             if s.page == .Thread && s.active && s.card(s.open) is .Some(c) && c.unread && c.follows { s.do(.Mark { thread: s.open, mark: "read" }) }
             s.read_board()
+            s.keep_looking()
             if first && s.page == .Inbox { cmds.focus(ui.Id.none()) }
         },
     }
@@ -543,6 +559,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             .LabelText => s.label_text = text,
             .WatchPrompt => s.watch_prompt = text,
             .ModelFind => s.model_find = text,
+            .LoginCode => s.doors.code = text,
             .Find => {
                 s.find = text
                 let words: str = s.find.trim().clone()
@@ -564,6 +581,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             else if s.channel_form || s.label_form || s.assigning || s.watch_form || s.post_menu != 0 { s.close_forms() }
             else if s.draft.focused { cmds.focus(ui.Id.none()) }
             else if s.page == .Topic { cmds.send(.Go(s.back)) }
+            // The thread is still open behind its folder, where it was.
+            else if is_peek(s.page) || is_place(s.page) { s.turn_to(.Thread); s.to_end = s.ended }
             else if s.page != .Inbox && s.page != .SignIn { cmds.send(.Go(.Inbox)) }
         },
         .Step(position) => {
@@ -659,9 +678,11 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.watch_form = false
         },
         .CopyText(text) => s.wish = .Copy { text },
+        .Peek(what) => s.glance(move what),
         .SignIn => if s.key.trim().len() > 0 && !s.signing_in { s.signing_in = true; s.notice = ""; s.jobs.push(.SignIn { address: s.address.clone(), key: s.key.clone() }) },
         .SignOut => {
             s.jobs.push(.SignOut)
+            s.move_place("", "")
             // Whoever signs in next must not find this member's unsent words or searches.
             s.draft = Draft.new("")
             s.kept = []
@@ -674,19 +695,25 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.agent = ""
             s.run = muster.wire.Run {}
             s.choosing = .Nothing
+            s.peek = Peek {}
             s.channel = ""
             s.topic = 0
             s.board = .None
             s.whose = ""
             s.as_task = false
+            s.doors = DoorState {}
             s.close_forms()
         },
         .Window(info) => {
-            if info.focused && !s.active { s.jobs.push(.Appearance) }
+            if info.focused && !s.active { s.jobs.push(.Appearance); if s.place.held > 0 || s.place.served.len() > 0 { s.place.orders.push(.Poke) }; if s.page == .Ports { s.look_for_ports() } }
             s.active = info.focused
         },
+        .Door(what) => s.door(what),
+        .Place(what) => s.about_place(move what, mut cmds),
         .Dismiss => s.notice = "",
         .Tick => s.now_ms += 1000,
         .Again => {},
     }
+    s.watch_doors()
+    s.mind_place()
 }

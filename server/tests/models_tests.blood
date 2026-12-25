@@ -155,7 +155,7 @@ test "a thread goes on with another agent, which is told what happened, and the 
             assert attend_next(o)?
             assert kinds(t)? == "message finish"
 
-            muster.choose_run(c.ana, t, terms.pick(muster.wire.Run { model: "codex/sol", effort: "ultra" }, "")?)?
+            muster.choose_run(c.ana, t, terms.pick(muster.wire.Run { model: "codex/sol", effort: "ultra" }, "")?, terms)?
             assert kinds(t)? == "message finish"
             muster.say(c.ana, t, "And again", true)?
             assert attend_next(o)?
@@ -167,15 +167,15 @@ test "a thread goes on with another agent, which is told what happened, and the 
             assert sql"SELECT session_agent FROM threads WHERE id = $t".scalar<str>()? == "codex"
 
             // A change of mind before the next turn costs nothing: the conversation goes on.
-            muster.choose_run(c.ana, t, terms.pick(muster.wire.Run { model: "claude/opus" }, "")?)?
-            muster.choose_run(c.ana, t, terms.pick(muster.wire.Run { model: "codex/sol", effort: "ultra" }, "")?)?
+            muster.choose_run(c.ana, t, terms.pick(muster.wire.Run { model: "claude/opus" }, "")?, terms)?
+            muster.choose_run(c.ana, t, terms.pick(muster.wire.Run { model: "codex/sol", effort: "ultra" }, "")?, terms)?
             muster.say(c.ana, t, "Once more", true)?
             assert attend_next(o)?
             assert kinds(t)? == "message finish message switched finish message finish"
             let lines: str = std.sys.Fs.read_text("$root/prompts")?
             assert lines.split("another agent worked on it").len() == 2
 
-            let other: Option<()> = try muster.choose_run(c.ben, muster.open_thread(muster.Opening { project: c.project, owner: c.ana, title: "", prompt: "x", private: true, agent: "claude" })?, muster.Pick { agent: "codex" })
+            let other: Option<()> = try muster.choose_run(c.ben, muster.open_thread(muster.Opening { project: c.project, owner: c.ana, title: "", prompt: "x", private: true, agent: "claude" })?, muster.Pick { agent: "codex" }, terms)
             assert other is .None
         }?
     }

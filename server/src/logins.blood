@@ -1,0 +1,676 @@
+/// Signing the agents in and out from the app, for people who are not at the server.
+///
+/// Muster never sees a password and keeps no login. It runs the program's own way to sign in, passes the
+/// link to the person who asked, and hands the program the code they bring back. An attempt lives in
+/// memory only: neither its link nor its code is written to the database, a thread or the server's
+/// output, and what a program says is never repeated, because a code or a key could be in it.
+namespace muster
+
+/// What a program says about its login.
+@derive(Eq, Show)
+pub enum Seen { Unknown, Out, In { kind: str } }
+
+/// What a program is started for.
+@derive(Copy, Eq, Show)
+pub enum Purpose { Look, Enter, Leave }
+
+/// The longest link and the longest code that are passed on. A code can be a whole address.
+const MAX_LINK: u64 = 4_096
+const MAX_CODE: u64 = 4_096
+/// How much of what a program writes is kept while looking for something in it.
+const MAX_HEARD: u64 = 65_536
+
+/// Comes before the agent's id in the detail of a `trouble` event when all that is missing is a sign-in.
+pub const SIGN_IN_FIRST: str = "sign-in "
+
+// ---- one visit to a program ----
+
+/// One run of an agent's program, to look at its login or to change it. It never sends a prompt.
+pub struct Visit {
+    pub agent: Agent,
+    pub purpose: Purpose,
+    pub login: str = GOOGLE,
+    pub out: Vec<str> = [],
+    pub seen: Seen = .Unknown,
+    /// Where to sign in, and what to type there if anything.
+    pub link: str = "",
+    pub code: str = "",
+    /// Set once there is nothing more to hear, and whether it went well.
+    pub over: bool = false,
+    pub well: bool = false,
+    /// Codex's name for the sign-in.
+    priv number: str = "",
+}
+
+/// Whether the program speaks JSON for this. Otherwise it writes for a person at a terminal.
+priv fn Visit.formal(v: Visit) -> bool { v.agent.tongue is .Codex || (v.agent.tongue is .Acp && !(v.purpose is .Enter)) }
+
+pub fn Visit.args(v: Visit, profile: str) -> Vec<str> {
+    match v.agent.tongue {
+        .Claude => match v.purpose { .Look => ["auth", "status"], .Enter => ["auth", "login"], .Leave => ["auth", "logout"] },
+        .Codex => ["app-server"],
+        .Acp => {
+            let args: Vec<str> = antigravity_args(profile)
+            if v.purpose is .Enter { args.push("--login") }
+            args
+        },
+    }
+}
+
+pub fn Visit.new(agent: Agent, purpose: Purpose, login: str) -> Visit {
+    let v: Visit = Visit { agent: agent.clone(), purpose, login: login.clone() }
+    if !v.formal() { return v }
+    if agent.tongue is .Acp {
+        v.out.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"muster\",\"title\":\"Muster\",\"version\":\"0.1.0\"}}}")
+        return v
+    }
+    v.out.push("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"muster\",\"title\":\"Muster\",\"version\":\"0.1.0\"}}}")
+    v.out.push("{\"method\":\"initialized\"}")
+    v.out.push(match purpose {
+        .Look => "{\"id\":2,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}",
+        // The one way to sign in to Codex that does not need a browser on the same machine.
+        .Enter => "{\"id\":2,\"method\":\"account/login/start\",\"params\":{\"type\":\"chatgptDeviceCode\"}}",
+        .Leave => "{\"id\":2,\"method\":\"account/logout\"}",
+    })
+    v
+}
+
+/// A plan or a kind of account as a word to show: `self_serve` is `Self serve`. Empty when it is not a word.
+priv fn shown(word: str) -> str {
+    if word.len() == 0 || word.len() > 40 { return "" }
+    let out: str = ""
+    for i in 0..word.len() {
+        let b: u8 = word.byte(i)
+        if b == '_' || b == '-' || b == ' ' { out.push(" "); continue }
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9') { return "" }
+        let one: str = word[i..i + 1].clone()
+        out.push(if i == 0 { std.text.ascii_upper_str(one) } else { one })
+    }
+    out
+}
+
+/// What `claude auth status` printed. It also names the person and their organization, which stay here.
+priv fn claude_seen(text: str) -> Seen {
+    try {
+        let top: std.json.Cursor = std.json.Cursor.new(text)
+        if !top.bool_or("loggedIn", false)? { return .Out }
+        let how: str = top.opt_str("authMethod")? ?? ""
+        let plan: str = shown(top.opt_str("subscriptionType")? ?? "")
+        .In { kind: match how {
+            h if h == "claude.ai" => if plan.len() > 0 { "Claude $plan" } else { "Claude subscription" },
+            h if h == "api_key" || h == "api_key_helper" => "API key",
+            h if h == "oauth_token" => "Long-lived token",
+            h if h == "third_party" => "Another provider",
+            _ => "",
+        } }
+    } catch { std.json.Bad { .. } => .Unknown }
+}
+
+/// Takes in a line of JSON from the program.
+pub fn Visit.hear(mut v: Visit, line: str) {
+    if v.over || !line.trim().starts_with("{") { return }
+    try {
+        let top: std.json.Cursor = std.json.Cursor.new(line)
+        if v.agent.tongue is .Codex { v.hear_codex(top)? } else { v.hear_acp(top)? }
+    } catch { std.json.Bad { .. } => {} }
+}
+
+priv fn Visit.hear_codex(mut v: Visit, top: std.json.Cursor) fails { std.json.Bad } {
+    if v.purpose is .Enter && top.str_or("method", "")? == "account/login/completed" {
+        let told: std.json.Cursor = top.field("params")?
+        let which: str = told.opt_str("loginId")? ?? ""
+        if which.len() > 0 && which != v.number { return }
+        v.well = told.bool_or("success", false)?
+        v.over = true
+        return
+    }
+    if top.i64_or("id", 0)? != 2 { return }
+    if top.opt_field("error")? is .Some(_) { v.over = true; return }
+    let result: std.json.Cursor = top.field("result")?
+    if v.purpose is .Enter {
+        v.number = result.str_or("loginId", "")?
+        let link: str = result.str_or("verificationUrl", "")?
+        let code: str = result.str_or("userCode", "")?
+        if safe_link(link, places(v.agent.tongue)) && is_code(code) && code.len() <= 40 { v.link = link; v.code = code } else { v.over = true }
+        return
+    }
+    v.over = true
+    v.well = true
+    if v.purpose is .Leave { return }
+    let account: Option<std.json.Cursor> = result.opt_field("account")?
+    v.seen = match account {
+        .None => if result.bool_or("requiresOpenaiAuth", true)? { .Out } else { .In { kind: "Another provider" } },
+        .Some(a) => match a.str_or("type", "")? {
+            t if t == "chatgpt" => { let plan: str = shown(a.opt_str("planType")? ?? ""); .In { kind: if plan.len() > 0 && plan != "Unknown" { "ChatGPT $plan" } else { "ChatGPT" } } },
+            t if t == "apiKey" => .In { kind: "API key" },
+            t if t == "amazonBedrock" => .In { kind: "Amazon Bedrock" },
+            _ => .In { kind: "" },
+        },
+    }
+}
+
+priv fn Visit.hear_acp(mut v: Visit, top: std.json.Cursor) fails { std.json.Bad } {
+    if top.str_or("method", "")?.len() > 0 { return }
+    let number: i64 = top.i64_or("id", 0)?
+    let refused: bool = top.opt_field("error")? is .Some(_)
+    if number == 1 && !refused {
+        v.out.push(if v.purpose is .Leave { "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"logout\",\"params\":{}}" }
+            else { "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"authenticate\",\"params\":{\"methodId\":${std.json.encode(v.login)}}}" })
+        return
+    }
+    if number != 1 && number != 2 { return }
+    v.over = true
+    v.well = number == 2 && !refused
+    if v.purpose is .Look && number == 2 { v.seen = if refused { .Out } else { .In { kind: "Google account" } } }
+}
+
+/// Takes in what the program wrote for people, once more of it is there. Returns what is worth keeping.
+pub fn Visit.read(mut v: Visit, text: str) -> str {
+    if v.purpose is .Enter && v.link.len() == 0 { v.link = find_link(text, places(v.agent.tongue)) }
+    // Nothing after the link matters, and a code could be repeated there.
+    if v.purpose is .Enter && v.link.len() > 0 { return "" }
+    if text.len() <= MAX_HEARD { return text.clone() }
+    text[text.floor_char_boundary(text.len() - MAX_HEARD / 2)..].clone()
+}
+
+// ---- links and codes ----
+
+/// Where each program has people sign in. A link to anywhere else is not passed on, whatever it is for.
+priv fn places(t: Tongue) -> Vec<str> {
+    match t {
+        .Claude => ["claude.ai", "claude.com", "anthropic.com"],
+        .Codex => ["openai.com", "chatgpt.com"],
+        .Acp => ["google.com", "antigravity.google"],
+    }
+}
+
+/// Whether `b` can stand in an address as it is.
+priv fn in_link(b: u8) -> bool { b > ' ' && b < 0x7f && b != '"' && b != '<' && b != '>' && b != '\\' && b != '^' && b != '`' && !(b >= '{' && b <= '}') }
+
+/// Whether `link` is an `https` address at one of `places` or below it, with nothing in it that a browser
+/// could read as another host.
+pub fn safe_link(link: str, places: [str]) -> bool {
+    if !link.starts_with("https://") || link.len() > MAX_LINK { return false }
+    let end: u64 = link.len()
+    for i in 8..link.len() {
+        let b: u8 = link.byte(i)
+        if !in_link(b) { return false }
+        if end < link.len() { continue }
+        if b == '/' || b == '?' || b == '#' { end = i }
+        else if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '.' || b == '-') { return false }
+    }
+    let host: str = link[8..end].clone()
+    places.any({ p => host == p || host.ends_with(".$p") })
+}
+
+/// The first link in `text` that leads to one of `places`. One that may still be arriving does not count.
+pub fn find_link(text: str, places: [str]) -> str {
+    let from: u64 = 0
+    loop {
+        let start: u64 = text.find_from("https://", from) catch { NotFound => return "" }
+        let end: u64 = start
+        while end < text.len() && in_link(text.byte(end)) { end += 1 }
+        if end == text.len() { return "" }
+        let link: str = text[start..end].clone()
+        if safe_link(link, places) { return link }
+        from = start + 8
+    }
+}
+
+/// Whether `code` can be handed to a program as one line: no spaces, and nothing a terminal would act on.
+pub fn is_code(code: str) -> bool {
+    if code.len() == 0 || code.len() > MAX_CODE { return false }
+    for i in 0..code.len() { let b: u8 = code.byte(i); if b <= ' ' || b >= 0x7f { return false } }
+    true
+}
+
+// ---- the doors ----
+
+/// How far an attempt to sign in has come.
+@derive(Copy, Eq, Show)
+pub enum Stage { Starting, Waiting, Done, Failed, Cancelled, Late }
+
+pub fn Stage.word(s: Stage) -> str {
+    match s { .Starting => "starting", .Waiting => "waiting", .Done => "done", .Failed => "failed", .Cancelled => "cancelled", .Late => "late" }
+}
+
+priv fn Stage.open(s: Stage) -> bool { s is .Starting || s is .Waiting }
+
+/// One attempt to sign an agent in. It belongs to the member who began it.
+pub struct Attempt {
+    pub id: i64,
+    pub member: i64,
+    pub who: str,
+    pub stage: Stage = .Starting,
+    pub link: str = "",
+    pub code: str = "",
+    /// What the person pasted, until the program has it.
+    pub reply: str = "",
+    pub sent: bool = false,
+    pub why: str = "",
+    pub ended_ms: i64 = 0,
+}
+
+/// How far a sign-out has come.
+@derive(Copy, Eq, Show)
+pub enum Parting { No, Asked, Left, Stayed }
+
+/// Whether an agent can be used on this server.
+@derive(Copy, Eq, Show)
+pub enum Presence { Missing, Unused, Used }
+
+/// One agent's login, as far as this server knows.
+pub struct Door {
+    pub agent: Agent,
+    pub presence: Presence = .Used,
+    /// It works with a key from the server's settings.
+    pub fixed: bool = false,
+    pub seen: Seen = .Unknown,
+    /// When it was last asked. It is asked again when `wanted`.
+    pub looked_ms: i64 = 0,
+    pub wanted: bool = true,
+    pub attempt: Option<Attempt> = .None,
+    pub parting: Parting = .No,
+    pub parted_ms: i64 = 0,
+    pub parted_by: str = "",
+    /// Somebody signed in, and its models have not been asked for since.
+    pub fresh: bool = false,
+}
+
+/// Every agent Muster knows, whether or not it can be used here.
+pub fn doors(office: Office) -> Vec<Door> needs { std.sys.Process } {
+    let out: Vec<Door> = []
+    for a in known_agents() {
+        if office.agents.find({ o => o.id == a.id }) is .Some(used) {
+            let fixed: bool = a.tongue is .Acp && office.login == GEMINI_KEY
+            out.push(Door { agent: used.clone(), fixed, wanted: !fixed, seen: if fixed { .In { kind: "Gemini API key" } } else { .Unknown } })
+            continue
+        }
+        let cmd: std.sys.Command = std.sys.command("/bin/sh")
+        for part in ["-c", "command -v \"$$1\" > /dev/null && echo yes", "sh", a.program.clone()] { std.sys.arg(mut cmd, part) }
+        cmd.env = .Some(office.env.clone())
+        std.sys.timeout(mut cmd, 5_000_000_000)
+        let there: bool = try { std.sys.decode_utf8_lossy(std.sys.run_bytes(cmd, 100)?.stdout).trim() == "yes" } catch { std.sys.IoError { .. } => false }
+        out.push(Door { agent: a.clone(), presence: if there { .Unused } else { .Missing }, wanted: false })
+    }
+    out
+}
+
+priv fn find_door(list: [Door], agent: str) -> u64 fails { Refused } {
+    for i in 0..list.len() { if list[i].agent.id == agent { return i } }
+    fail .Missing
+}
+
+/// The door of an agent whose login can be changed, if nothing is being done about it.
+priv fn free_door(list: [Door], agent: str) -> u64 fails { Refused } {
+    let i: u64 = find_door(list, agent)?
+    let name: str = list[i].agent.name.clone()
+    if list[i].presence is .Missing { fail .Invalid { why: "$name is not installed on the server." } }
+    if list[i].presence is .Unused { fail .Invalid { why: "This server's settings leave $name out." } }
+    if list[i].fixed { fail .Invalid { why: "$name uses a key from the server's settings, so there is nothing to sign in to or out of." } }
+    if list[i].parting is .Asked { fail .Invalid { why: "$name is being signed out. Wait a moment." } }
+    if list[i].attempt is .Some(a) { if a.stage.open() { fail .Invalid { why: "${a.who} is already signing $name in." } } }
+    i
+}
+
+/// Begins an attempt for `me`, unless there is one.
+pub fn begin_login(mut list: Vec<Door>, agent: str, me: Member, at: i64) fails { Refused } {
+    let i: u64 = free_door(list, agent)?
+    let last: i64 = match list[i].attempt { .Some(a) => a.id, .None => 0 }
+    list[i].attempt = .Some(Attempt { id: if at > last { at } else { last + 1 }, member: me.id, who: me.name.clone() })
+    list[i].parting = .No
+}
+
+/// Asks for a sign-out.
+pub fn end_login(mut list: Vec<Door>, agent: str, me: Member) fails { Refused } {
+    let i: u64 = free_door(list, agent)?
+    list[i].attempt = .None
+    list[i].parting = .Asked
+    list[i].parted_by = me.name.clone()
+}
+
+/// The attempt `me` began, if it is `id` and still under way.
+priv fn own_attempt(d: Door, me: i64, id: i64) -> Attempt fails { Refused } {
+    let .Some(a) = d.attempt else { fail .Missing }
+    if a.member != me || a.id != id { fail .Missing }
+    if !a.stage.open() { fail .TooLate }
+    a.clone()
+}
+
+/// Takes the code `me` brought back.
+pub fn hand_in_code(mut list: Vec<Door>, agent: str, me: i64, id: i64, code: str) fails { Refused } {
+    let i: u64 = find_door(list, agent)?
+    let a: Attempt = own_attempt(list[i], me, id)?
+    if !(a.stage is .Waiting) || a.code.len() > 0 { fail .TooLate }
+    let said: str = code.trim().clone()
+    if !is_code(said) { fail .Invalid { why: "That does not look like the code. Copy all of it from the page, and paste it again." } }
+    a.reply = said
+    a.sent = true
+    list[i].attempt = .Some(a)
+}
+
+pub fn cancel_login(mut list: Vec<Door>, agent: str, me: i64, id: i64, at: i64) fails { Refused } {
+    let i: u64 = find_door(list, agent)?
+    close_attempt(mut list[i], own_attempt(list[i], me, id)?.id, .Cancelled, "", at)
+}
+
+/// Ends the attempt `id` if it is still open, and forgets its link and codes.
+priv fn close_attempt(mut d: Door, id: i64, stage: Stage, why: str, at: i64) {
+    let .Some(a) = d.attempt else { return }
+    if a.id != id || !a.stage.open() { return }
+    d.attempt = .Some(Attempt { id, member: a.member, who: a.who.clone(), stage, why: why.clone(), ended_ms: at })
+}
+
+/// How long the app is told how the last attempt ended.
+const NEWS_MS: i64 = 300_000
+/// How old an answer may be before asking again when someone looks.
+const STALE_MS: i64 = 20_000
+
+/// What `me` gets to see of a door.
+pub fn Door.wire(d: Door, me: i64, at: i64) -> muster.wire.Login {
+    let w: muster.wire.Login = muster.wire.Login {
+        agent: d.agent.id.clone(),
+        name: d.agent.name.clone(),
+        fixed: d.fixed,
+        state: match d.presence {
+            .Missing => "missing",
+            .Unused => "unused",
+            .Used => match d.seen { .In { .. } => "in", .Out => "out", .Unknown => if d.looked_ms > 0 { "unknown" } else { "" } },
+        },
+        kind: match d.seen { .In { kind } => kind.clone(), _ => "" },
+    }
+    if !(d.parting is .No) && (d.parting is .Asked || at - d.parted_ms < NEWS_MS) {
+        w.stage = match d.parting { .Asked => "leaving", .Left => "left", _ => "stayed" }
+        w.who = d.parted_by.clone()
+        if d.parting is .Stayed { w.why = "${d.agent.name} is still signed in. It may be using a key from the server's settings." }
+    }
+    let .Some(a) = d.attempt else { return w }
+    if !a.stage.open() && at - a.ended_ms >= NEWS_MS { return w }
+    w.stage = a.stage.word()
+    w.who = a.who.clone()
+    if a.member != me { return w }
+    w.attempt = a.id
+    w.why = a.why.clone()
+    w.link = a.link.clone()
+    w.code = a.code.clone()
+    w.asks = a.stage is .Waiting && a.code.len() == 0
+    w.sent = a.sent
+    w
+}
+
+/// Whether somebody signed `agent` in since this was last asked.
+pub fn newly_in(hall: std.sync.Mutex<Vec<Door>>, agent: str) -> bool {
+    hall.with({ mut list =>
+        let fresh: bool = false
+        for i in 0..list.len() { if list[i].agent.id == agent && list[i].fresh { fresh = true; list[i].fresh = false } }
+        fresh
+    })
+}
+
+// ---- running the programs ----
+
+/// How long things may take.
+@derive(Copy)
+pub struct Patience {
+    /// From starting the program until it has said where to sign in.
+    pub link_ms: i64 = 60_000,
+    /// The whole attempt. Codes stop working after ten or fifteen minutes anyway.
+    pub login_ms: i64 = 600_000,
+    pub look_ms: i64 = 45_000,
+}
+
+/// How a run of a program came to its end. `Mute` is one that never said where to sign in.
+@derive(Copy, Eq, Show)
+priv enum Finale { Over, Cancelled, Late, Mute, Broken }
+
+/// Passes on what the program said to the person who began attempt `id`, and takes the code they
+/// brought. Nothing once the attempt is over.
+priv fn exchange(hall: std.sync.Mutex<Vec<Door>>, at: u64, id: i64, v: Visit) -> Option<str> {
+    hall.with({ mut list =>
+        let .Some(a) = list[at].attempt else { return Option<str>.None }
+        if a.id != id || !a.stage.open() { return Option<str>.None }
+        if a.stage is .Starting && v.link.len() > 0 { a.stage = .Waiting; a.link = v.link.clone(); a.code = v.code.clone() }
+        let reply: str = a.reply.clone()
+        a.reply = ""
+        list[at].attempt = .Some(a.clone())
+        .Some(reply)
+    })
+}
+
+/// Runs the program for `v`. It and everything it started has ended when this returns, however it does.
+/// `marks` is a folder that says what is running, for [[end_logins]].
+priv fn visit(mut v: Visit, hall: std.sync.Mutex<Vec<Door>>, at: u64, id: i64, office: Office, marks: str, patience: Patience) -> Finale needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let acp: bool = v.agent.tongue is .Acp
+    let entering: bool = v.purpose is .Enter
+    let mark: str = "$marks/${v.agent.id}"
+    let env: Vec<str> = if acp { antigravity_env(office.env, office.profile, office.login) } else { [e.clone() for e in office.env if !e.starts_with("BROWSER=")] }
+    // A browser on the server would open where nobody sees it.
+    if !acp { env.push("BROWSER=/usr/bin/true") }
+    let cmd: std.sys.Command = std.sys.command(v.agent.program)
+    for a in v.args(office.profile) { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, office.work)
+    cmd.env = .Some(env)
+    let child: std.sys.IoChild = try {
+        std.sys.Fs.make_dir_all(office.work)?
+        std.sys.Fs.make_dir_all(marks)?
+        if acp { make_profile(office.profile)? }
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch { std.sys.IoError { .. } => return .Broken }
+    let pid: str = "${child.pid()}"
+    let began: i64 = now_ms()
+    let end: Finale = try {
+        std.sys.write_text(mark, "$pid ${started(pid)}")?
+        v.accompany(mut child, hall, at, id, began, patience)?
+    } catch { std.sys.IoError { .. } => if std.tasks.scope_cancelled() { .Cancelled } else if entering && v.link.len() == 0 { .Mute } else { .Over } }
+    fell([pid])
+    child.abort()
+    std.sys.Fs.remove(mark) ?? ()
+    end
+}
+
+priv fn Visit.accompany(mut v: Visit, mut child: std.sys.IoChild, hall: std.sync.Mutex<Vec<Door>>, at: u64, id: i64, began: i64, patience: Patience) -> Finale needs { std.sys.Clock } fails { std.sys.IoError } {
+    let entering: bool = v.purpose is .Enter
+    let heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    let aside: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ended: Option<std.sys.Exit> = .None
+    while !v.over {
+        if std.tasks.scope_cancelled() { return .Cancelled }
+        let spent: i64 = now_ms() - began
+        if entering && v.link.len() == 0 && spent > patience.link_ms { return .Mute }
+        if spent > (if entering { patience.login_ms } else { patience.look_ms }) { return .Late }
+        for line in v.out { child.write_all("$line\n")? }
+        v.out.clear()
+        // Asked before reading, so that whatever it wrote last is still read.
+        if !v.formal() { ended = child.try_wait()? }
+        let got: u64 = child.read_stdout_within(mut heard, TICK_NS) catch {
+            std.sys.IoError { kind, path } => if kind is .TimedOut { 1 } else { fail std.sys.IoError { kind, path } },
+        }
+        let _ = child.read_stderr_within(mut aside, 1_000_000) catch { std.sys.IoError { .. } => 0 }
+        if v.formal() {
+            let from: u64 = 0
+            for k in 0..heard.len() {
+                if heard.byte(k) != '\n' { continue }
+                v.hear(heard.to_str_range(from, k) ?? "")
+                from = k + 1
+            }
+            if from > 0 { heard = std.bytes.Bytes.from_vec(heard.view_range(from, heard.len()).to_vec()) }
+            // It would wait for someone at a browser.
+            let warned: bool = v.agent.tongue is .Acp && (move aside.into_str_lossy()).contains(SIGN_IN_LINK)
+            aside = std.bytes.Bytes.new()
+            if warned { v.seen = .Out; v.over = true }
+        } else {
+            let said: str = move heard.into_str_lossy()
+            let kept: str = v.read(said)
+            heard = std.bytes.Bytes.new()
+            heard.push_str(kept)
+            let murmured: str = move aside.into_str_lossy()
+            let beside: str = v.read(murmured)
+            aside = std.bytes.Bytes.new()
+            aside.push_str(beside)
+        }
+        if entering {
+            let .Some(reply) = exchange(hall, at, id, v) else { return .Cancelled }
+            if reply.len() > 0 { child.write_all("$reply\n")? }
+        }
+        if got == 0 || heard.len() > MAX_LINE { break }
+        if ended is .Some(_) { break }
+    }
+    if v.formal() { return if entering && v.link.len() == 0 { .Mute } else { .Over } }
+    if ended is .None { ended = child.wait_within(5_000_000_000)? }
+    if ended is .Some(e) { if e is .Code { code } { v.well = code == 0 } }
+    if v.agent.tongue is .Claude && v.purpose is .Look { let said: str = move heard.into_str_lossy(); v.seen = claude_seen(said) }
+    if entering && v.link.len() == 0 && !v.well { .Mute } else { .Over }
+}
+
+/// Asks the program whether it is signed in, and writes down the answer.
+priv fn look(hall: std.sync.Mutex<Vec<Door>>, at: u64, agent: Agent, office: Office, marks: str, patience: Patience) -> Seen needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let v: Visit = Visit.new(agent, .Look, office.login)
+    let _ = visit(mut v, hall, at, 0, office, marks, patience)
+    let seen: Seen = v.seen.clone()
+    let now: i64 = now_ms()
+    hall.with({ mut list => list[at].seen = seen.clone(); list[at].looked_ms = now; list[at].wanted = false })
+    seen
+}
+
+priv fn enter(hall: std.sync.Mutex<Vec<Door>>, at: u64, agent: Agent, id: i64, who: str, office: Office, marks: str, patience: Patience) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let v: Visit = Visit.new(agent, .Enter, office.login)
+    let end: Finale = visit(mut v, hall, at, id, office, marks, patience)
+    if std.tasks.scope_cancelled() { return }
+    let name: str = agent.name.clone()
+    // The program's word is checked, because everyone's work depends on it.
+    let well: bool = !(look(hall, at, agent, office, marks, patience) is .Out) && end is .Over && v.well
+    let (stage, why): (Stage, str) = match end {
+        .Cancelled => (Stage.Cancelled, ""),
+        .Late => (Stage.Late, "The sign-in was not finished in time. Start again when you are ready."),
+        .Broken => (Stage.Failed, "$name could not be started on the server."),
+        .Mute => (Stage.Failed, if agent.tongue is .Codex { "Codex did not give a code to sign in with. Device code sign-in may be off for the account: turn it on in ChatGPT's security settings, then start again." } else { "$name did not say where to sign in. Start again, or run “${agent.sign_in}” on the server." }),
+        .Over => if well { (Stage.Done, "") } else { (Stage.Failed, "$name did not accept the sign-in. Start again, and use the new link.") },
+    }
+    let now: i64 = now_ms()
+    hall.with({ mut list => close_attempt(mut list[at], id, stage, why, now); if well { list[at].fresh = true } })
+    log_event("info", if well { "an agent was signed in" } else { "a sign-in ended" }, [("agent", agent.id.clone()), ("by", who.clone()), ("how", stage.word())])
+}
+
+priv fn leave_door(hall: std.sync.Mutex<Vec<Door>>, at: u64, agent: Agent, who: str, office: Office, marks: str, patience: Patience) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let v: Visit = Visit.new(agent, .Leave, office.login)
+    let _ = visit(mut v, hall, at, 0, office, marks, patience)
+    if std.tasks.scope_cancelled() { return }
+    let gone: bool = look(hall, at, agent, office, marks, patience) is .Out
+    let now: i64 = now_ms()
+    hall.with({ mut list => list[at].parting = if gone { .Left } else { .Stayed }; list[at].parted_ms = now })
+    log_event("info", if gone { "an agent was signed out" } else { "a sign-out did not work" }, [("agent", agent.id.clone()), ("by", who.clone())])
+}
+
+/// What is to be done at a door next.
+priv enum Chore { Rest, Look, Enter { id: i64, who: str }, Leave { who: str } }
+
+priv fn next_chore(d: Door) -> Chore {
+    if !(d.presence is .Used) || d.fixed { return .Rest }
+    if d.parting is .Asked { return .Leave { who: d.parted_by.clone() } }
+    if d.attempt is .Some(a) { if a.stage is .Starting { return .Enter { id: a.id, who: a.who.clone() } } }
+    if d.wanted { .Look } else { .Rest }
+}
+
+/// Does whatever is asked for at the door of the agent at `at`, one thing at a time, until the scope ends.
+pub fn keep_door(hall: std.sync.Mutex<Vec<Door>>, at: u64, office: Office, marks: str, patience: Patience) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let agent: Agent = hall.with({ mut list => list[at].agent.clone() })
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        match hall.with({ mut list => next_chore(list[at]) }) {
+            .Rest => std.sys.Clock.sleep(std.time.millis(200)),
+            .Look => { let _ = look(hall, at, agent, office, marks, patience) },
+            .Enter { id, who } => enter(hall, at, agent, id, who, office, marks, patience),
+            .Leave { who } => leave_door(hall, at, agent, who, office, marks, patience),
+        }
+    }
+}
+
+/// Ends the programs that `marks` says are running. Call it when the server stops, and when it starts
+/// in case it was cut off last time.
+pub fn end_logins(marks: str) needs { std.sys.Process, std.sys.Fs } {
+    let pids: Vec<str> = []
+    for a in known_agents() {
+        let path: str = "$marks/${a.id}"
+        let mark: str = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        let parts = mark.split_once(" ") catch { NotFound => continue }
+        if parts.after.len() > 0 && started(parts.before) == parts.after { pids.push(parts.before.clone()) }
+        std.sys.Fs.remove(path) ?? ()
+    }
+    fell(pids)
+}
+
+// ---- who may ----
+
+/// The one member who may sign agents in and out: the first, who set the server up. Everybody's agents
+/// work on these accounts, so whoever could change them could read what others ask by putting in an
+/// account of their own, or stop everyone's work. There are no roles yet to say it any other way.
+pub fn keeper() -> Option<Member> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, handle, name FROM members ORDER BY id LIMIT 1".query_opt<Member>()?
+}
+
+/// Whoever `pass` belongs to, if they may change a login.
+priv fn keeper_only(pass: str) -> Member needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { http.Answered } {
+    let me: Member = reader(pass)?
+    let first: Option<Member> = try { keeper()? } catch { e => fail trouble("a sign-in", "$e") }
+    let .Some(k) = first else { fail signed_out() }
+    if k.id != me.id { fail no(403, "Only ${k.name}, who set this server up, can sign its agents in or out.") }
+    me
+}
+
+priv fn turned_away(r: Refused) -> http.Answered {
+    match r {
+        .SignedOut => signed_out(),
+        .Missing => no(404, "That sign-in is not there any more."),
+        .TooLate => no(409, "That sign-in is over. Start again."),
+        .Invalid { why } => no(400, why),
+    }
+}
+
+pub layer Porch(hall: std.sync.Mutex<Vec<Door>>): muster.wire.Doors needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    fn logins(pass: str) -> muster.wire.Logins fails { http.Answered } {
+        let me: Member = reader(pass)?
+        let first: Option<Member> = try { keeper()? } catch { e => fail trouble("logins", "$e") }
+        let at: i64 = now_ms()
+        let list: Vec<muster.wire.Login> = hall.with({ mut list =>
+            for i in 0..list.len() { if list[i].presence is .Used && !list[i].fixed && at - list[i].looked_ms > STALE_MS { list[i].wanted = true } }
+            [d.wire(me.id, at) for d in list]
+        })
+        muster.wire.Logins { logins: list, may: match first { .Some(k) => k.id == me.id, .None => false }, keeper: match first { .Some(k) => k.name.clone(), .None => "" } }
+    }
+
+    fn begin(agent: str, pass: str) -> () fails { http.Answered } {
+        let me: Member = keeper_only(pass)?
+        let at: i64 = now_ms()
+        try { hall.with({ mut list => begin_login(mut list, agent, me, at)? }) } catch { r => fail turned_away(r) }
+    }
+
+    fn hand_in(agent: str, pass: str, ask: muster.wire.LoginWord) -> () fails { http.Answered } {
+        let me: Member = keeper_only(pass)?
+        try { hall.with({ mut list => hand_in_code(mut list, agent, me.id, ask.attempt, ask.code)? }) } catch { r => fail turned_away(r) }
+    }
+
+    fn cancel(agent: str, pass: str, ask: muster.wire.LoginWord) -> () fails { http.Answered } {
+        let me: Member = keeper_only(pass)?
+        let at: i64 = now_ms()
+        try { hall.with({ mut list => cancel_login(mut list, agent, me.id, ask.attempt, at)? }) } catch { r => fail turned_away(r) }
+    }
+
+    fn end(agent: str, pass: str) -> () fails { http.Answered } {
+        let me: Member = keeper_only(pass)?
+        try { hall.with({ mut list => end_login(mut list, agent, me)? }) } catch { r => fail turned_away(r) }
+    }
+}
+
+const DOORS_PATH: str = "/v1/logins"
+
+priv fn doors_router() -> http.Router needs { muster.wire.Doors } fails { http.RouteConflict } { provide { muster.wire.Doors.App } { http.compile_app()? } }
+
+/// Answers what is under `/v1/logins` and leaves everything else to the app it wraps.
+pub layer WithDoors: http.App needs { http.App, muster.wire.Doors } fails { http.RouteConflict } {
+    let ours: http.Router = doors_router()?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let path: str = std.bytes.to_str(req.path()) ?? ""
+        if path == DOORS_PATH || path.starts_with("$DOORS_PATH/") { provide { muster.wire.Doors.App } { http.dispatch(ours, mut req) } } else { http.App.handle(mut req) }
+    }
+}

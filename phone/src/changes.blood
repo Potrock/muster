@@ -1,0 +1,146 @@
+/// The phone's pages for what is in a thread's folder: what changed, one file's changes, the files and one file.
+namespace muster.phone
+
+/// What scrolls on these pages, for drawing it anew where it was scrolled to.
+pub fn list_id(p: Phone) -> ui.Id { ui.key("phone").child("body").child(if p.s.page == .Files || p.s.page == .Sheet { "files" } else { "changes" }).child(p.s.list_key()) }
+pub fn text_id(p: Phone) -> ui.Id { ui.key("phone").child("body").child(if p.s.page == .Files || p.s.page == .Sheet { "sheet" } else { "diff" }).child(p.s.text_key()) }
+
+/// The way from a thread to what changed in it, at the end of its log.
+pub fn changes_row(mut v: ui.View<muster.app.Msg>, p: Pen, t: muster.wire.Tally) {
+    if !t.open || t.files == 0 { return }
+    let l: muster.app.Look = p.l
+    v.row("changes", ui.Box { w: muster.app.pt(p.col()), h: muster.app.pt(p.z(52.0)), align: .Center, gap: 10.0, style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0), ..l.offer(false, 16.0) }) }) { mut v =>
+        v.on_click(.Peek(.Changes))
+        v.describe(0, "See what changed: ${muster.app.count(t.files, "file")}, ${muster.app.count(t.added, "line")} added, ${t.removed} removed")
+        muster.app.icon(mut v, "g", .Branch, 18.0, l.soft)
+        muster.app.words(mut v, "t", "${muster.app.count(t.files, "file")} changed", p.z(15.5), muster.app.MEDIUM, l.text)
+        v.space()
+        if t.added + t.removed > 0 { muster.app.counts(mut v, l, "c", t.added, t.removed, p.z(14.5)) }
+        muster.app.icon(mut v, "in", .Chevron, 15.0, l.faint)
+    }
+}
+
+/// Code is easiest to read on one plain colour. Next to another page, the half they are on has one already.
+priv fn ground_of(p: Pen) -> ui.Style { ui.Style { bg: if p.two { .None } else { .Some(p.l.panel) } } }
+
+/// What floats over the top of these pages.
+fn Pen.under_head(p: Pen) -> f32 { p.top + HEAD + 8.0 }
+
+fn rows(p: Pen, h: f32, above: f32) -> muster.app.Rows {
+    muster.app.Rows { l: p.l, w: p.col(), h: p.z(h), size: p.z(16.0), side: INNER, tall: p.h, above, up: false, open: .Some(chosen(p, true)) }
+}
+
+/// The room between the edge of a row and what it says.
+const INNER: f32 = 12.0
+
+/// Something as wide as the page's column, in a list that goes from edge to edge.
+@inline
+fn inside(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, body: |mut ui.View<muster.app.Msg>| -> ()) {
+    v.col(key, ui.Box { w: muster.app.pt(p.w), pad: ui.Insets { left: p.side() } }) { mut v => body(mut v) }
+}
+
+fn paragraph(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, text: str) {
+    v.col(key, ui.Box { w: muster.app.pt(p.w), pad: ui.Insets.xy(p.side(), 12.0) }) { mut v => say(mut v, p, "t", text, 15.0, p.l.soft, p.col()) }
+}
+
+fn pause(mut v: ui.View<muster.app.Msg>, p: Pen) {
+    v.row("wait", ui.Box { w: muster.app.pt(p.w), pad: ui.Insets.xy(p.side(), 0.0) }) { mut v => waiting(mut v, p) }
+}
+
+/// Something small to copy, which says so by its icon.
+fn copied(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, name: str, glyph: muster.app.Glyph, text: str) {
+    let room: f32 = p.col() - 2.0 * INNER
+    let style: ui.Style = ui.Style { pad: ui.Insets.xy(INNER, 0.0), ..pressable(p) }
+    inside(mut v, p, key) { mut v =>
+        v.row("b", ui.Box { w: muster.app.pt(p.col()), h: muster.app.pt(TOUCH), align: .Center, gap: 9.0, style: v.style(style) }) { mut v =>
+            v.on_click(.CopyText(text.clone()))
+            v.describe(0, "$name: $text")
+            muster.app.icon(mut v, "g", glyph, 16.0, p.l.faint)
+            muster.app.line(mut v, "t", text, p.z(14.5), muster.app.REGULAR, p.l.soft, room - 50.0)
+            v.space()
+            muster.app.icon(mut v, "copy", .Copy, 16.0, p.l.faint)
+        }
+    }
+}
+
+fn changes(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
+    let s: muster.app.State = ph.s
+    v.scroll(s.list_key(), ui.Box { w: .Fill, h: .Fill, style: v.style(ground_of(p)) }) { mut v =>
+        v.col("column", ui.Box { w: muster.app.pt(p.w), pad: ui.Insets { top: p.under_head(), bottom: p.bottom + 28.0 } }) { mut v =>
+            if s.peek.changes is .Some(c) { if c.branch.len() > 0 { copied(mut v, p, "branch", "Copy the branch’s name", .Branch, c.branch) } }
+            match s.no_changes() {
+                .None => pause(mut v, p),
+                .Some(why) => if why.len() > 0 { paragraph(mut v, p, "why", why) } else {
+                    if s.peek.changes is .Some(c) { if c.note.len() > 0 { paragraph(mut v, p, "note", c.note) } }
+                    inside(mut v, p, "files") { mut v => muster.app.changed_rows(mut v, rows(p, 62.0, p.under_head() + TOUCH), s, ph.two() && s.page == .Diff) }
+                },
+            }
+        }
+    }
+    let sub: str = if s.peek.changes is .Some(c) && c.compared && c.tally.files > 0 { "${muster.app.count(c.tally.files, "file")}, +${c.tally.added} −${c.tally.removed}" } else { "" }
+    head(mut v, p, "Changes", sub, 1.0) { mut v => round(mut v, p, "files", "All files", .Folder, false, .Peek(.Folder { path: "" })) }
+}
+
+/// Code takes the whole width of a page. Beside another page it keeps to the column, clear of the fold.
+fn set(p: Pen) -> muster.app.Type { muster.app.Type { l: p.l, w: if p.two { p.col() } else { p.w }, tall: p.h, above: p.under_head() + TOUCH, size: p.z(12.5), lead: p.z(20.0), fold: TOUCH } }
+
+fn lines(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) {
+    if p.two { inside(mut v, p, "lines") { mut v => muster.app.text_body(mut v, s, set(p), 0.0) } } else { muster.app.text_body(mut v, s, set(p), p.side()) }
+}
+
+fn diff(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
+    let s: muster.app.State = ph.s
+    let path: str = s.peek.path.clone()
+    let f: Option<muster.wire.Changed> = s.changed_here()
+    v.scroll(s.text_key(), ui.Box { w: .Fill, h: .Fill, style: v.style(ground_of(p)) }) { mut v =>
+        v.col("column", ui.Box { w: muster.app.pt(p.w), pad: ui.Insets { top: p.under_head(), bottom: p.bottom + 28.0 } }) { mut v =>
+            copied(mut v, p, "path", "Copy the path", .File, path)
+            if f is .Some(c) && c.kind == "moved" { paragraph(mut v, p, "was", "Moved from ${c.was}") }
+            lines(mut v, p, s)
+            // Reading on should not need the list in between.
+            if s.peek.changes is .Some(all) && s.text_here() is .Some(_) {
+                for i in 1..all.files.len() {
+                    if all.files[i - 1].path != path { continue }
+                    let next: muster.wire.Changed = all.files[i]
+                    v.col("next", ui.Box { w: muster.app.pt(p.w), pad: ui.Insets { left: p.side(), right: p.side(), top: 20.0 } }) { mut v =>
+                        button(mut v, p, "b", "Next: ${muster.app.name_part(next.path)}", .Plain, p.col(), .Peek(.Diff { path: next.path.clone(), was: next.was.clone() }))
+                    }
+                }
+            }
+        }
+    }
+    // What was deleted and what has no lines cannot be read.
+    let gone: bool = f is .Some(c) && (c.kind == "gone" || c.binary)
+    let sub: str = if f is .Some(c) {
+        let fate: str = match c.kind { k if k == "new" => "New, ", k if k == "gone" => "Deleted, ", k if k == "moved" => "Moved, ", _ => "" }
+        "$fate${if c.binary { "binary" } else if c.added + c.removed == 0 { "no lines changed" } else { "+${c.added} −${c.removed}" }}"
+    } else { "" }
+    head(mut v, p, muster.app.name_part(path), sub, if gone { 0.0 } else { 1.0 }) { mut v =>
+        if !gone { round(mut v, p, "whole", "Read the whole file", .File, false, .Peek(.Sheet { path: path.clone() })) }
+    }
+}
+
+fn files(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
+    let s: muster.app.State = ph.s
+    let here: str = s.peek.folder.clone()
+    v.scroll(s.list_key(), ui.Box { w: .Fill, h: .Fill, style: v.style(ground_of(p)) }) { mut v =>
+        v.col("column", ui.Box { w: muster.app.pt(p.w), pad: ui.Insets { top: p.under_head(), bottom: p.bottom + 28.0 } }) { mut v =>
+            if s.peek.folder_why.len() > 0 { paragraph(mut v, p, "why", s.peek.folder_why) }
+            else if s.folder_here() is .Some(f) { if f.note.len() > 0 { paragraph(mut v, p, "note", f.note) } }
+            else { pause(mut v, p) }
+            inside(mut v, p, "files") { mut v => muster.app.folder_rows(mut v, rows(p, 48.0, p.under_head()), s, ph.two() && s.page == .Sheet) }
+        }
+    }
+    head(mut v, p, if here.len() > 0 { muster.app.name_part(here) } else { "Files" }, muster.app.folder_part(here), 0.0) { mut _v => }
+}
+
+fn sheet_of_text(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
+    let s: muster.app.State = ph.s
+    v.scroll(s.text_key(), ui.Box { w: .Fill, h: .Fill, style: v.style(ground_of(p)) }) { mut v =>
+        v.col("column", ui.Box { w: muster.app.pt(p.w), pad: ui.Insets { top: p.under_head(), bottom: p.bottom + 28.0 } }) { mut v =>
+            copied(mut v, p, "path", "Copy the path", .File, s.peek.file)
+            lines(mut v, p, s)
+        }
+    }
+    head(mut v, p, muster.app.name_part(s.peek.file), muster.app.folder_part(s.peek.file), 0.0) { mut _v => }
+}

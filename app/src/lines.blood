@@ -1,0 +1,253 @@
+/// Lines of code, one under the other: a file's changes with what stayed the same folded away, or a whole file.
+///
+/// Every line is as wide as it is given room for and wraps inside it, so a phone never has to be moved
+/// sideways. Because all of it is one size, how tall it gets is known without drawing it, and only what is
+/// near the view is drawn.
+namespace muster.app
+
+@derive(Copy, Eq, Show)
+pub enum Strip {
+    Same, Added, Removed,
+    /// Says something about the line above it.
+    Aside,
+    /// Unchanged lines that can be shown.
+    Fold,
+    /// Unchanged lines that were never sent.
+    Gap,
+}
+
+/// One row of a diff, before it is wrapped.
+@derive(Copy, Eq, Show)
+pub struct Seam {
+    pub kind: Strip,
+    /// Which line of which stretch it is.
+    pub hunk: u64 = 0,
+    pub line: u64 = 0,
+    /// Its number before and after, or 0 where it was not there. A fold has those of its first line.
+    pub old: i64 = 0,
+    pub new: i64 = 0,
+    /// How many lines are folded or left out.
+    pub hidden: i64 = 0,
+    /// The line it took the place of, or that took its place, counted from 1. 0 when there is no telling.
+    pub twin: u64 = 0,
+}
+
+/// How many unchanged lines stay around a change.
+const AROUND: u64 = 3
+
+/// What is drawn for `hunks`. With `whole` nothing is folded, because it is a file and not a comparison.
+pub fn seams(hunks: [muster.wire.Hunk], opened: [i64], whole: bool) -> Vec<Seam> {
+    let out: Vec<Seam> = []
+    let next: i64 = 1
+    for h in 0..hunks.len() {
+        let old: i64 = hunks[h].old
+        let new: i64 = hunks[h].new
+        if new > next && !whole { out.push(Seam { kind: .Gap, hidden: new - next }) }
+        let n: u64 = hunks[h].lines.len()
+        let i: u64 = 0
+        while i < n {
+            let kind: Strip = kind_of(hunks[h].lines[i])
+            let end: u64 = i + 1
+            while end < n && kind_of(hunks[h].lines[end]) == kind { end += 1 }
+            if kind == .Same {
+                // Before the first change and after the last one there is only one side to keep.
+                let head: u64 = if i == 0 { 0 } else { AROUND }
+                let foot: u64 = if end == n { 0 } else { AROUND }
+                let folds: bool = !whole && end - i > head + foot + AROUND
+                let at: i64 = new + head.to_i64()
+                let shut: bool = folds && !opened.any({ o => o == at })
+                for k in i..end {
+                    let step: u64 = k - i
+                    if shut && step >= head && k + foot < end {
+                        if step == head { out.push(Seam { kind: .Fold, old: old + step.to_i64(), new: at, hidden: (end - i - head - foot).to_i64() }) }
+                        continue
+                    }
+                    out.push(Seam { kind, hunk: h, line: k, old: old + step.to_i64(), new: new + step.to_i64() })
+                }
+                old += (end - i).to_i64()
+                new += (end - i).to_i64()
+            } else {
+                // As many lines out as in reads as those lines rewritten, so each can say what changed in it.
+                let other: u64 = end
+                if kind == .Removed { while other < n && kind_of(hunks[h].lines[other]) == .Added { other += 1 } }
+                let paired: bool = kind == .Removed && other - end == end - i
+                for k in i..end {
+                    out.push(Seam { kind, hunk: h, line: k, old: if kind == .Removed { old } else { 0 }, new: if kind == .Added { new } else { 0 }, twin: if paired { k + (end - i) + 1 } else { 0 } })
+                    if kind == .Removed { old += 1 } else if kind == .Added { new += 1 }
+                }
+                if paired {
+                    for k in end..other { out.push(Seam { kind: .Added, hunk: h, line: k, new, twin: k - (end - i) + 1 }); new += 1 }
+                    end = other
+                }
+            }
+            i = end
+        }
+        next = new
+    }
+    out
+}
+
+priv fn kind_of(line: str) -> Strip {
+    if line.starts_with("+") { .Added } else if line.starts_with("-") { .Removed } else if line.starts_with("\\") { .Aside } else { .Same }
+}
+
+/// How many columns a character takes. Chinese, Japanese, Korean and emoji take two.
+priv fn cells(c: u32) -> u64 { if c < 0x1100 { 1 } else if c <= 0x115f || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60) || c >= 0x1f000 { 2 } else { 1 } }
+
+/// Where the row that starts at `from` ends when it has room for `cols` columns: after a space when there is
+/// one in its second half, and otherwise wherever it is full.
+pub fn row_end(text: str, from: u64, cols: u64) -> u64 {
+    let bytes: [u8] = text
+    let used: u64 = 0
+    let space: u64 = 0
+    let i: u64 = from
+    while i < bytes.len() {
+        let c: u32 = bytes[i].to_u32()
+        let size: u64 = 1
+        if c >= 128 { let d = std.text.decode_char(text, i); let big: u32 = d.c; c = big; size = d.len }
+        let wide: u64 = cells(c)
+        if used + wide > cols && i > from { return if space > 0 { space } else { i } }
+        used += wide
+        i += size
+        if c == 32 && used * 2 > cols { space = i }
+    }
+    bytes.len()
+}
+
+/// How many rows a line takes. One that is empty still takes one.
+pub fn rows_in(text: str, cols: u64) -> u64 {
+    // Most lines fit, and no character takes more columns than it has bytes.
+    if text.len() <= cols { return 1 }
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < text.len() { at = row_end(text, at, cols); n += 1 }
+    if n == 0 { 1 } else { n }
+}
+
+/// The part of `a` that is not in `b`, from what they begin and end with alike. Nothing when they have too little in common for that to say much.
+pub fn odd_part(a: str, b: str) -> (u64, u64) {
+    let x: [u8] = a
+    let y: [u8] = b
+    let least: u64 = std.num.min(x.len(), y.len())
+    let head: u64 = 0
+    while head < least && x[head] == y[head] { head += 1 }
+    while head > 0 && !(a.is_char_boundary(head) && b.is_char_boundary(head)) { head -= 1 }
+    let foot: u64 = 0
+    while foot < least - head && x[x.len() - 1 - foot] == y[y.len() - 1 - foot] { foot += 1 }
+    while foot > 0 && !a.is_char_boundary(x.len() - foot) { foot -= 1 }
+    // Indentation is not something in common.
+    let alike: u64 = a[0..head].trim().len() + a[x.len() - foot..].trim().len()
+    if alike * 3 < a.trim().len() { return (0, 0) }
+    (head, x.len() - foot)
+}
+
+/// How code is set, and in how much room.
+@derive(Copy)
+pub struct Type {
+    pub l: Look,
+    /// How wide it is, all in all.
+    pub w: f32,
+    /// How tall the view is that it scrolls in, and how much is above it there.
+    pub tall: f32,
+    pub above: f32 = 0.0,
+    pub size: f32 = 12.5,
+    pub lead: f32 = 20.0,
+    /// How tall a fold is, which can be pressed.
+    pub fold: f32 = 30.0,
+}
+
+/// What is behind an added or removed line. On white the colours of the text would look grey this thin, so they are purer there.
+priv fn wash_of(l: Look, kind: Strip, times: f32) -> ui.Color {
+    if l.dark { return (if kind == .Added { l.green } else { l.red }).with_alpha(0.045 * times) }
+    ui.Color.from_rgb(if kind == .Added { 0x10C56F } else { 0xF23A4F }, 0.11 * times)
+}
+
+/// The numbers beside each line: both where there is room, and otherwise only the one that counts.
+priv fn gutter(s: Seam, digits: u64, both: bool) -> str {
+    let sign: str = match s.kind { .Added => "+", .Removed => "-", _ => " " }
+    if both { "${padded(s.old, digits)} ${padded(s.new, digits)} $sign" } else { "${padded(if s.new > 0 { s.new } else { s.old }, digits)} $sign" }
+}
+
+priv fn padded(n: i64, digits: u64) -> str {
+    let t: str = if n > 0 { "$n" } else { "" }
+    let out: str = ""
+    for _ in t.len()..digits { out.push(" ") }
+    out.push(t)
+    out
+}
+
+/// Draws `hunks` under one another. `at` is how far the view is scrolled.
+pub fn code(mut v: ui.View<Msg>, t: Type, key: str, hunks: [muster.wire.Hunk], opened: [i64], whole: bool, at: f32) {
+    let l: Look = t.l
+    let list: Vec<Seam> = seams(hunks, opened, whole)
+    let font: ui.Font = ui.Font.sized(t.size, MONO)
+    let cell: f32 = v.measure_text("0000000000", font) / 10.0
+    let last: i64 = 1
+    for s in list { if s.new > last { last = s.new }; if s.old > last { last = s.old } }
+    let digits: u64 = "$last".len()
+    let both: bool = !whole && t.w >= NARROW
+    let side: f32 = if t.w >= NARROW { 12.0 } else { 8.0 }
+    let numbers: f32 = std.f32.ceil(cell * (if both { digits * 2 + 3 } else { digits + 2 }).to_f32()) + 1.0
+    let room: f32 = t.w - numbers - 8.0 - 2.0 * side
+    let cols: u64 = if room > cell * 8.0 { (room / cell).to_u64() } else { 8 }
+    v.col(key, ui.Box { w: pt(t.w) }) { mut v =>
+        let y: f32 = t.above
+        // What is skipped above and below still takes its room.
+        let blank: f32 = 0.0
+        let started: bool = false
+        for i in 0..list.len() {
+            let s: Seam = list[i]
+            let shut: bool = s.kind == .Fold || s.kind == .Gap
+            let h: f32 = if shut { t.fold } else { t.lead * rows_in(hunks[s.hunk].lines[s.line][1..], cols).to_f32() }
+            if !is_near_view(y, h, at, t.tall) { blank += h; y += h; continue }
+            if !started { started = true; if blank > 0.0 { v.spacer("above", pt(1.0), pt(blank)); blank = 0.0 } }
+            y += h
+            if shut { folded(mut v, t, s, side); continue }
+            let ink: ui.Color = match s.kind { .Added => l.green, .Removed => l.red, _ => l.faint }
+            let wash: Option<ui.Color> = if s.kind == .Added || s.kind == .Removed { .Some(wash_of(l, s.kind, 1.0)) } else { .None }
+            let text: str = hunks[s.hunk].lines[s.line][1..].clone()
+            let odd: (u64, u64) = if s.twin > 0 { odd_part(text, hunks[s.hunk].lines[s.twin - 1][1..]) } else { (0, 0) }
+            v.row_ix(i, ui.Box { w: pt(t.w), h: pt(h), style: v.style(ui.Style { bg: wash, pad: ui.Insets.xy(side, 0.0) }) }) { mut v =>
+                v.text_box("n", gutter(s, digits, both), pt(numbers + 8.0), pt(t.lead), v.style(ui.Style { font, color: .Some(ink) }))
+                v.col("t", ui.Box { w: pt(room) }) { mut v =>
+                    let from: u64 = 0
+                    let row: u64 = 0
+                    loop {
+                        let to: u64 = row_end(text, from, cols)
+                        pieces(mut v, t, row, text, (from, to), odd, if s.kind == .Aside { l.faint } else { l.text }, wash_of(l, s.kind, 3.0))
+                        from = to
+                        row += 1
+                        if from >= text.len() { break }
+                    }
+                }
+            }
+        }
+        if blank > 0.0 { v.spacer("below", pt(1.0), pt(blank)) }
+    }
+}
+
+/// One row of a line, with the part that is different from its twin marked.
+priv fn pieces(mut v: ui.View<Msg>, t: Type, row: u64, text: str, span: (u64, u64), odd: (u64, u64), color: ui.Color, mark: ui.Color) {
+    let style: ui.StyleId = v.style(ui.Style { font: ui.Font.sized(t.size, MONO), color: .Some(color) })
+    let a: u64 = std.num.clamp(odd.0, span.0, span.1)
+    let b: u64 = std.num.clamp(odd.1, span.0, span.1)
+    if b <= a { v.text_box("r$row", text[span.0..span.1], .Hug, pt(t.lead), style); return }
+    // The mark is behind the letters, on a box of its own.
+    let marked: ui.StyleId = v.style(ui.Style { bg: .Some(mark), radius: 3.0 })
+    v.row("r$row", ui.Box { w: .Hug, h: pt(t.lead) }) { mut v =>
+        if a > span.0 { v.text_box("a", text[span.0..a], .Hug, pt(t.lead), style) }
+        v.row("b", ui.Box { w: .Hug, h: pt(t.lead), style: marked }) { mut v => v.text_box("t", text[a..b], .Hug, pt(t.lead), style) }
+        if b < span.1 { v.text_box("c", text[b..span.1], .Hug, pt(t.lead), style) }
+    }
+}
+
+priv fn folded(mut v: ui.View<Msg>, t: Type, s: Seam, side: f32) {
+    let l: Look = t.l
+    let opens: bool = s.kind == .Fold
+    let style: ui.Style = ui.Style { bg: .Some(l.tint(if opens { 0.045 } else { 0.02 })), hover_bg: if opens { .Some(l.tint(0.08)) } else { .None }, pressed_bg: if opens { .Some(l.tint(0.12)) } else { .None }, pad: ui.Insets.xy(side, 0.0) }
+    v.row(if opens { "fold${s.new}" } else { "gap${s.hunk}-${s.hidden}" }, ui.Box { w: pt(t.w), h: pt(t.fold), align: .Center, gap: 8.0, style: v.style(style) }) { mut v =>
+        if opens { v.on_click(.Peek(.Unfold { line: s.new })); v.describe(0, "Show ${count(s.hidden, "unchanged line")}") }
+        if opens { icon(mut v, "g", .Down, 12.0, l.accent) }
+        words(mut v, "t", count(s.hidden, "unchanged line"), t.size, if opens { MEDIUM } else { REGULAR }, if opens { l.accent } else { l.faint })
+    }
+}

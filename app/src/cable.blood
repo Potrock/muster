@@ -1,0 +1,782 @@
+/// The thread that carries terminals and ports between the window and the server.
+///
+/// The window leaves an [[Order]] in the [[Tray]] and never waits. Each [[Cord]] is one line to the server,
+/// as `muster.wire.terminals` describes it: one for the terminal on screen, which is dialed again whenever
+/// it is lost, and one for each thread whose ports are open on this Mac, which is dialed when a browser
+/// wants something. With nothing to do the thread sleeps and costs nothing.
+namespace muster.app
+
+/// What the window asks for.
+pub enum Order {
+    /// Which server to talk to and as whom. Everything that was open for somebody else ends.
+    Who { address: str, token: str },
+    /// Keeps a line to this thread's place, and to no other. 0 lets go.
+    Hold { thread: i64 },
+    /// Only goes out while the line is there. What cannot be sent now is not wanted later.
+    Say { thread: i64, up: muster.wire.Up },
+    /// The Mac may have slept, or the person is back, so see whether the line still works.
+    Poke,
+    /// Opens a port of a thread on this Mac, and makes a link for the browser.
+    Serve { thread: i64, port: i64 },
+    Unserve { thread: i64, port: i64 },
+}
+
+/// What the window hears.
+pub enum Word {
+    Joined { thread: i64 },
+    /// The line is down. `again` when it is dialed again without being asked.
+    Parted { thread: i64, why: str, again: bool },
+    Said { thread: i64, down: muster.wire.Down },
+    /// A thread's port is open here as `here`. `link` lets one browser in, once.
+    Served { thread: i64, port: i64, here: i64, link: str },
+    Unserved { thread: i64, port: i64, why: str },
+}
+
+/// Where the window leaves orders.
+pub struct Tray {
+    bell: Option<std.sys.Waker> = .None,
+    orders: Vec<Order> = [],
+    /// The window has been woken and has not come for the words yet.
+    rung: bool = false,
+    closing: bool = false,
+}
+
+pub fn Tray.new() -> std.sync.Shared<std.sync.Mutex<Tray>> { std.sync.Shared.new_mutex<Tray>(Tray {}) }
+
+pub fn Tray.release(move tray: std.sync.Shared<std.sync.Mutex<Tray>>) {
+    std.sync.Shared.release_mutex_with<Tray>(move tray, |move t: Tray| {
+        let Tray { bell, .. } = move t
+        if move bell is .Some(w) { std.sys.Waker.release(move w) }
+    })
+}
+
+pub fn put_in(tray: std.sync.Shared<std.sync.Mutex<Tray>>, orders: Vec<Order>) {
+    if orders.len() == 0 { return }
+    std.sync.Shared.with_mutex<Tray, ()>(tray, |mut t: Tray| {
+        for o in orders { t.orders.push(o.clone()) }
+        if t.bell is .Some(w) { w.wake() }
+    })
+}
+
+/// The window is about to take the words that are there, so what comes from now on has to wake it again.
+/// It is woken once and not for every word: a flood of output would fill the window's own queue, and what
+/// the person types would be lost.
+pub fn come_for_words(tray: std.sync.Shared<std.sync.Mutex<Tray>>) {
+    std.sync.Shared.with_mutex<Tray, ()>(tray, |mut t: Tray| { t.rung = false })
+}
+
+/// Has the thread end, so that the app can.
+pub fn close_tray(tray: std.sync.Shared<std.sync.Mutex<Tray>>) {
+    std.sync.Shared.with_mutex<Tray, ()>(tray, |mut t: Tray| { t.closing = true; if t.bell is .Some(w) { w.wake() } })
+}
+
+/// How long a line may take to come up, and how long until the next try after each that failed.
+const DIAL_MS: i64 = 10_000
+const PAUSES_MS_AGAIN: [i64; 5] = [500, 1_000, 2_000, 5_000, 10_000]
+/// The server says something at least every 30 seconds. One that says nothing for this long is gone.
+const SILENT_MS: i64 = 75_000
+/// How long it may take to say that it is there, when it is asked, and how fresh its last word must be not to ask.
+const REPLY_MS: i64 = 8_000
+const FRESH_MS: i64 = 5_000
+/// The most connections from browsers at once, and how long one may take to say what it wants.
+const MOST_CALLERS: u64 = 64
+const CALLER_MS: i64 = 30_000
+const UNREACHABLE: str = "Could not reach the server."
+
+/// How far a line to the server is.
+priv linear enum Road {
+    None,
+    Dialing { fd: std.os.Fd },
+    Shaking { hs: tls.io.Handshake },
+    Open { duplex: http.Duplex },
+}
+
+priv linear struct Cord {
+    id: u64,
+    thread: i64,
+    /// Whether it is for the terminal on screen. The others are for ports.
+    screen: bool,
+    road: Road = .None,
+    ws: http.WsClient,
+    joined: bool = false,
+    fd: i32 = -1,
+    watched: u8 = 0,
+    /// When this try began, when anything was heard, and since when an answer is awaited.
+    since_ms: i64 = 0,
+    seen_ms: i64 = 0,
+    asked_ms: i64 = 0,
+    /// Tries that failed in a row, and when to try again. 0 is not by itself.
+    tries: u64 = 0,
+    next_ms: i64 = 0,
+    /// Output that came, and how much of it the window has dealt with.
+    given: u64 = 0,
+    heard: u64 = 0,
+    /// The last thing the server could not do, which is the reason when it hangs up right after.
+    last_no: str = "",
+}
+
+/// A port of a thread that is open on this Mac.
+priv struct Hatch { id: u64, thread: i64, port: i64, fd: i32, gate: Gate, watched: u8 = 0 }
+
+/// A connection from a browser.
+priv struct Caller {
+    id: u64,
+    thread: i64,
+    port: i64,
+    fd: i32,
+    since_ms: i64,
+    came: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Whether it may go on, and then how much of the request is still to come.
+    passed: bool = false,
+    upgrade: bool = false,
+    body: u64 = 0,
+    /// The connection's name on the line, and whether the server has been told of it.
+    tube: u32 = 0,
+    asked: bool = false,
+    /// What goes to the server, and how much it has room for.
+    up: std.bytes.Bytes = std.bytes.Bytes.new(),
+    room: u64 = muster.wire.TUBE_WINDOW,
+    /// What goes to the browser, how much of it is gone, and how much was since the server was told.
+    down: std.bytes.Bytes = std.bytes.Bytes.new(),
+    at: u64 = 0,
+    taken: u64 = 0,
+    answered: bool = false,
+    /// To be closed once everything is with the browser, or right away.
+    ending: bool = false,
+    over: bool = false,
+    watched: u8 = 0,
+}
+
+priv struct Cable {
+    poller: std.sys.Poller,
+    address: str = "",
+    token: str = "",
+    /// Where the server is, which of these to try, and whom to believe that it is the server.
+    places: Vec<std.sys.SocketAddr> = [],
+    turn: u64 = 0,
+    roots: Option<tls.TrustStore> = .None,
+    last: u64 = 0,
+    cords: Vec<Cord>,
+    hatches: Vec<Hatch> = [],
+    callers: Vec<Caller> = [],
+    words: Vec<Word> = [],
+}
+
+// ---- sockets that are kept by number ----
+
+@derive(Copy, Eq, Show)
+priv enum Went { Some(u64), Later, Never }
+
+priv fn went(kind: std.sys.IoKind) -> Went { if kind is .WouldBlock || kind is .TimedOut { .Later } else { .Never } }
+
+priv fn take_from(raw: i32, mut into: std.bytes.Bytes, most: u64) -> Went needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { .Some(std.sys.Net.recv_upto(fd, mut into, most)?) } catch { std.sys.IoError { kind, .. } => went(kind) }
+}
+
+priv fn give_to(raw: i32, bytes: std.bytes.Bytes, from: u64) -> Went needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { .Some(std.sys.Net.send_from(fd, bytes, from)?) } catch { std.sys.IoError { kind, .. } => went(kind) }
+}
+
+priv fn hang_up(raw: i32) needs { std.sys.Net } { std.sys.Net.close(std.os.from_raw(raw)) ?? () }
+
+const READS: u8 = 1
+const WRITES: u8 = 2
+
+/// Has the poller say when `fd` can do what `want` names, and nothing else.
+priv fn mind(mut p: std.sys.Poller, fd: i32, token: u64, mut have: u8, want: u8) needs { std.sys.Poll } {
+    if have == want { return }
+    let what: std.sys.Interest = if want == READS { std.sys.Interest.of(.Readable) } else if want == WRITES { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable).with(.Writable) }
+    let name: std.sys.Token = std.sys.Token { raw: token }
+    if want == 0 { std.sys.Poll.deregister(mut p, fd) ?? () }
+    else if have == 0 { std.sys.Poll.register(mut p, fd, name, what) ?? () }
+    else { std.sys.Poll.modify(mut p, fd, name, what) ?? () }
+    have = want
+}
+
+/// Tokens are a number and one of these.
+const OF_BELL: u64 = 0
+const OF_CORD: u64 = 1
+const OF_HATCH: u64 = 2
+const OF_CALLER: u64 = 3
+
+priv fn clock_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+/// So many bytes that nobody can guess, or none when the system has none to give.
+priv fn chance(n: u64) -> Vec<u8> needs { std.sys.Random } { std.sys.Random.bytes(n) ?? [] }
+
+priv fn mask() -> [u8; 4] needs { std.sys.Random } {
+    let b: Vec<u8> = chance(4)
+    if b.len() == 4 { [b[0], b[1], b[2], b[3]] } else { [0, 0, 0, 0] }
+}
+
+// ---- lines to the server ----
+
+priv fn Cord.say(mut c: Cord, up: muster.wire.Up) needs { std.sys.Random } {
+    if !c.joined { return }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    up.write(mut body)
+    c.ws.send_binary(body.view_of(), mask()) ?? ()
+}
+
+/// Asks the server whether it is there, unless that is known.
+priv fn Cord.ask(mut c: Cord, now: i64) needs { std.sys.Random } {
+    if !c.joined || c.asked_ms > 0 || now - c.seen_ms < FRESH_MS { return }
+    c.asked_ms = now
+    c.ws.send_ping([], mask()) ?? ()
+}
+
+priv fn close_road(move road: Road) needs { std.sys.Net } {
+    match move road {
+        .None => {},
+        .Dialing { fd } => std.sys.Net.close(move fd) ?? (),
+        .Shaking { hs } => hs.close(),
+        .Open { duplex } => duplex.close(),
+    }
+}
+
+priv fn Cable.cord_of(c: Cable, thread: i64, screen: bool) -> Option<u64> {
+    for i in 0..c.cords.len_linear() { if c.cords[i].thread == thread && c.cords[i].screen == screen { return .Some(i) } }
+    .None
+}
+
+priv fn Cable.add_cord(mut c: Cable, thread: i64, screen: bool, now: i64) {
+    c.last += 1
+    c.cords.push_linear(Cord { id: c.last, thread, screen, ws: http.WsClient.closed(), next_ms: now })
+}
+
+/// Lets go of a line for good.
+priv fn Cable.cut(mut c: Cable, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    // What was typed last still goes, as far as it can without waiting.
+    match std.mem.replace(mut c.cords[i].road, .None) {
+        .Open { duplex } => { let d: http.Duplex = c.cords[i].flush(move duplex); close_road(std.mem.replace(mut c.cords[i].road, .Open { duplex: move d })) },
+        other => close_road(std.mem.replace(mut c.cords[i].road, move other)),
+    }
+    c.unhook(i)
+    let gone: Option<Cord> = try { .Some(c.cords.swap_remove(i)?) } catch { NotFound => .None }
+    if move gone is .Some(x) { let Cord { road, .. } = move x; close_road(move road) }
+}
+
+priv fn Cable.unhook(mut c: Cable, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if c.cords[i].fd >= 0 { mind(mut c.poller, c.cords[i].fd, 0, mut c.cords[i].watched, 0) }
+    c.cords[i].fd = -1
+    c.cords[i].joined = false
+    close_road(std.mem.replace(mut c.cords[i].road, .None))
+}
+
+/// A line did not come up, or it is no more. After `last` it is only dialed again when somebody asks.
+priv fn Cable.lose(mut c: Cable, i: u64, reason: str, last: bool, now: i64) needs { std.sys.Net, std.sys.Poll } {
+    let why: str = reason.clone()
+    let was: bool = c.cords[i].joined
+    c.unhook(i)
+    let screen: bool = c.cords[i].screen
+    let thread: i64 = c.cords[i].thread
+    let tries: u64 = if was { 0 } else { c.cords[i].tries }
+    c.cords[i].tries = tries + 1
+    if !was && !last {
+        if why != UNREACHABLE { c.cords[i].last_no = why.clone() }
+        c.turn += 1
+        // The next address may be the one that works, and nobody needs to know that this one did not.
+        if c.turn < c.places.len() { c.cords[i].next_ms = now; return }
+        c.turn = 0
+        c.places = []
+        if c.cords[i].last_no.len() > 0 { why = c.cords[i].last_no.clone(); c.cords[i].last_no = "" }
+    }
+    c.cords[i].next_ms = if last { 0 } else { now + PAUSES_MS_AGAIN[std.num.min(tries, PAUSES_MS_AGAIN.len - 1)] }
+    if screen { c.words.push(.Parted { thread, why: why.clone(), again: !last }); return }
+    for j in 0..c.callers.len() {
+        if c.callers[j].thread != thread || !c.callers[j].passed || !(last || c.callers[j].asked) { continue }
+        c.callers[j].fail(why)
+    }
+}
+
+/// Starts to connect. What is asked of the network here is over in a moment, except for the server's
+/// name the first time.
+priv fn Cable.dial(mut c: Cable, i: u64, now: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    c.cords[i].since_ms = now
+    c.cords[i].seen_ms = now
+    c.cords[i].next_ms = 0
+    let url: http.Url = http.parse_url(c.address) catch { _ => { c.lose(i, "The server's address is not one that Muster can use.", true, now); return } }
+    if c.places.len() == 0 {
+        c.turn = 0
+        let names: Vec<str> = http.HostLookup.resolve(url.host) catch { _ => [] }
+        c.places = std.sys.SocketAddr.from_dns(names, url.port) catch { _ => [] }
+    }
+    if c.places.len() == 0 { c.lose(i, UNREACHABLE, false, now); return }
+    let start: std.os.TcpConnectStart = std.sys.Net.connect_start(c.places[c.turn]) catch { std.sys.IoError { .. } => { c.lose(i, UNREACHABLE, false, now); return } }
+    match move start {
+        .Connected { fd } => { let raw: i32 = std.os.into_raw(move fd); c.cords[i].fd = raw; c.connected(i, std.os.from_raw(raw), url, now) },
+        .InProgress { fd } => { let raw: i32 = std.os.into_raw(move fd); c.cords[i].fd = raw; close_road(std.mem.replace(mut c.cords[i].road, .Dialing { fd: std.os.from_raw(raw) })) },
+    }
+}
+
+/// The server took the connection, so greet it.
+priv fn Cable.connected(mut c: Cable, i: u64, move fd: std.os.Fd, url: http.Url, now: i64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    if url.scheme is .Http {
+        close_road(std.mem.replace(mut c.cords[i].road, .Open { duplex: http.Duplex.from_fd(http.ConnId { slot: 0, gen: 1 }, move fd, std.bytes.Bytes.new()) }))
+        c.greet(i, url, now)
+        return
+    }
+    if c.roots is .None { c.roots = try { .Some(tls.TrustStore.system()?) } catch { _ => .None } }
+    let name: Option<tls.ServerName> = try { .Some(tls.ServerName.parse(url.host)?) } catch { _ => .None }
+    let seed: Vec<u8> = chance(32)
+    if c.roots is .None || name is .None || seed.len() != 32 {
+        std.sys.Net.close(move fd) ?? ()
+        c.lose(i, "Muster could not set up a secure connection to the server.", true, now)
+        return
+    }
+    let bytes: [u8; 32] = [0; 32]
+    for j in 0..32 { bytes[j] = seed[j] }
+    let .Some(roots) = c.roots.clone() else { std.sys.Net.close(move fd) ?? (); return }
+    let .Some(server_name) = name else { std.sys.Net.close(move fd) ?? (); return }
+    let cfg: tls.ClientConfig = tls.ClientConfig { server_name, roots, alpn: ["http/1.1"] }
+    close_road(std.mem.replace(mut c.cords[i].road, .Shaking { hs: tls.io.Handshake.client_manual(cfg, move fd, bytes, std.sys.Clock.wall()) }))
+}
+
+/// Asks for the line. The session goes where it goes in every other request, never in the address.
+priv fn Cable.greet(mut c: Cable, i: u64, url: http.Url, now: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let b: Vec<u8> = chance(16)
+    if b.len() != 16 { c.lose(i, UNREACHABLE, false, now); return }
+    let nonce: [u8; 16] = [0; 16]
+    for j in 0..16 { nonce[j] = b[j] }
+    let usual: bool = (url.scheme is .Https && url.port == 443) || (url.scheme is .Http && url.port == 80)
+    let host: str = if usual { url.host.clone() } else { "${url.host}:${url.port}" }
+    let limits: http.WsClientConfig = http.WsClientConfig { max_frame_bytes: muster.wire.MOST + 64, max_message_bytes: muster.wire.MOST + 64 }
+    let ws: http.WsClient = http.WsClient.connect(host, "${muster.wire.PLACES}${c.cords[i].thread}", nonce, [("Authorization", "Bearer ${c.token}")], .None, limits) catch {
+        _ => { c.lose(i, "The server's address is not one that Muster can use.", true, now); return },
+    }
+    c.cords[i].ws = ws
+}
+
+/// Goes as far with a line as it can without waiting. `woken` when the poller has news of it.
+priv fn Cable.step(mut c: Cable, i: u64, woken: bool, now: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let url: http.Url = http.parse_url(c.address) catch { _ => return }
+    match std.mem.replace(mut c.cords[i].road, .None) {
+        .None => {},
+        .Dialing { fd } => {
+            // Before the poller says so it would look as if all went well.
+            if !woken { close_road(std.mem.replace(mut c.cords[i].road, .Dialing { fd: move fd })); return }
+            let up: Went = try { std.sys.Net.connect_finish(fd)?; .Some(0) } catch { std.sys.IoError { kind, .. } => went(kind) }
+            match up {
+                .Some(_) => { c.connected(i, move fd, url, now); c.step(i, false, now) },
+                .Later => close_road(std.mem.replace(mut c.cords[i].road, .Dialing { fd: move fd })),
+                .Never => { mind(mut c.poller, c.cords[i].fd, 0, mut c.cords[i].watched, 0); c.cords[i].fd = -1; std.sys.Net.close(move fd) ?? (); c.lose(i, UNREACHABLE, false, now) },
+            }
+        },
+        .Shaking { hs } => {
+            let next: Option<tls.io.Drive> = try { .Some(hs.advance()?) } catch { _ => .None }
+            match move next {
+                .Some(.Waiting { hs: more }) => close_road(std.mem.replace(mut c.cords[i].road, .Shaking { hs: move more })),
+                .Some(.Open { stream }) => {
+                    close_road(std.mem.replace(mut c.cords[i].road, .Open { duplex: http.Duplex.from_tls(http.ConnId { slot: 0, gen: 1 }, move stream, std.bytes.Bytes.new()) }))
+                    c.greet(i, url, now)
+                    c.step(i, true, now)
+                },
+                // It closed the socket itself, and with that the poller has forgotten it.
+                .None => { c.cords[i].fd = -1; c.cords[i].watched = 0; c.lose(i, "Muster could not set up a secure connection to the server.", false, now) },
+            }
+        },
+        .Open { duplex } => {
+            let d: http.Duplex = c.cords[i].flush(move duplex)
+            let events: Vec<http.WsEvent> = []
+            let ended: bool = false
+            let wrong: Option<http.WsError> = .None
+            // Not more than this at once, so that a flood does not keep what the person types waiting.
+            let rounds: u64 = 0
+            while woken && !ended && wrong is .None && (rounds < 8 || !d.needs_recv()) {
+                rounds += 1
+                let got: std.bytes.Bytes = std.bytes.Bytes.new()
+                let (after, flow): (http.Duplex, http.DuplexFlow) = d.read(mut got, 65_536)
+                d = move after
+                match flow {
+                    .Moved { .. } => {
+                        c.cords[i].seen_ms = now
+                        c.cords[i].asked_ms = 0
+                        wrong = try { c.cords[i].ws.receive(got.view_of(), mut events)?; .None } catch { e => .Some(e) }
+                    },
+                    .Blocked => break,
+                    .Ended | .Failed { .. } => ended = true,
+                }
+            }
+            while c.cords[i].ws.has_pending_reply() { if !c.cords[i].ws.encode_next_reply(mask()) { break } }
+            d = c.cords[i].flush(move d)
+            close_road(std.mem.replace(mut c.cords[i].road, .Open { duplex: move d }))
+            for e in events { if !(c.cords[i].road is .None) { c.take_event(i, e, now) } }
+            if c.cords[i].road is .None { return }
+            if wrong is .Some(e) { c.refused(i, e, now) } else if ended { c.lose(i, if c.cords[i].joined { "The connection to the server was lost." } else { UNREACHABLE }, false, now) }
+        },
+    }
+}
+
+/// Sends what is waiting, as far as it goes.
+priv fn Cord.flush(mut c: Cord, move duplex: http.Duplex) -> http.Duplex needs { std.sys.Net } {
+    let d: http.Duplex = move duplex
+    while c.ws.has_tx() {
+        let (after, flow): (http.Duplex, http.DuplexFlow) = d.write(c.ws.tx_view())
+        d = move after
+        match flow { .Moved { n } => { if n == 0 { break }; c.ws.consume_tx(n) }, _ => break }
+    }
+    let (last, _): (http.Duplex, http.DuplexFlush) = d.flush()
+    move last
+}
+
+/// The server did not open the line, and there is a reason that the person should know.
+priv fn Cable.refused(mut c: Cable, i: u64, e: http.WsError, now: i64) needs { std.sys.Net, std.sys.Poll } {
+    let status: u16 = match e { .BadUpgrade { status, .. } => status, _ => 0 }
+    match status {
+        401 => c.lose(i, "Your session ended. Sign in again.", true, now),
+        403 => c.lose(i, "You may not open terminals and ports on this server.", true, now),
+        404 => c.lose(i, "This thread is gone.", true, now),
+        503 => c.lose(i, "Too many terminals and ports are open. Close one of them first.", true, now),
+        _ => c.lose(i, "The server gave an answer that Muster does not understand.", false, now),
+    }
+}
+
+priv fn Cable.take_event(mut c: Cable, i: u64, e: http.WsEvent, now: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match e {
+        .Opened { .. } => {
+            c.cords[i].joined = true
+            c.cords[i].tries = 0
+            c.cords[i].given = 0
+            c.cords[i].heard = 0
+            c.cords[i].last_no = ""
+            if c.cords[i].screen { c.words.push(.Joined { thread: c.cords[i].thread }) }
+        },
+        .Message(.Binary(bytes)) => if muster.wire.Down.read(bytes) is .Some(down) { c.take_down(i, down, now) },
+        .Closed(how) => {
+            // The server says this when it will not have the person any more. Otherwise it only stopped.
+            let last: bool = match how { .Clean(.Status { code, .. }) => code == 1008, _ => false }
+            let why: str = c.cords[i].last_no.clone()
+            c.lose(i, if last && why.len() > 0 { why } else { "The connection to the server was lost." }, last, now)
+        },
+        _ => {},
+    }
+}
+
+priv fn Cable.take_down(mut c: Cable, i: u64, down: muster.wire.Down, now: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if down is .No { why } { c.cords[i].last_no = why.clone() }
+    if !c.cords[i].screen {
+        if down is .Tube(t) { c.take_tubing(i, t) }
+        return
+    }
+    if down is .Output { bytes } {
+        c.cords[i].given += bytes.len()
+        // The window could be behind, and then this would pile up without an end.
+        if c.cords[i].given - c.cords[i].heard > muster.wire.SCREEN_WINDOW + muster.wire.PIECE * 2 { c.lose(i, "The server sent more than it may.", false, now); return }
+    }
+    if !(down is .Tube(_)) { c.words.push(.Said { thread: c.cords[i].thread, down: down.clone() }) }
+}
+
+// ---- ports on this Mac ----
+
+/// Ends a connection. A browser that has seen nothing yet is told why.
+priv fn Caller.fail(mut x: Caller, why: str) {
+    if x.over || x.ending { return }
+    if !x.answered { x.down.push_str(page_of("502 Bad Gateway", if why.len() > 0 { why } else { "What listens on port ${x.port} hung up without an answer." })) }
+    x.ending = true
+}
+
+priv fn Cable.take_tubing(mut c: Cable, i: u64, t: muster.wire.Tubing) needs { std.sys.Random } {
+    let name: u32 = match t { .Bytes { tube, .. } | .Room { tube, .. } | .Done { tube } | .Gone { tube, .. } => tube }
+    let thread: i64 = c.cords[i].thread
+    for j in 0..c.callers.len() {
+        if c.callers[j].tube != name || c.callers[j].thread != thread || !c.callers[j].asked || c.callers[j].over { continue }
+        match t {
+            .Bytes { bytes, .. } => {
+                if c.callers[j].ending { return }
+                if c.callers[j].down.len() - c.callers[j].at + c.callers[j].taken + bytes.len() > muster.wire.TUBE_WINDOW { c.callers[j].over = true; return }
+                c.callers[j].down.push_bytes(bytes)
+                c.callers[j].answered = true
+            },
+            .Room { more, .. } => c.callers[j].room = std.num.min(c.callers[j].room + more.to_u64(), muster.wire.TUBE_WINDOW),
+            .Done { .. } => c.callers[j].fail(""),
+            .Gone { why, .. } => { c.callers[j].asked = false; c.callers[j].tube = 0; c.callers[j].fail(why) },
+        }
+        return
+    }
+}
+
+/// Opens a thread's port here, at a number of its own.
+priv fn Cable.serve(mut c: Cable, thread: i64, port: i64, now: i64) needs { std.sys.Net, std.sys.Random } {
+    if port < 1 || port > 65_535 || c.token.len() == 0 { return }
+    let ticket: Vec<u8> = chance(16)
+    let secret: Vec<u8> = chance(32)
+    if ticket.len() != 16 || secret.len() != 32 { c.words.push(.Unserved { thread, port, why: "Your Mac could not open a port for this." }); return }
+    let at: Option<u64> = .None
+    for j in 0..c.hatches.len() { if c.hatches[j].thread == thread && c.hatches[j].port == port { at = .Some(j) } }
+    if at is .None {
+        let .Some((fd, here)) = open_here() else { c.words.push(.Unserved { thread, port, why: "Your Mac could not open a port for this." }); return }
+        c.last += 1
+        c.hatches.push(Hatch { id: c.last, thread, port, fd, gate: Gate.new(here, std.enc.hex_str(secret)) })
+        at = .Some(c.hatches.len() - 1)
+    }
+    let .Some(j) = at else { return }
+    let link: str = c.hatches[j].gate.link(std.enc.hex_str(ticket), now)
+    c.words.push(.Served { thread, port, here: c.hatches[j].gate.port.to_i64(), link })
+}
+
+/// Listens where only this Mac can reach it, at a number that the system picks. To a browser two pages at
+/// the same number are one place: an old one that is still open, or what it left behind, could read a new one.
+priv fn open_here() -> Option<(i32, u16)> needs { std.sys.Net } {
+    let options: std.sys.ListenOptions = std.sys.ListenOptions { reuse_addr: false }
+    let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), options) catch { std.sys.IoError { .. } => return .None }
+    let here: u16 = try { std.sys.Net.set_nonblocking(fd, true)?; std.sys.Net.local_port(fd)? } catch { std.sys.IoError { .. } => 0 }
+    if here == 0 { std.sys.Net.close(move fd) ?? (); return .None }
+    .Some((std.os.into_raw(move fd), here))
+}
+
+priv fn Cable.unserve(mut c: Cable, j: u64) needs { std.sys.Net, std.sys.Poll } {
+    let (thread, port): (i64, i64) = (c.hatches[j].thread, c.hatches[j].port)
+    mind(mut c.poller, c.hatches[j].fd, 0, mut c.hatches[j].watched, 0)
+    hang_up(c.hatches[j].fd)
+    c.hatches = [h.clone() for h in c.hatches if h.thread != thread || h.port != port]
+    for i in 0..c.callers.len() { if c.callers[i].thread == thread && c.callers[i].port == port { c.callers[i].over = true } }
+    c.words.push(.Unserved { thread, port, why: "" })
+}
+
+priv fn Cable.let_in(mut c: Cable, j: u64, now: i64) needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(c.hatches[j].fd)
+    let come: Vec<i32> = []
+    loop {
+        let one: std.os.Fd = std.sys.Net.accept_nonblocking(fd) catch { std.sys.IoError { .. } => break }
+        come.push(std.os.into_raw(move one))
+        if come.len() >= MOST_CALLERS { break }
+    }
+    let _ = std.os.into_raw(move fd)
+    for raw in come {
+        if c.callers.len() >= MOST_CALLERS { hang_up(raw); continue }
+        c.last += 1
+        c.callers.push(Caller { id: c.last, thread: c.hatches[j].thread, port: c.hatches[j].port, fd: raw, since_ms: now })
+    }
+}
+
+/// Reads what a browser says, as far as there is room for it.
+priv fn Cable.hear_caller(mut c: Cable, i: u64, now: i64) needs { std.sys.Net } {
+    while !c.callers[i].over && !c.callers[i].ending && c.callers[i].up.len() < muster.wire.PIECE {
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        match take_from(c.callers[i].fd, mut got, muster.wire.PIECE) {
+            .Some(n) => { if n == 0 { c.callers[i].over = true; return } },
+            .Later => return,
+            .Never => { c.callers[i].over = true; return },
+        }
+        if !c.callers[i].passed {
+            c.callers[i].came.push_bytes(got.view_of())
+            let at: Option<u64> = .None
+            for j in 0..c.hatches.len() { if c.hatches[j].thread == c.callers[i].thread && c.hatches[j].port == c.callers[i].port { at = .Some(j) } }
+            let .Some(j) = at else { c.callers[i].over = true; return }
+            match c.hatches[j].gate.judge(c.callers[i].came.view_of(), now) {
+                .Wait => continue,
+                .Answer { text } => { c.callers[i].down.push_str(text); c.callers[i].ending = true; return },
+                .Pass { head, taken, body, upgrade } => {
+                    c.last += 1
+                    c.callers[i].passed = true
+                    c.callers[i].since_ms = now
+                    c.callers[i].tube = (c.last & 0x7FFF_FFFF).to_u32()
+                    c.callers[i].upgrade = upgrade
+                    c.callers[i].body = body
+                    c.callers[i].up.push_str(head)
+                    let rest: Vec<u8> = c.callers[i].came.view_of()[taken..c.callers[i].came.len()].to_vec()
+                    c.callers[i].came = std.bytes.Bytes.new()
+                    c.callers[i].take_body(rest)
+                },
+            }
+        } else { c.callers[i].take_body(got.view_of()) }
+    }
+}
+
+/// Nothing goes on after the end of the request, because a second one would not have been looked at.
+priv fn Caller.take_body(mut x: Caller, bytes: [u8]) {
+    if x.upgrade { x.up.push_bytes(bytes); return }
+    if bytes.len > x.body { x.over = true; return }
+    x.up.push_bytes(bytes)
+    x.body -= bytes.len
+}
+
+/// Moves what can be moved between a browser and its line.
+priv fn Cable.pump(mut c: Cable, i: u64, now: i64) needs { std.sys.Net, std.sys.Random } {
+    let thread: i64 = c.callers[i].thread
+    if c.callers[i].passed && !c.callers[i].over && !c.callers[i].ending {
+        if c.cord_of(thread, false) is .None { c.add_cord(thread, false, now) }
+        let .Some(k) = c.cord_of(thread, false) else { return }
+        if !c.cords[k].joined {
+            if c.cords[k].road is .None && c.cords[k].next_ms == 0 { c.cords[k].next_ms = now }
+        } else {
+            let tube: u32 = c.callers[i].tube
+            if !c.callers[i].asked { c.callers[i].asked = true; c.cords[k].say(.Reach { tube, port: c.callers[i].port.to_u16() }) }
+            while c.callers[i].up.len() > 0 && c.callers[i].room > 0 {
+                let n: u64 = std.num.min(std.num.min(c.callers[i].up.len(), c.callers[i].room), muster.wire.PIECE)
+                c.cords[k].say(.Tube(.Bytes { tube, bytes: c.callers[i].up.view_of()[0..n].to_vec() }))
+                c.callers[i].up = std.bytes.Bytes.from_vec(c.callers[i].up.view_of()[n..c.callers[i].up.len()].to_vec())
+                c.callers[i].room -= n
+            }
+        }
+    }
+    let from: u64 = c.callers[i].at
+    while !c.callers[i].over && c.callers[i].at < c.callers[i].down.len() {
+        match give_to(c.callers[i].fd, c.callers[i].down, c.callers[i].at) { .Some(n) => { if n == 0 { break }; c.callers[i].at += n }, .Later => break, .Never => c.callers[i].over = true }
+    }
+    c.callers[i].taken += c.callers[i].at - from
+    if c.callers[i].at == c.callers[i].down.len() {
+        c.callers[i].down = std.bytes.Bytes.new()
+        c.callers[i].at = 0
+        if c.callers[i].ending { c.callers[i].over = true }
+    }
+    if c.callers[i].taken > 0 && (c.callers[i].taken >= muster.wire.PIECE || c.callers[i].down.len() == 0) {
+        let more: u32 = c.callers[i].taken.to_u32()
+        c.callers[i].taken = 0
+        if c.callers[i].asked { if c.cord_of(thread, false) is .Some(k) { c.cords[k].say(.Tube(.Room { tube: c.callers[i].tube, more })) } }
+    }
+}
+
+// ---- rounds ----
+
+priv fn Cable.obey(mut c: Cable, o: Order, now: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match o {
+        .Who { address, token } => {
+            if address == c.address && token == c.token { return }
+            c.drop_all()
+            c.address = address.clone()
+            c.token = token.clone()
+            c.places = []
+            c.turn = 0
+        },
+        .Hold { thread } => {
+            let i: u64 = 0
+            while i < c.cords.len_linear() { if c.cords[i].screen && c.cords[i].thread != thread { c.cut(i) } else { i += 1 } }
+            if thread <= 0 || c.token.len() == 0 { return }
+            match c.cord_of(thread, true) {
+                .None => c.add_cord(thread, true, now),
+                // Somebody asks again for one that was given up.
+                .Some(k) => if !c.cords[k].joined && c.cords[k].road is .None { c.cords[k].tries = 0; c.cords[k].next_ms = now },
+            }
+        },
+        .Say { thread, up } => if c.cord_of(thread, true) is .Some(k) {
+            if up is .Heard { total } { c.cords[k].heard = std.num.max(c.cords[k].heard, std.num.min(total, c.cords[k].given)) }
+            c.cords[k].say(up)
+            if up is .Type { .. } { c.cords[k].ask(now) }
+        },
+        .Poke => for i in 0..c.cords.len_linear() {
+            c.cords[i].ask(now)
+            if c.cords[i].next_ms > 0 { c.cords[i].next_ms = now }
+        },
+        .Serve { thread, port } => c.serve(thread, port, now),
+        .Unserve { thread, port } => {
+            for j in 0..c.hatches.len() { if c.hatches[j].thread == thread && c.hatches[j].port == port { c.unserve(j); break } }
+            if !c.hatches.any({ h => h.thread == thread }) { if c.cord_of(thread, false) is .Some(k) { c.cut(k) } }
+        },
+    }
+}
+
+priv fn Cable.drop_all(mut c: Cable) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    while c.hatches.len() > 0 { c.unserve(0) }
+    for x in c.callers { hang_up(x.fd) }
+    c.callers = []
+    while c.cords.len_linear() > 0 { c.cut(0) }
+}
+
+/// How long to sleep when nothing comes. With nothing open that is for ever.
+priv fn Cable.patience(c: Cable, now: i64) -> Option<u64> {
+    let until: i64 = std.i64.MAX
+    for i in 0..c.cords.len_linear() {
+        if c.cords[i].next_ms > 0 { until = std.num.min(until, c.cords[i].next_ms) }
+        if c.cords[i].road is .None { continue }
+        until = std.num.min(until, if c.cords[i].joined { c.cords[i].seen_ms + SILENT_MS } else { c.cords[i].since_ms + DIAL_MS })
+        if c.cords[i].asked_ms > 0 { until = std.num.min(until, c.cords[i].asked_ms + REPLY_MS) }
+    }
+    for x in c.callers { if !x.asked { until = std.num.min(until, x.since_ms + (if x.passed { DIAL_MS } else { CALLER_MS })) } }
+    if until == std.i64.MAX { .None } else { .Some(std.num.max(until - now, 0).to_u64() * 1_000_000 + 1_000_000) }
+}
+
+/// Dials what is due, and gives up on what took too long.
+priv fn Cable.look_after(mut c: Cable, now: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    for i in 0..c.cords.len_linear() {
+        let up: bool = !(c.cords[i].road is .None)
+        let wanted: bool = c.cords[i].screen || c.callers.any({ x => x.thread == c.cords[i].thread && x.passed && !x.ending })
+        if up && !c.cords[i].joined && now - c.cords[i].since_ms > DIAL_MS { c.lose(i, UNREACHABLE, false, now) }
+        else if up && c.cords[i].joined && (now - c.cords[i].seen_ms > SILENT_MS || c.cords[i].asked_ms > 0 && now - c.cords[i].asked_ms > REPLY_MS) { c.lose(i, "The connection to the server was lost.", false, now) }
+        if c.cords[i].next_ms > 0 && c.cords[i].next_ms <= now {
+            c.cords[i].next_ms = 0
+            if wanted { c.dial(i, now); c.step(i, false, now) }
+        }
+    }
+    for i in 0..c.callers.len() {
+        if c.callers[i].asked || now - c.callers[i].since_ms <= (if c.callers[i].passed { DIAL_MS } else { CALLER_MS }) { continue }
+        if c.callers[i].passed { c.callers[i].fail(UNREACHABLE) } else { c.callers[i].over = true }
+    }
+}
+
+/// After something happened: sends what there is to send, takes away what is over, and has the poller
+/// wait for what can come next.
+priv fn Cable.settle(mut c: Cable, now: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    for i in 0..c.callers.len() {
+        c.pump(i, now)
+        if c.callers[i].over {
+            if c.callers[i].asked { if c.cord_of(c.callers[i].thread, false) is .Some(k) { c.cords[k].say(.Tube(.Gone { tube: c.callers[i].tube, why: "" })) } }
+            mind(mut c.poller, c.callers[i].fd, 0, mut c.callers[i].watched, 0)
+            hang_up(c.callers[i].fd)
+            continue
+        }
+        let want: u8 = 0
+        // It goes on listening after the request, because that is how it hears that the browser has gone.
+        if !c.callers[i].ending && c.callers[i].up.len() < muster.wire.PIECE { want += READS }
+        if c.callers[i].down.len() > 0 { want += WRITES }
+        mind(mut c.poller, c.callers[i].fd, c.callers[i].id * 4 + OF_CALLER, mut c.callers[i].watched, want)
+    }
+    c.callers = [x.clone() for x in c.callers if !x.over]
+    for j in 0..c.hatches.len() { mind(mut c.poller, c.hatches[j].fd, c.hatches[j].id * 4 + OF_HATCH, mut c.hatches[j].watched, READS) }
+    for i in 0..c.cords.len_linear() {
+        if c.cords[i].ws.has_tx() && c.cords[i].road is .Open { .. } { c.step(i, false, now) }
+        if c.cords[i].fd < 0 { continue }
+        let writes: bool = match c.cords[i].road { .None => false, .Dialing { .. } => true, .Shaking { hs } => hs.wants_write(), .Open { duplex } => duplex.wants_write() || c.cords[i].ws.has_tx() }
+        let reads: bool = !(c.cords[i].road is .Dialing { .. })
+        mind(mut c.poller, c.cords[i].fd, c.cords[i].id * 4 + OF_CORD, mut c.cords[i].watched, (if reads { READS } else { 0u8 }) + (if writes { WRITES } else { 0u8 }))
+    }
+}
+
+/// Runs until the tray is closed. The bell wakes the window behind `host` after words have been queued.
+pub fn carry(tray: std.sync.Shared<std.sync.Mutex<Tray>>, words: std.sync.Channel<Word>, host: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, Bell } fails { std.sys.IoError }
+{
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    let bell: std.sys.Waker = poller.waker(std.sys.Token { raw: OF_BELL })?
+    std.sync.Shared.with_mutex<Tray, ()>(tray, |mut t: Tray| { if std.mem.replace(mut t.bell, .Some(std.sys.Waker.share(bell))) is .Some(old) { std.sys.Waker.release(move old) } })
+    std.sys.Waker.release(move bell)
+    let c: Cable = Cable { poller: move poller, cords: Vec.new_linear<Cord>() }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let (orders, closing): (Vec<Order>, bool) = std.sync.Shared.with_mutex<Tray, (Vec<Order>, bool)>(tray, |mut t: Tray| -> (Vec<Order>, bool) { (std.mem.take(mut t.orders), t.closing) })
+        if closing { break }
+        let now: i64 = clock_ms()
+        for o in orders { c.obey(o, now) }
+        for e in events { c.answer(e, now) }
+        c.look_after(now)
+        c.settle(now)
+        if c.words.len() > 0 {
+            std.Vec.drain_with<Word>(std.mem.take(mut c.words)) { move w => { let _ = words.send(move w) } }
+            let rung: bool = std.sync.Shared.with_mutex<Tray, bool>(tray, |mut t: Tray| -> bool { std.mem.replace(mut t.rung, true) })
+            // A window whose queue is full is awake, but it may have come for the words already.
+            if host != 0 && !rung && Bell.ring(host, NEWS, 0, 0, 0) == 0 { come_for_words(tray) }
+        }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut c.poller, mut events, c.patience(clock_ms())) catch { std.sys.IoError { .. } => 0 }
+    }
+    c.drop_all()
+    let Cable { cords, poller: done, .. } = move c
+    Vec.drain_with(move cords) { move x => { let Cord { road, .. } = move x; close_road(move road) } }
+    std.sys.Poll.close(mut done) ?? ()
+}
+
+priv fn Cable.answer(mut c: Cable, e: std.sys.PollEvent, now: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let id: u64 = e.token.raw / 4
+    match e.token.raw % 4 {
+        k if k == OF_CORD => { for i in 0..c.cords.len_linear() { if c.cords[i].id == id { c.step(i, true, now) } } },
+        k if k == OF_HATCH => { for j in 0..c.hatches.len() { if c.hatches[j].id == id { c.let_in(j, now) } } },
+        k if k == OF_CALLER => { for i in 0..c.callers.len() { if c.callers[i].id == id && (e.readable || e.hangup || e.error) { c.hear_caller(i, now) } } },
+        _ => {},
+    }
+}

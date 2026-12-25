@@ -108,7 +108,7 @@ priv fn recap(thread: i64, upto: i64) -> str needs { sql.Db } fails { sql.Error 
     for e in thread_events(thread, 80)? {
         // The agent is told these next, in full.
         if e.id > upto && (e.kind == "message" || e.kind == "note" || e.kind == "nudge" || e.kind == "scheduled" || e.kind == "board") { continue }
-        if e.kind == "switched" { continue }
+        if e.kind == "switched" || e.kind == "terminal" { continue }
         let who: str = if e.who.len() > 0 { e.who.clone() } else if by_agent(e.kind) { "The agent" } else { "Muster" }
         out.push("\n[${utc_stamp(e.at_ms)} UTC] $who, ${e.kind}: ${clip(e.body, 1_500)}${if e.kind == "approved" && e.amount == 2 { " (${e.detail})" } else { "" }}")
     }
@@ -258,6 +258,9 @@ priv struct Shift {
     /// Open questions: the call and the program's own id.
     asked: Vec<(i64, str)> = [],
     asked_ms: i64 = 0,
+    /// The server's terms: what agents may do where nobody chose, and the most anyone can choose.
+    usual: Access = .Ask,
+    limit: Access = .Full,
     started_ms: i64 = 0,
     stopping_ms: i64 = 0,
     looked_ms: i64 = 0,
@@ -343,12 +346,16 @@ priv fn Shift.ask(mut s: Shift, question: Question) needs { sql.Db, std.sys.Cloc
     }
     let detail: str = if question.detail.trim().len() == 0 { question.title.clone() } else { whole(question.detail) }
     let call: i64 = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        // Somebody may have given it full access a moment ago, and then nobody would settle this.
+        let given: str = tx.scalar<str>(sql"SELECT access FROM threads WHERE id = ${s.turn.thread_id}")?
+        if question.choices.len() == 0 && granted(given, s.turn.hops, s.usual, s.limit) is .Full { return 0 }
         let id: i64 = tx.scalar<i64>(sql"INSERT INTO calls(turn_id, thread_id, call_key, tool, input, state) VALUES(${s.turn.id}, ${s.turn.thread_id}, ${question.key}, 'permission', $input, 'held') RETURNING id")?
         let _ = tx.exec(sql"INSERT INTO approvals(call_id, thread_id, title, detail, choices) VALUES($id, ${s.turn.thread_id}, ${question.title}, $detail, $choices)")?
         let _ = tx.exec(sql"UPDATE threads SET status = 'waiting' WHERE id = ${s.turn.thread_id}")?
         let _ = record_loud(tx, Note { thread: s.turn.thread_id, kind: "request", body: question.title.clone(), detail, amount: if question.choices.len() > 0 { 2 } else { 1 } })?
         id
     })?
+    if call == 0 { s.talk.answer(question.key, true, ""); return }
     if s.asked.len() == 0 { s.asked_ms = now_ms() }
     s.asked.push((call, question.key.clone()))
 }
@@ -417,6 +424,7 @@ priv fn Shift.look(mut s: Shift, patience_ms: i64) -> Option<Finish> needs { sql
         return .None
     }
     if !s.began { return if at - s.started_ms > START_MS { .Some(.Trouble { why: "It did not start in time." }) } else { .None } }
+    s.talk.allow(granted(sql"SELECT access FROM threads WHERE id = ${s.turn.thread_id}".scalar<str>()?, s.turn.hops, s.usual, s.limit))
     s.pass_answers()?
     s.pass_news()?
     if s.asked.len() > 0 {
@@ -525,7 +533,7 @@ pub fn lost_session(why: str) -> bool {
 }
 
 priv fn trouble_text(agent: Agent, why: str) -> str {
-    if wants_sign_in(why) { return "${agent.name} is not signed in on Muster's server. Run “${agent.sign_in}” there, then try again. It said: ${one_line(why, 300)}" }
+    if wants_sign_in(why) { return "${agent.name} is not signed in on Muster's server. Sign in from the app or run “${agent.sign_in}” there, then try again. It said: ${one_line(why, 300)}" }
     "${agent.name} stopped: ${clip(why, 1_500)}"
 }
 
@@ -568,6 +576,7 @@ priv fn run_shift(turn_id: i64, agent: Agent, office: Office) -> Next
     let project: str = project_folder(t.project_id)?
     let post: Station = try { take_post(office, agent, turn, t, project)? } catch { Blocked { why } => { fail_turn(turn, why)?; return .Yield }, e => fail e }
     defer { if post.note.len() > 0 { std.sys.Fs.remove(post.note) ?? () } }
+    begin_trail(Lookout.of(office, ""), t.id, project)?
     let rules: str = crew_rules(t, Outside.offered(), post.place is .Some(_))
     if post.rules.len() > 0 { rules.push("\n${post.rules}") }
     let key: str = open_tools(turn.id)?
@@ -600,7 +609,7 @@ priv fn run_shift(turn_id: i64, agent: Agent, office: Office) -> Next
         std.sys.IoError { kind, .. } => { fail_turn(turn, "${agent.name} could not be started: $kind.")?; return .Yield },
     }
     let at: i64 = now_ms()
-    let s: Shift = Shift { turn: turn.clone(), passed: b.upto, brief: b, talk: Talk.new(move start), started_ms: at, place: post.place.clone(), agent: agent.id.clone(), ran: t.stamp(), changed: if ran.len() > 0 && ran != t.stamp() { run_words(t, agent.name, model) } else { "" } }
+    let s: Shift = Shift { turn: turn.clone(), passed: b.upto, brief: b, talk: Talk.new(move start), started_ms: at, usual: office.access, limit: office.limit, place: post.place.clone(), agent: agent.id.clone(), ran: t.stamp(), changed: if ran.len() > 0 && ran != t.stamp() { run_words(t, agent.name, model) } else { "" } }
     let pid: str = "${child.pid()}"
     let finish: Finish = try {
         let mark: str = "$pid ${started(pid)}"
@@ -636,7 +645,7 @@ priv fn run_shift(turn_id: i64, agent: Agent, office: Office) -> Next
             }
             // The text and the trouble are often the same sentence.
             if s.said.trim() != why.trim() { s.settle_said()? }
-            fail_turn(turn, trouble_text(agent, why))?
+            if wants_sign_in(why) { fail_signed_out(turn, agent.id, trouble_text(agent, why))? } else { fail_turn(turn, trouble_text(agent, why))? }
             .Yield
         },
         .Done => {

@@ -1,0 +1,27 @@
+/// Files that are not shown to people, because of what they are likely to hold.
+///
+/// Everybody who can see a thread can look into its folder, and that is more people than should have the
+/// project's passwords and keys. Only the name says what a file is for, so a secret in a file with an
+/// ordinary name is still shown.
+namespace muster
+
+const HIDDEN: str = "This may hold passwords or keys, so Muster does not show it."
+const SOME_HIDDEN: str = "Files that may hold passwords or keys are not listed."
+
+/// What people hand out so that others know which settings there are.
+priv const SAMPLES: [str; 5] = [".example", ".sample", ".template", ".dist", ".defaults"]
+priv const KEEPERS: [str; 18] = [".envrc", ".netrc", "_netrc", ".npmrc", ".yarnrc", ".pypirc", ".pgpass", ".my.cnf", ".htpasswd", ".git-credentials", ".dockercfg", ".dev.vars", ".vault-token", "credentials", "credentials.json", "secrets.json", "secrets.yml", "secrets.yaml"]
+priv const ENDINGS: [str; 11] = [".env", ".pem", ".key", ".p8", ".p12", ".pfx", ".ppk", ".jks", ".keystore", ".kdbx", ".tfvars"]
+priv const FOLDERS: [str; 6] = [".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure"]
+
+/// Whether something with this name, a file or a folder, is likely to hold secrets. Macs do not tell
+/// capitals apart.
+fn keeps_secrets(name: str) -> bool {
+    let n: str = std.text.ascii_lower_str(name.trim())
+    if SAMPLES.any({ s => n.ends_with(s) }) || n.ends_with(".pub") { return false }
+    n.starts_with(".env.") || n.starts_with("id_rsa") || n.starts_with("id_ed25519") || n.starts_with("id_ecdsa") || n.starts_with("id_dsa")
+        || KEEPERS.any({ k => n == k }) || ENDINGS.any({ e => n.ends_with(e) }) || FOLDERS.any({ f => n == f })
+}
+
+/// The same for a path, any part of which can be the reason.
+fn is_hidden(path: str) -> bool { path.split("/").any({ p => keeps_secrets(p) }) }

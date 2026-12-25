@@ -1,0 +1,113 @@
+/// Looking into the folder a thread works in: what changed there, and what is in it. Nothing here
+/// changes anything.
+///
+/// Comparing a large folder takes a while, and the server does not keep everybody else waiting for it.
+/// So a look is asked for once with the ticket 0, and then again with the ticket that came back, until
+/// the answer is `ready`. An answer is given out once.
+namespace muster.wire
+
+/// How a thread's folder differs from where its work began, for a line in the thread itself.
+@derive(Eq, Show, std.Json)
+pub struct Tally {
+    pub files: i64 = 0,
+    pub added: i64 = 0,
+    pub removed: i64 = 0,
+    /// Whether the server lets people look into the folder. Older ones do not.
+    pub open: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Sight {
+    /// What to ask again with, while it is not ready.
+    pub ticket: i64 = 0,
+    pub ready: bool = false,
+    /// Why there is nothing to see, in a sentence.
+    pub why: str = "",
+    /// Whichever of these was asked for, or none of them.
+    pub changes: Vec<Changes> = [],
+    pub diffs: Vec<Diff> = [],
+    pub folders: Vec<Folder> = [],
+    pub sheets: Vec<Sheet> = [],
+}
+
+/// Everything that is different since the thread's branch left the project.
+@derive(Eq, Show, std.Json)
+pub struct Changes {
+    /// The branch the work is on, or empty.
+    pub branch: str = "",
+    /// What a person should know about where this comes from, or empty.
+    pub note: str = "",
+    /// Whether there was anything to compare with.
+    pub compared: bool = true,
+    /// Whether there are files to look at, changed or not.
+    pub browse: bool = true,
+    pub files: Vec<Changed> = [],
+    /// All of them, also when `files` leaves some out.
+    pub tally: Tally = Tally {},
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Changed {
+    pub path: str,
+    /// Where a file that moved was before, or empty.
+    pub was: str = "",
+    /// `new`, `gone`, `moved` or `changed`.
+    pub kind: str = "changed",
+    pub added: i64 = 0,
+    pub removed: i64 = 0,
+    /// It has no lines to count.
+    pub binary: bool = false,
+}
+
+/// One file's changes.
+@derive(Eq, Show, std.Json)
+pub struct Diff {
+    pub path: str,
+    /// Said instead of the lines, or above them.
+    pub note: str = "",
+    pub hunks: Vec<Hunk> = [],
+}
+
+/// Lines that follow each other in the file. Each starts with ` `, `+` or `-`, and one that says
+/// something about the line before it with `\`.
+@derive(Eq, Show, std.Json)
+pub struct Hunk {
+    /// The number of the first line, before and after.
+    pub old: i64,
+    pub new: i64,
+    pub lines: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Folder {
+    /// From the thread's folder, without a slash at either end. Empty is that folder itself.
+    pub path: str,
+    pub note: str = "",
+    pub items: Vec<Leaf> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Leaf {
+    pub name: str,
+    /// `file`, `folder` or `link`. Muster does not follow links.
+    pub kind: str = "file",
+    pub size: i64 = 0,
+}
+
+/// One file's text.
+@derive(Eq, Show, std.Json)
+pub struct Sheet {
+    pub path: str,
+    pub note: str = "",
+    pub lines: Vec<str> = [],
+}
+
+@derive(http.Api)
+@http.api(prefix: "/v1/looks")
+pub service Looks {
+    /// `what` is `changes`, `diff`, `folder` or `file`, and `path` which of them. `was` is the place a
+    /// file moved from, which a diff needs to know.
+    @http.get(path: "/{thread}/{what}")
+    @http.headers(pass: "Authorization")
+    fn look(thread: i64, what: str, pass: str, path: str, was: str, ticket: i64) -> Sight fails { http.Answered }
+}

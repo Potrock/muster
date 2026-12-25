@@ -1,0 +1,164 @@
+/// Reading what is in a thread's folder, without ever leaving it.
+///
+/// An agent can put a link anywhere in its folder, and swap a file for one while it is being looked at.
+/// So no link is followed, every step of the way is checked, and what was opened is checked again.
+namespace muster
+
+const MOST_ITEMS: u64 = 2_000
+/// The most of a file that is shown.
+const MOST_TEXT: u64 = 500_000
+
+/// Whether git would take `name` for a repository's own folder. Macs do not tell capitals apart.
+priv fn is_git(name: str) -> bool { std.text.ascii_lower_str(name.trim()) == ".git" }
+
+/// `path` if it can only mean something inside the folder, and nothing of git's.
+priv fn inner_path(path: str) -> str fails { Unseen } {
+    let bad: Unseen = unseen("There is no such file in this thread's folder.")
+    if path.len() == 0 || path.len() > 4_000 || path.contains("\0") { fail bad }
+    for part in path.split("/") { if part.len() == 0 || part == "." || part == ".." || is_git(part) { fail bad } }
+    path.clone()
+}
+
+/// The full path of something in `root`, after making sure that no part of it is a link.
+priv fn walk_to(root: str, path: str) -> str needs { std.sys.Fs } fails { Unseen } {
+    if path.len() == 0 { return root.clone() }
+    let at: str = root.clone()
+    let parts: Vec<str> = inner_path(path)?.split("/")
+    for i in 0..parts.len() {
+        at.push("/${parts[i]}")
+        let st: std.sys.Stat = std.sys.Fs.stat(at) catch { _ => fail unseen("It is not there any more.") }
+        if st.kind is .Symlink { fail unseen("This is a link to another place. Muster does not follow links.") }
+        if i + 1 < parts.len() && !(st.kind is .Dir) { fail unseen("It is not there any more.") }
+    }
+    let real: str = std.sys.Fs.resolve(at) catch { _ => fail unseen("It is not there any more.") }
+    if !real.starts_with("$root/") || real[root.len()..].clone().split("/").any({ p => is_git(p) }) { fail unseen("There is no such file in this thread's folder.") }
+    // Asked of the name on disk, because a Mac also finds a file under other spellings of it.
+    if is_hidden(real[root.len()..].clone()) { fail unseen(HIDDEN) }
+    at
+}
+
+/// Folders first, then by name.
+priv fn in_order(mut items: Vec<muster.wire.Leaf>) {
+    items.sort_by({ a, b =>
+        let (x, y): (str, str) = (std.text.ascii_lower_str(a.name), std.text.ascii_lower_str(b.name))
+        if (a.kind == "folder") != (b.kind == "folder") { if a.kind == "folder" { Ordering.Less } else { Ordering.Greater } } else { x.cmp(y) }
+    })
+}
+
+/// What is in one folder.
+pub fn folder_of(l: Lookout, thread: i64, project: str, path: str, until_ms: i64) -> muster.wire.Folder
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error, Unseen }
+{
+    if is_hidden(path) { fail unseen(HIDDEN) }
+    let items: Vec<muster.wire.Leaf> = []
+    let note: str = ""
+    let hidden: bool = false
+    match l.ground(thread, project, until_ms)? {
+        .Copy { folder, .. } | .Plain { folder, .. } => {
+            let at: str = walk_to(folder, path)?
+            let found: Vec<std.sys.DirEntry> = std.sys.Fs.list(at) catch { _ => fail unseen("This folder is not there any more.") }
+            // It may have been swapped for a link in between.
+            let _ = walk_to(folder, path)?
+            for e in found {
+                if is_git(e.name) { continue }
+                if keeps_secrets(e.name) { hidden = true; continue }
+                if items.len() >= MOST_ITEMS { note = "There is more in this folder than can be listed."; break }
+                let st: std.sys.Stat = std.sys.Fs.stat("$at/${e.name}") catch { _ => continue }
+                items.push(muster.wire.Leaf { name: e.name.clone(), kind: if st.kind is .Dir { "folder" } else if st.kind is .Symlink { "link" } else { "file" }, size: st.len.to_i64() })
+            }
+        },
+        .Commits { tip, note: from, .. } => {
+            let where_to: str = if path.len() == 0 { "" } else { inner_path(path)? }
+            let r: Room = l.room(thread, "look", project, "", tip.len() == 64, until_ms)?
+            let said: Said = r.git(["ls-tree", "-z", "-l", "$tip:$where_to"], 1_000_000)?
+            if !said.ok { fail unseen("This folder is not there any more.") }
+            note = from
+            for (item, _) in read_tree(said.out) {
+                if keeps_secrets(item.name) { hidden = true; continue }
+                if items.len() < MOST_ITEMS { items.push(item.clone()) }
+            }
+        },
+    }
+    in_order(mut items)
+    if hidden { note = if note.len() > 0 { "$note $SOME_HIDDEN" } else { SOME_HIDDEN } }
+    if items.len() == 0 && note.len() == 0 { note = "This folder is empty." }
+    muster.wire.Folder { path: path.clone(), note, items }
+}
+
+/// Reads what `git ls-tree -z -l` printed, each with the name of its content.
+fn read_tree(bytes: [u8]) -> Vec<(muster.wire.Leaf, str)> {
+    let out: Vec<(muster.wire.Leaf, str)> = []
+    for line in std.sys.decode_utf8_lossy(bytes.to_vec()).split("\0") {
+        let halves = line.split_once("\t") catch { _ => continue }
+        let words: Vec<str> = [w.clone() for w in halves.before.split(" ") if w.len() > 0]
+        if words.len() < 4 { continue }
+        let kind: str = if words[1] == "tree" { "folder" } else if words[0] == "120000" || words[1] == "commit" { "link" } else { "file" }
+        out.push((muster.wire.Leaf { name: halves.after.clone(), kind, size: lines_in(words[3]) }, words[2].clone()))
+    }
+    out
+}
+
+/// The first part of a file inside `root`, and how long the file is.
+priv fn read_inside(root: str, path: str) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { Unseen } {
+    let at: str = walk_to(root, path)?
+    let gone: str = "It is not there any more."
+    try {
+        // Without waiting: a pipe would keep us for ever.
+        let fd: std.os.Fd = std.sys.Fs.open(at, .ReadNonBlockNoFollow)?
+        defer { std.sys.Fs.close(move fd) ?? () }
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        if st.kind is .Dir { fail unseen("This is a folder.") }
+        if !(st.kind is .File) { fail unseen("This is not a file that can be read.") }
+        let again: std.sys.Stat = std.sys.Fs.stat(walk_to(root, path)?)?
+        if again.inode != st.inode || again.dev != st.dev { fail unseen("It changed while Muster was looking at it. Try again.") }
+        let text: std.bytes.Bytes = std.bytes.Bytes.new()
+        while text.len() < MOST_TEXT {
+            let n: u64 = std.sys.Fs.read_at(fd, text.len(), MOST_TEXT - text.len(), mut text)?
+            if n == 0 { break }
+        }
+        (std.bytes.Bytes.into_vec(move text), st.len)
+    } catch {
+        std.sys.IoError { kind, .. } => fail unseen(if kind is .Denied { "Muster may not read this file." } else { gone }),
+        _ => ?,
+    }
+}
+
+/// A file as lines, if it is text.
+fn sheet(path: str, bytes: [u8], size: u64) -> muster.wire.Sheet {
+    if bytes.len() == 0 { return muster.wire.Sheet { path: path.clone(), note: "The file is empty." } }
+    let probe: u64 = std.num.min(bytes.len(), 8_000)
+    for i in 0..probe { if bytes[i] == 0 { return muster.wire.Sheet { path: path.clone(), note: "This is not text, so there is nothing to read here." } } }
+    let text: str = std.sys.decode_utf8_lossy(bytes.to_vec())
+    if text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+    let lines: Vec<str> = []
+    let cut: bool = size > bytes.len()
+    for line in text.split("\n") {
+        if lines.len() >= MOST_LINES { cut = true; break }
+        lines.push(shown_line(line))
+    }
+    muster.wire.Sheet { path: path.clone(), note: if cut { "This file is too long to show all of it. Here is how it begins." } else { "" }, lines }
+}
+
+/// One file's text, as it is now.
+pub fn sheet_of(l: Lookout, thread: i64, project: str, path: str, until_ms: i64) -> muster.wire.Sheet
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error, Unseen }
+{
+    let name: str = inner_path(path)?
+    if is_hidden(name) { fail unseen(HIDDEN) }
+    match l.ground(thread, project, until_ms)? {
+        .Copy { folder, .. } | .Plain { folder, .. } => {
+            let (bytes, size): (Vec<u8>, u64) = read_inside(folder, name)?
+            sheet(name, bytes, size)
+        },
+        .Commits { tip, .. } => {
+            let r: Room = l.room(thread, "look", project, "", tip.len() == 64, until_ms)?
+            let found: Vec<(muster.wire.Leaf, str)> = read_tree(r.git(["ls-tree", "-z", "-l", tip.clone(), "--", name.clone()], 100_000)?.out)
+            if found.len() != 1 { fail unseen("It is not in the commits that are here.") }
+            if found[0].0.kind == "folder" { fail unseen("This is a folder.") }
+            if found[0].0.kind == "link" { fail unseen("This is a link to another place. Muster does not follow links.") }
+            let said: Said = r.git(["cat-file", "blob", found[0].1.clone()], MOST_TEXT)?
+            if !said.ok { fail unseen("Muster could not read this file.") }
+            sheet(name, said.out, found[0].0.size.to_u64())
+        },
+    }
+}

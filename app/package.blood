@@ -10,6 +10,12 @@ Package {
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
+        // For the line that carries terminals and ports, which waits for several things at once.
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        // What draws a terminal, and what a terminal is.
+        Dep { name: "ui.terminal", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "vt", source: .Blood, caps: [.Env] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     // Lets the network thread wake the window; every other window call stays on the main thread.
     ffi: Ffi { symbols: ["blood_ui_post_event"] }

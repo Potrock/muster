@@ -1,0 +1,109 @@
+/// That what is written on the phone can be read, and that nothing moves by itself.
+namespace muster.phone.look.tests
+
+fn asked(page: muster.app.Page, dark: bool) -> muster.phone.Phone {
+    let p: muster.phone.Phone = muster.phone.Phone { live: false }
+    let s: muster.app.State = muster.app.State { page, dark, starting: false }
+    s.desk = muster.app.nothing()
+    s.desk.beat = 1
+    s.desk.me.name = "Ana Ortiz"
+    s.desk.projects = [muster.wire.Project { id: 1, slug: "web", name: "Web" }]
+    s.desk.cards = [
+        muster.wire.Card { id: 1, title: "Thread 1", project: 1, owner: "Ana Ortiz", private: false, status: "waiting", updated_ms: 0, unread: true, follows: true, pinned: false, snoozed: false },
+        muster.wire.Card { id: 2, title: "Thread 2", project: 1, owner: "Ana Ortiz", private: true, status: "resting", updated_ms: 0, unread: false, follows: true, pinned: true, snoozed: false },
+    ]
+    let steps: Vec<muster.wire.Step> = [muster.wire.Step { position: 1, label: "Ship it", prompt: "Ship it", recommended: true }, muster.wire.Step { position: 2, label: "Wait", prompt: "Wait", recommended: false }]
+    let ask: muster.wire.Approval = muster.wire.Approval { id: 9, title: "Run a command", detail: "rm -r out", permission: true }
+    s.desk.inbox = [muster.wire.Item { thread: 1, word: "Done, with `code`.", turn: 1, steps: steps.clone(), approvals: [ask.clone()] }]
+    s.picked = 1
+    s.open = 1
+    s.thread = .Some(muster.wire.Thread { id: 1, turn: 1, steps, approvals: [ask], since_ms: 0, doing: "", entries: [
+        muster.wire.Entry { id: 1, kind: "message", who: "Ana Ortiz", body: "Do it", detail: "", amount: 0, at_ms: 0 },
+        muster.wire.Entry { id: 2, kind: "note", who: "Tomas Rey", body: "Careful", detail: "", amount: 0, at_ms: 0 },
+        muster.wire.Entry { id: 3, kind: "command", who: "Agent", body: "make", detail: "no", amount: 2, at_ms: 0 },
+        muster.wire.Entry { id: 4, kind: "finish", who: "Agent", body: "It works.", detail: "", amount: 9000, at_ms: 0 },
+        muster.wire.Entry { id: 5, kind: "trouble", who: "Agent", body: "It broke.", detail: "", amount: 0, at_ms: 0 },
+    ] })
+    p.s = move s
+    p
+}
+
+fn draw(p: muster.phone.Phone, mut v: ui.View<muster.app.Msg>) { muster.phone.screen(p, mut v) }
+
+/// Unfolded, with the hinge down the middle.
+const OPEN: muster.phone.Room = muster.phone.Room { w: 951.0, h: 669.0, top: 0.0, right: 84.0, clock: 867.0, rail: 124.0, crease: .Some(muster.phone.Crease { upright: true, from: 455.5, to: 495.5, bent: false }) }
+
+fn drawn(p: muster.phone.Phone) -> ui.Scene<muster.app.Msg> {
+    let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, p.room.w, p.room.h)
+    let shell: ui.FakeShell = ui.FakeShell {}
+    for _ in 0..3 { let _ = w.step_with(p, mut shell, ui.OutlineText {}, draw) }
+    w
+}
+
+/// Fills in what the pages next to a thread show.
+fn with_more(mut p: muster.phone.Phone) {
+    let topic: muster.wire.Topic = muster.wire.Topic { id: 4, channel: "launch", who: "Ana", agent: "", body: "Ship the receipts", at_ms: 1000, updated_ms: 1000, replies: 0, labels: [], task: [] }
+    p.s.board = .Some(muster.wire.Board { topics: [topic], open: [], watches: [] })
+    p.s.doors.known = .Some(muster.wire.Logins { logins: [muster.wire.Login { agent: "claude", name: "Claude Code", state: "in", kind: "Claude Max" }, muster.wire.Login { agent: "codex", name: "Codex", state: "out" }], may: true, keeper: "Ana" })
+    p.s.peek.thread = 1
+    p.s.peek.changes = .Some(muster.wire.Changes { branch: "muster/thread-1", files: [muster.wire.Changed { path: "a.rs", added: 2 }, muster.wire.Changed { path: "src/b.rs", added: 1, removed: 1 }], tally: muster.wire.Tally { files: 2, added: 3, removed: 1, open: true } })
+}
+
+test "nothing solid on the phone lets anything through" {
+    for dark in [false, true] {
+        for sharp in [false, true] {
+            let l: muster.app.Look = muster.phone.look(dark, sharp)
+            assert !l.glass
+            assert l.afloat.a == 1.0 && l.panel.a == 1.0 && l.raised.a == 1.0 && l.dense().a == 1.0
+            assert l.sheet(20.0).frost == 0.0
+        }
+    }
+}
+
+test "glass goes under what floats and under nothing else, and without it that is solid" {
+    // The way back, the buttons and the composer. Then the bar, and unfolded the rail as well.
+    let cases: Vec<(muster.app.Page, muster.phone.Room, u64)> = [(.Thread, muster.phone.Room {}, 3), (.Threads, muster.phone.Room {}, 1), (.You, muster.phone.Room {}, 1), (.Thread, OPEN, 4)]
+    for (page, room, n) in cases {
+        let p: muster.phone.Phone = asked(page, false)
+        p.room = room
+        assert muster.phone.panes_of(drawn(p)).len() == 0
+        p.glass = true
+        let w: ui.Scene<muster.app.Msg> = drawn(p)
+        let panes: Vec<[f32; 5]> = muster.phone.panes_of(w)
+        assert panes.len() == n
+        for g in panes { assert g[0] >= 0.0 && g[1] >= 0.0 && g[0] + g[2] <= room.w && g[1] + g[3] <= room.h && g[4] * 2.0 <= g[3] + 0.5 }
+        // iOS draws the glass over the page, so whatever scrolls has to be in the page.
+        for i in 0..w.slab.v.decl.len() { if w.scroll_range_for(w.slab.shown.id[i].bits) is .Some(_) { assert !w.slab.shown.style[i].overlay } }
+    }
+}
+
+test "a sheet stays solid over glass" {
+    let p: muster.phone.Phone = asked(.Thread, false)
+    p.glass = true
+    let before: u64 = muster.phone.panes_of(drawn(p)).len()
+    p.s.post_menu = -1
+    let w: ui.Scene<muster.app.Msg> = drawn(p)
+    assert muster.phone.panes_of(w).len() == before
+    let .Some(at) = w.slab.shown.find(ui.key("phone").child("sheet").child("card")) else { assert false; return }
+    assert w.slab.shown.style[at].bg is .Some(c) && c.a == 1.0
+}
+
+test "no word on the phone is fainter than it may be, and nothing asks for a frame" {
+    for page in [muster.app.Page.Inbox, .Threads, .Thread, .New, .You, .Search, .Schedules, .Board, .Tasks, .Agents, .Changes, .Files] {
+        for dark in [false, true] {
+            for (room, glass) in [(muster.phone.Room {}, false), (muster.phone.Room {}, true), (OPEN, true)] {
+                let p: muster.phone.Phone = asked(page, dark)
+                with_more(mut p)
+                p.room = room
+                p.glass = glass
+                let w: ui.Scene<muster.app.Msg> = drawn(p)
+                let found: Vec<ui.LayoutFinding> = []
+                ui.lint_contrast(w, ui.ContrastConfig { theme: if dark { .Dark } else { .Light } }, mut found)
+                let said: Vec<str> = ["${f.detail} ${f.measured}" for f in found]
+                assert std.text.join(said, "\n") == ""
+                // Files are still on their way, and a ring turns until they are here.
+                assert page == .Files || !w.wants_frame()
+            }
+        }
+    }
+}

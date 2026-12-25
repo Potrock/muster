@@ -1,0 +1,93 @@
+/// Signing the server's agents in and out, as the phone draws it. What it means is up to the app.
+namespace muster.phone
+
+/// Where the box for a sign-in's code is: on the agent's card, or in the thread that stopped for it.
+fn code_box(p: Phone, page: ui.Id) -> ui.Id {
+    if p.s.page == .Thread && p.s.stuck() is .Some(k) { return page.child("log${p.s.open}").child("column").child("e${k.entry}").child("steps").child("code") }
+    page.child("list").child("column").child("d${p.s.asking()}").child("steps").child("code")
+}
+
+fn agents_page(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
+    let s: muster.app.State = ph.s
+    let l: muster.app.Look = p.l
+    page(mut v, p, p.top + HEAD + 14.0, p.below(false), 12.0) { mut v =>
+        if s.doors.old { say(mut v, p, "old", muster.app.OLD_SERVER, 15.5, l.soft, p.col()); return }
+        let .Some(k) = s.doors.known else { waiting(mut v, p); return }
+        say(mut v, p, "sub", "They work on the server, with the accounts signed in there. Everyone here shares them.", 15.0, l.soft, p.col())
+        for d in k.logins { login_card(mut v, p, ph, d) }
+        if !k.may && k.keeper.len() > 0 { say(mut v, p, "keeper", "Only ${k.keeper}, who set this server up, can sign agents in or out.", 14.0, l.faint, p.col()) }
+    }
+    head(mut v, p, "Agents", "", 0.0) { mut _v => }
+}
+
+fn login_card(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, d: muster.wire.Login) {
+    let s: muster.app.State = ph.s
+    let l: muster.app.Look = p.l
+    let w: f32 = p.col() - 32.0
+    v.col("d${d.agent}", ui.Box { w: muster.app.pt(p.col()), gap: 12.0, style: v.style(card(p)) }) { mut v =>
+        v.col("what", ui.Box { w: muster.app.pt(w), gap: 3.0 }) { mut v =>
+            muster.app.line(mut v, "t", d.name, p.z(16.5), muster.app.SEMIBOLD, if muster.app.has_login(d) || d.fixed { l.text } else { l.soft }, w)
+            v.row("sub", ui.Box { w: .Hug, gap: 7.0 }) { mut v =>
+                if d.state == "in" { sign(mut v, p, .Check, 14.0, l.green) }
+                say(mut v, p, "t", muster.app.login_line(d), 14.0, l.soft, w - 24.0)
+            }
+        }
+        if muster.app.is_moving(d) { login_steps(mut v, p, ph, d, w); return }
+        if s.doors.leaving == d.agent && d.state == "in" {
+            say(mut v, p, "sure", muster.app.parting_words(d), 14.5, l.text, w)
+            button(mut v, p, "yes", "Sign out of ${d.name}", .Primary, w, .Door(.End(d.agent.clone())))
+            button(mut v, p, "no", "Stay signed in", .Quiet, w, .Door(.Doubt("")))
+            return
+        }
+        let why: str = muster.app.login_trouble(d)
+        if why.len() > 0 { say(mut v, p, "why", why, 14.5, l.red, w) }
+        if !s.may_sign_in() || !muster.app.has_login(d) { return }
+        if d.state == "in" { button(mut v, p, "out", "Sign out", .Quiet, w, .Door(.Doubt(d.agent.clone()))) }
+        else if d.state.len() > 0 { button(mut v, p, "in", "Sign in", .Primary, w, .Door(.Begin(d.agent.clone()))) }
+    }
+}
+
+/// A login that something is being done about.
+fn login_steps(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, d: muster.wire.Login, w: f32) {
+    let s: muster.app.State = ph.s
+    let l: muster.app.Look = p.l
+    v.col("steps", ui.Box { w: muster.app.pt(w), gap: 12.0 }) { mut v =>
+        if d.stage != "waiting" || d.link.len() == 0 {
+            v.row("wait", ui.Box { w: muster.app.pt(w), gap: 10.0 }) { mut v =>
+                muster.app.spinner(mut v, "spin", 17.0, l.accent)
+                say(mut v, p, "t", muster.app.login_wait(d), 14.5, l.soft, w - 28.0)
+            }
+            if d.attempt != 0 { button(mut v, p, "stop", "Cancel", .Quiet, w, .Door(.Cancel(d.agent.clone()))) }
+            return
+        }
+        let here: bool = d.asks && s.asking() == d.agent
+        say(mut v, p, "how", muster.app.login_hint(d, here), 14.5, l.text, w)
+        if d.code.len() > 0 {
+            v.row("user-code", ui.Box { w: muster.app.pt(w), h: muster.app.pt(p.z(56.0)), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(l.sunken), radius: 14.0, corners: .Squircle }) }) { mut v => muster.app.words(mut v, "t", d.code, p.z(23.0), muster.app.MONO, l.text) }
+            button(mut v, p, "open", "Copy code and open page", .Primary, w, .Door(.Show(d.agent.clone())))
+        } else {
+            if here {
+                entry(mut v, p, ph, "code", .LoginCode, "Code from the page", w)
+                button(mut v, p, "go", "Finish signing in", .Primary, w, .Door(.HandIn(d.agent.clone())))
+            }
+            button(mut v, p, "open", "Open the page again", .Quiet, w, .Door(.Show(d.agent.clone())))
+        }
+        button(mut v, p, "stop", "Cancel", .Quiet, w, .Door(.Cancel(d.agent.clone())))
+    }
+}
+
+/// What a thread offers when it stopped because nobody is signed in to its agent.
+fn way_in(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, thread: i64, agent: str, w: f32) {
+    let s: muster.app.State = ph.s
+    let l: muster.app.Look = p.l
+    let .Some(d) = s.login(agent) else { button(mut v, p, "again", "Try again", .Plain, w, .Mark(thread, "retry")); return }
+    if muster.app.is_moving(d) { login_steps(mut v, p, ph, d, w); return }
+    let why: str = muster.app.login_trouble(d)
+    let within: bool = d.state == "in"
+    if why.len() > 0 { say(mut v, p, "why", why, 14.5, l.red, w) }
+    else if within { v.row("in", ui.Box { w: muster.app.pt(w), gap: 8.0 }) { mut v => sign(mut v, p, .Check, 14.5, l.green); say(mut v, p, "t", "${d.name} is signed in on the server now.", 14.5, l.text, w - 26.0) } }
+    else if muster.app.has_login(d) && !s.may_sign_in() { say(mut v, p, "ask", s.ask_keeper(), 14.5, l.text, w) }
+    if within { button(mut v, p, "again", "Try again", .Primary, w, .Mark(thread, "retry")) }
+    if s.may_sign_in() && muster.app.has_login(d) { button(mut v, p, "enter", if within { "Sign in again" } else { "Sign in to ${d.name}" }, if within { .Quiet } else { .Primary }, w, .Door(.Begin(d.agent.clone()))) }
+    if !within { button(mut v, p, "again", "Try again", .Plain, w, .Mark(thread, "retry")) }
+}

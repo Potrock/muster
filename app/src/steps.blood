@@ -1,0 +1,472 @@
+/// An agent's work in a thread: what each step is called, which steps share a line, and how they are
+/// drawn. The design follows T3 Code: one quiet line for a stretch of work, its steps behind that, and
+/// what a step printed behind the step.
+namespace muster.app
+
+/// What a server calls a request to run a shell command.
+pub const COMMAND: str = "Run a command"
+
+/// What a step amounts to, for its icon and for counting it with others.
+@derive(Copy, Eq, Show)
+pub enum Act { Run, Change, Read, Search, Web, Open, Use }
+
+/// How the server words what a tool is about to do, how that reads while it happens, and afterwards.
+priv const WORDINGS: [(str, str, str); 10] = [
+    ("Edit ", "Editing ", "Edited "),
+    ("Write ", "Writing ", "Wrote "),
+    ("Delete ", "Deleting ", "Deleted "),
+    ("Move ", "Moving ", "Moved "),
+    ("Read ", "Reading ", "Read "),
+    ("Open ", "Opening ", "Opened "),
+    ("Search ", "Searching ", "Searched "),
+    ("Looked for ", "Looking for ", "Looked for "),
+    ("Use ", "Using ", "Used "),
+    ("Hand off: ", "Handing off: ", "Handed off: "),
+]
+
+/// How the server marks a step that came to nothing, and how the screen says it.
+priv const FAILURES: [(str, str); 2] = [(": did not work", "Did not work"), (": not applied", "Not applied")]
+
+pub fn act(e: muster.wire.Entry) -> Act {
+    if e.kind == "command" { return .Run }
+    if e.kind == "edit" { return .Change }
+    for (lead, what) in [(COMMAND, Act.Run), ("Edit ", Act.Change), ("Write ", Act.Change), ("Delete ", Act.Change), ("Move ", Act.Change), ("Read ", Act.Read), ("Looked for ", Act.Search), ("Search the web", Act.Web), ("Searched the web", Act.Web), ("Searched ", Act.Search), ("Open ", Act.Open)] {
+        if e.body.starts_with(lead) { return what }
+    }
+    .Use
+}
+
+/// What a step is called once it is over: the command itself, or `Edited src/cart.py`.
+pub fn step_name(e: muster.wire.Entry) -> str {
+    if e.kind == "command" { return e.body.clone() }
+    if at_home(e) { return if act(e) == .Run && e.detail.len() > 0 { e.detail.clone() } else { e.body.clone() } }
+    let name: str = e.body.clone()
+    for (mark, _) in FAILURES { if name.ends_with(mark) { name = name[0..name.len() - mark.len()].clone() } }
+    for (lead, _, past) in WORDINGS { if name.starts_with(lead) { return "$past${name[lead.len()..]}" } }
+    name
+}
+
+/// What went wrong with a step, or nothing.
+pub fn mishap(e: muster.wire.Entry) -> str {
+    if e.kind == "command" { return if e.amount == 0 { "" } else if e.amount < 0 { "Did not finish" } else { "Exit code ${e.amount}" } }
+    if e.kind == "declined" { return "Declined" }
+    for (mark, said) in FAILURES { if e.body.ends_with(mark) { return said.clone() } }
+    ""
+}
+
+/// What an agent is doing right now, from the server's words for it: `Editing cart.py` and nothing, or
+/// `Running` and the command.
+pub fn under_way(doing: str) -> (str, str) {
+    if doing.trim().len() == 0 { return ("Thinking", "") }
+    if doing.starts_with(COMMAND) { return ("Running a command", "") }
+    for (lead, now, _) in WORDINGS { if doing.starts_with(lead) { return ("$now${doing[lead.len()..]}", "") } }
+    let first: str = doing.split(" ")[0].clone()
+    let b: [u8] = first
+    if b.len() > 3 && b[0] >= 'A' && b[0] <= 'Z' && first.ends_with("ing") { return (doing.clone(), "") }
+    ("Running", doing.clone())
+}
+
+/// A step, and who allowed it when it had to be asked for.
+pub struct StepDone { pub e: muster.wire.Entry, pub by: str = "" }
+
+/// A piece of a turn's work: something the agent said, something that stands by itself, or steps that
+/// followed each other and share a line.
+pub enum Part { Said(muster.wire.Entry), Alone(muster.wire.Entry), Did(Vec<StepDone>) }
+
+/// Whether a step says something a count would lose: an answer a person gave, or something that
+/// reached another thread or the board.
+priv fn stands_alone(e: muster.wire.Entry) -> bool {
+    (at_home(e) && e.amount == 2) || e.kind == "handoff" || e.kind == "posted" || e.kind == "request" || e.kind == "trouble-note" || brought(e)
+}
+
+/// What became of the commits an agent made in a sandbox, which reach the project's own folder.
+priv fn brought(e: muster.wire.Entry) -> bool { e.kind == "lookup" && (e.body.starts_with("Brought ") || e.body.starts_with("Commits from this turn")) }
+
+pub fn parts(work: [muster.wire.Entry]) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let run: Vec<StepDone> = []
+    for e in work {
+        if e.kind == "reply" || stands_alone(e) {
+            if run.len() > 0 { out.push(.Did(std.mem.take(mut run))) }
+            out.push(if e.kind == "reply" { .Said(e.clone()) } else { .Alone(e.clone()) })
+            continue
+        }
+        // A yes belongs to what it allowed, once that has run.
+        let by: str = ""
+        if e.kind != "approved" && e.kind != "declined" {
+            for i in 0..run.len() {
+                if by.len() == 0 && run[i].e.kind == "approved" && allows(run[i].e, e) { by = run[i].e.who.clone(); run[i].by = "used" }
+            }
+            run.retain { d => !(d.e.kind == "approved" && d.by == "used") }
+        }
+        run.push(StepDone { e: e.clone(), by })
+    }
+    if run.len() > 0 { out.push(.Did(move run)) }
+    out
+}
+
+/// Whether the yes in `yes` was to the step `e`. The reason an agent gave follows the command.
+priv fn allows(yes: muster.wire.Entry, e: muster.wire.Entry) -> bool {
+    if e.kind != "command" { return yes.body == e.body }
+    yes.body.starts_with(COMMAND) && (yes.detail == e.body || yes.detail.starts_with("${e.body}\n\n"))
+}
+
+/// How many files these steps touched, each counted once. A change to several is `Edit 3 files`.
+priv fn files(list: [StepDone], what: Act) -> u64 {
+    let names: Set<str> = Set.new<str>()
+    let more: u64 = 0
+    for d in list {
+        if act(d.e) != what || !did_it(d.e) { continue }
+        let rest: str = (d.e.body.split_once(" ") catch { NotFound => continue }).after.clone()
+        let several: u64 = if rest.ends_with(" files") { std.num.parse_u64(rest[0..rest.len() - 6]) ?? 0 } else { 0 }
+        if several > 0 { more += several } else { let _ = names.insert(rest) }
+    }
+    names.len() + more
+}
+
+/// Whether a step did what its name says. A command ran even when it failed.
+priv fn did_it(e: muster.wire.Entry) -> bool { !at_home(e) && (e.kind == "command" || mishap(e).len() == 0) }
+
+priv fn clause(what: Act, n: u64) -> str {
+    let one: bool = n == 1
+    match what {
+        .Run => if one { "ran a command" } else { "ran $n commands" },
+        .Change => if one { "changed a file" } else { "changed $n files" },
+        .Read => if one { "read a file" } else { "read $n files" },
+        .Search => if one { "searched once" } else { "searched $n times" },
+        .Web => if one { "searched the web" } else { "searched the web $n times" },
+        .Open => if one { "opened a page" } else { "opened $n pages" },
+        .Use => if one { "used a tool" } else { "used $n tools" },
+    }
+}
+
+/// Several steps in one sentence: `Ran 3 commands and changed 2 files`. When there are more than three
+/// kinds of work, it names the two that matter most and counts the rest. They keep the order they came in.
+pub fn summary(list: [StepDone]) -> str {
+    let seen: Vec<Act> = []
+    for d in list { if did_it(d.e) && !seen.contains(act(d.e)) { seen.push(act(d.e)) } }
+    let named: Vec<Act> = []
+    for what in [Act.Run, Act.Change, Act.Read, Act.Search, Act.Web, Act.Open, Act.Use] { if (seen.len() < 4 || named.len() < 2) && seen.contains(what) { named.push(what) } }
+    let clauses: Vec<str> = []
+    let rest: u64 = 0
+    for what in seen {
+        let n: u64 = 0
+        for d in list { if did_it(d.e) && act(d.e) == what { n += 1 } }
+        if !named.contains(what) { rest += n; continue }
+        clauses.push(clause(what, if what == .Change || what == .Read { files(list, what) } else { n }))
+    }
+    if rest > 0 { clauses.push("took ${count(rest.to_i64(), "other step")}") }
+    if clauses.len() == 0 { return count(list.len().to_i64(), "step") }
+    let said: str = if clauses.len() < 3 { std.text.join(clauses, " and ") } else { "${clauses[0]}, ${clauses[1]} and ${clauses[2]}" }
+    "${std.text.ascii_upper_str(said[0..1].clone())}${said[1..].clone()}"
+}
+
+/// `2 failed, 1 declined`, or nothing when all went well.
+pub fn mishaps(list: [StepDone]) -> str {
+    let failed: u64 = 0
+    let declined: u64 = 0
+    for d in list { if d.e.kind == "declined" { declined += 1 } else if mishap(d.e).len() > 0 { failed += 1 } }
+    let out: Vec<str> = []
+    if failed > 0 { out.push("$failed failed") }
+    if declined > 0 { out.push("$declined declined") }
+    std.text.join(out, ", ")
+}
+
+/// How many lines a change adds and takes away.
+pub fn tally(change: str) -> (u64, u64) {
+    let (more, less): (u64, u64) = (0, 0)
+    let patch: bool = is_patch(change)
+    for part in change.split("\n") { match mark_of(part, patch) { .Added => more += 1, .Removed => less += 1, .Same => {} } }
+    (more, less)
+}
+
+fn glyph_of(what: Act) -> Glyph {
+    match what { .Run => .Terminal, .Change => .Compose, .Read => .Eye, .Search => .Search, .Web => .Globe, .Open => .Globe, .Use => .Tool }
+}
+
+/// The icon of a line that stands for several steps.
+fn glyph_for(list: [StepDone]) -> Glyph {
+    for d in list { if act(d.e) != act(list[0].e) { return .Tool } }
+    glyph_of(act(list[0].e))
+}
+
+// ---- drawing ----
+
+/// The sizes steps are drawn at: for a pointer, or for a thumb.
+@derive(Copy)
+pub struct Gauge {
+    /// The height of anything that can be pressed.
+    pub row: f32,
+    pub text: f32,
+    pub mono: f32,
+    pub prose: f32,
+    pub icon: f32,
+}
+
+pub fn desk_gauge() -> Gauge { Gauge { row: 28.0, text: ROW, mono: LABEL, prose: READ, icon: 15.0 } }
+
+/// Between an icon and its words.
+const NEXT: f32 = 9.0
+
+/// How much of an opened step shows before the rest is asked for, in rows.
+const COMMAND_ROWS: u64 = 8
+const OUTPUT_ROWS: u64 = 16
+const CHANGE_ROWS: u64 = 24
+
+/// What `State.unfolded` holds for a step whose every line is wanted, apart from its own number, which
+/// opens it. A line that stands for several steps goes by the first one's number, below zero.
+pub const WHOLE: i64 = 1 << 40
+
+/// How a turn is going, over its work. Once it has ended, pressing this shows the work or puts it away.
+fn turn_head(mut v: ui.View<Msg>, l: Look, g: Gauge, label: str, note: str, w: f32) {
+    v.row("line", ui.Box { w: pt(w), h: pt(g.row + 4.0), align: .Center, gap: 7.0 }) { mut v =>
+        words(mut v, "t", label, g.text, MEDIUM, l.soft)
+        if note.len() > 0 { words(mut v, "n", note, g.text, REGULAR, l.faint) }
+    }
+}
+
+/// The work of a turn that has ended, behind one line. `latest` is the turn nothing has followed: when
+/// that one was cut short, its work is what there is to read, so it starts out open.
+pub fn past_turn(mut v: ui.View<Msg>, l: Look, g: Gauge, s: State, end: muster.wire.Entry, work: [muster.wire.Entry], latest: bool, w: f32) {
+    let shown: bool = s.unfolded.contains(end.id) != (latest && end.kind != "finish")
+    let all: Vec<StepDone> = [StepDone { e: e.clone() } for e in work if e.kind != "reply" && !stands_alone(e)]
+    v.col("f${end.id}", ui.Box { w: pt(w), gap: 10.0 }) { mut v =>
+        v.col("head", ui.Box { w: pt(w) }) { mut v =>
+            v.row("line", ui.Box { w: .Hug, h: pt(g.row + 4.0), align: .Center, gap: 6.0, style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(l.tint(0.04)), pressed_bg: .Some(l.tint(0.07)) }) }) { mut v =>
+                v.on_click(.Unfold(end.id))
+                let label: str = "${if end.kind == "stopped" { "Stopped after" } else { "Worked for" }} ${duration(end.amount)}"
+                let bad: str = mishaps(all)
+                v.describe(if shown { ui.EXPANDED } else { 0 }, "")
+                words(mut v, "t", label, g.text, REGULAR, l.soft)
+                if bad.len() > 0 { words(mut v, "n", bad, g.text, MEDIUM, l.red) }
+                icon(mut v, "g", if shown { .Down } else { .Chevron }, g.icon - 2.0, l.faint)
+            }
+        }
+        if shown { work_log(mut v, l, g, s, "steps", work, "", w) }
+    }
+}
+
+/// The work of a turn that has not ended: how long it has taken, what is done, and what is going on now.
+pub fn this_turn(mut v: ui.View<Msg>, l: Look, g: Gauge, s: State, c: muster.wire.Card, t: muster.wire.Thread, work: [muster.wire.Entry], w: f32) {
+    if !busy(c) { if work.len() > 0 { work_log(mut v, l, g, s, "work", work, "", w) }; return }
+    let since: str = if t.since_ms > 0 && s.now_ms > t.since_ms { duration(s.now_ms - t.since_ms) } else { "" }
+    v.col("now", ui.Box { w: pt(w), gap: 10.0 }) { mut v =>
+        v.col("head", ui.Box { w: pt(w) }) { mut v =>
+            turn_head(mut v, l, g, if c.status == "queued" { "Waiting for an agent" } else if since.len() > 0 { "Working for $since" } else { "Working" }, if c.status == "queued" { since } else { "" }, w)
+        }
+        work_log(mut v, l, g, s, "work", work, if c.status == "queued" { "" } else if t.doing.trim().len() > 0 { t.doing } else { "Thinking" }, w)
+    }
+}
+
+/// Steps one under the other, with what the agent said between them as ordinary text. `doing` is what
+/// is going on now, when something is.
+pub fn work_log(mut v: ui.View<Msg>, l: Look, g: Gauge, s: State, key: str, work: [muster.wire.Entry], doing: str, w: f32) {
+    let list: Vec<Part> = parts(work)
+    v.col(key, ui.Box { w: pt(w), gap: 10.0 }) { mut v =>
+        let i: u64 = 0
+        while i < list.len() {
+            if list[i] is .Said(e) { markdown(mut v, l, "e${e.id}", e.body, g.prose, l.text, w); i += 1; continue }
+            let to: u64 = i
+            while to < list.len() && !(list[to] is .Said(_)) { to += 1 }
+            v.col("r$i", ui.Box { w: pt(w) }) { mut v =>
+                for n in i..to {
+                    match list[n] {
+                        .Said(_) => {},
+                        .Alone(e) => alone(mut v, l, g, e, w),
+                        .Did(steps) => if steps.len() == 1 { step(mut v, l, g, s, steps[0], w) } else { together(mut v, l, g, s, steps, w) },
+                    }
+                }
+                if to == list.len() && doing.len() > 0 { now(mut v, l, g, doing, w) }
+            }
+            i = to
+        }
+        if doing.len() > 0 && (list.len() == 0 || list[list.len() - 1] is .Said(_)) { now(mut v, l, g, doing, w) }
+    }
+}
+
+/// What the agent is doing at this moment.
+fn now(mut v: ui.View<Msg>, l: Look, g: Gauge, doing: str, w: f32) {
+    let (label, command): (str, str) = under_way(doing)
+    v.row("doing", ui.Box { w: pt(w), h: pt(g.row), align: .Center, gap: NEXT }) { mut v =>
+        spinner(mut v, "spin", g.icon, l.accent)
+        let font: ui.Font = ui.Font.sized(g.text, REGULAR)
+        let room: f32 = w - g.icon - NEXT
+        let shown: str = elide(mut v, label, font, room)
+        words(mut v, "t", shown, g.text, REGULAR, l.text)
+        if command.len() > 0 { line(mut v, "c", command, g.mono, MONO, l.soft, room - v.measure_text(shown, font) - NEXT - 2.0) }
+    }
+}
+
+/// How a line of steps looks under the pointer or a thumb.
+fn step_style(l: Look) -> ui.Style { ui.Style { radius: 7.0, hover_bg: .Some(l.tint(0.04)), pressed_bg: .Some(l.tint(0.07)) } }
+
+/// Steps that followed each other, on one line, with each of them behind it.
+fn together(mut v: ui.View<Msg>, l: Look, g: Gauge, s: State, list: [StepDone], w: f32) {
+    let id: i64 = -list[0].e.id
+    let open: bool = s.unfolded.contains(id)
+    let said: str = summary(list)
+    let bad: str = mishaps(list)
+    let font: ui.Font = ui.Font.sized(g.text, REGULAR)
+    let room: f32 = w - g.icon * 2.0 - NEXT * 2.0
+    let shown: str = elide(mut v, said, font, room)
+    // What went wrong moves under the line rather than cutting it short.
+    let under: bool = bad.len() > 0 && v.measure_text(said, font) + NEXT + 1.0 + v.measure_text(bad, ui.Font.sized(g.text - 1.0, MEDIUM)) > room
+    let tall: f32 = if under && g.text * 3.4 > g.row { g.text * 3.4 } else { g.row }
+    v.row("g${-id}", ui.Box { w: .Hug, h: pt(tall), align: .Center, gap: NEXT, style: v.style(step_style(l)) }) { mut v =>
+        v.on_click(.Unfold(id))
+        v.describe(if open { ui.EXPANDED } else { 0 }, if shown == said { "" } else { said })
+        icon(mut v, "g", glyph_for(list), g.icon, l.faint)
+        v.col("w", ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
+            words(mut v, "t", shown, g.text, REGULAR, if open { l.text } else { l.soft })
+            if under { words(mut v, "bad", bad, g.text - 1.0, MEDIUM, l.red) }
+        }
+        if bad.len() > 0 && !under { words(mut v, "bad", bad, g.text - 1.0, MEDIUM, l.red) }
+        icon(mut v, "c", if open { .Down } else { .Chevron }, g.icon - 3.0, l.faint)
+    }
+    if open {
+        v.col("l${-id}", ui.Box { w: pt(w), pad: ui.Insets { left: g.icon + NEXT, bottom: 4.0 } }) { mut v =>
+            for d in list { step(mut v, l, g, s, d, w - g.icon - NEXT) }
+        }
+    }
+}
+
+/// One step on one line: what it did, and in red what went wrong with it. What it printed or changed
+/// is behind the line.
+fn step(mut v: ui.View<Msg>, l: Look, g: Gauge, s: State, d: StepDone, w: f32) {
+    let e: muster.wire.Entry = d.e
+    let name: str = step_name(e)
+    let bad: str = mishap(e)
+    let code: bool = act(e) == .Run
+    let small: ui.Font = ui.Font.sized(g.text - 1.0, MEDIUM)
+    // A phone has no room for the name as well. It is with the rest of the step.
+    let (after, ink): (str, ui.Color) = if e.kind == "declined" { (if w < NARROW { bad.clone() } else { "Declined by ${e.who}" }, l.red) }
+        else if bad.len() > 0 { (bad.clone(), l.red) }
+        else if e.kind == "approved" { (if w < NARROW { "Allowed" } else { "Allowed by ${e.who}" }, l.faint) }
+        else if e.kind != "edit" && e.kind != "command" && brief(e.detail) { (e.detail.trim().clone(), l.faint) } else { ("", l.faint) }
+    let (more, less): (u64, u64) = if e.kind == "edit" { tally(e.detail) } else { (0, 0) }
+    let room: f32 = w - g.icon * 2.0 - NEXT * 2.0
+    if after.len() > 0 { room -= v.measure_text(after, small) + NEXT + 1.0 }
+    if more > 0 { room -= v.measure_text("+$more", small) + NEXT + 1.0 }
+    if less > 0 { room -= v.measure_text("−$less", small) + NEXT + 1.0 }
+    let font: ui.Font = if code { ui.Font.sized(g.mono, MONO) } else { ui.Font.sized(g.text, REGULAR) }
+    let shown: str = elide(mut v, name, font, room)
+    let opens: bool = e.kind == "command" || shown != name || (e.detail.trim().len() > 0 && !brief(e.detail))
+    let open: bool = opens && s.unfolded.contains(e.id)
+    v.row("e${e.id}", ui.Box { w: .Hug, h: pt(g.row), align: .Center, gap: NEXT, style: if opens { v.style(step_style(l)) } else { v.style(ui.Style {}) } }) { mut v =>
+        if opens {
+            v.on_click(.Unfold(e.id))
+            // A screen reader gets what did not fit, too.
+            v.describe(if open { ui.EXPANDED } else { 0 }, if shown == name { "" } else { name })
+        }
+        icon(mut v, "g", if e.kind == "declined" { .Close } else if e.kind == "approved" { .Check } else { glyph_of(act(e)) }, g.icon, if bad.len() > 0 { l.red } else { l.faint })
+        words(mut v, "t", shown, if code { g.mono } else { g.text }, if code { MONO } else { REGULAR }, if open { l.text } else { l.soft })
+        if after.len() > 0 { words(mut v, "x", after, g.text - 1.0, MEDIUM, ink) }
+        if more > 0 { words(mut v, "more", "+$more", g.text - 1.0, MEDIUM, l.green) }
+        if less > 0 { words(mut v, "less", "−$less", g.text - 1.0, MEDIUM, l.red) }
+        if opens { icon(mut v, "c", if open { .Down } else { .Chevron }, g.icon - 3.0, l.faint) }
+    }
+    if open { inside(mut v, l, g, s, d, shown != name, w) }
+}
+
+/// Whether what a lookup came back with fits on its line, like `3 found`.
+priv fn brief(detail: str) -> bool { detail.trim().len() > 0 && detail.len() <= 32 && !detail.trim().contains("\n") }
+
+/// An opened step: the whole command with what it printed, or the whole change.
+fn inside(mut v: ui.View<Msg>, l: Look, g: Gauge, s: State, d: StepDone, cut: bool, w: f32) {
+    let e: muster.wire.Entry = d.e
+    let inset: f32 = if w < NARROW { 0.0 } else { g.icon + NEXT }
+    let inner: f32 = w - inset - 26.0
+    let whole: bool = s.unfolded.contains(e.id + WHOLE)
+    let code: bool = act(e) == .Run
+    let output: bool = e.kind == "command"
+    let rule: ui.StyleId = v.style(ui.Style { bg: .Some(l.line) })
+    v.col("in${e.id}", ui.Box { w: pt(w), pad: ui.Insets { left: inset, top: 3.0, bottom: 9.0 } }) { mut v =>
+        v.col("box", ui.Box { w: pt(w - inset), style: v.style(l.quote(10.0)) }) { mut v =>
+            let long: bool = false
+            if code || cut {
+                v.row("name", ui.Box { w: pt(w - inset), gap: 8.0, pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+                    if code { v.row("s", ui.Box { w: pt(g.mono), h: pt(g.mono * 1.5), align: .Center }) { mut v => words(mut v, "t", "$$", g.mono, MONO, l.faint) } }
+                    let wide: f32 = if code { inner - g.mono - 8.0 } else { inner }
+                    v.col("c", ui.Box { w: pt(wide) }) { mut v =>
+                        if code {
+                            let rows: Vec<MonoRow> = mono_rows(mut v, step_name(e), g.mono, wide, false)
+                            let over: bool = rows.len() > COMMAND_ROWS + 2
+                            if over { long = true }
+                            draw_mono(mut v, l, "t", if over && !whole { rows[0..COMMAND_ROWS].to_vec() } else { rows }, g.mono, l.text, wide)
+                            if over && !whole { unroll(mut v, l, g, "more", "Show the whole command", e.id) }
+                        } else { plain(mut v, l, "t", step_name(e), g.text, std.f32.round(g.text * 1.5), l.text, wide) }
+                    }
+                }
+            }
+            let text: str = if at_home(e) && code { "" } else { e.detail.trim_end().clone() }
+            if output || text.len() > 0 {
+                if code || cut { v.rect("rule", ui.Box { w: pt(w - inset), h: pt(1.0), style: rule }) }
+                v.col("out", ui.Box { w: pt(w - inset), pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+                    if text.trim().len() == 0 { words(mut v, "none", "No output", g.text - 0.5, REGULAR, l.faint) }
+                    else {
+                        let change: bool = e.kind == "edit"
+                        let most: u64 = if output { OUTPUT_ROWS } else { CHANGE_ROWS }
+                        let rows: Vec<MonoRow> = mono_rows(mut v, text, g.mono - 0.5, inner, change)
+                        let over: u64 = if rows.len() > most + 2 { rows.len() - most } else { 0 }
+                        if over > 0 { long = true }
+                        // Rows are no lines: a long line takes several of them.
+                        let lines: u64 = text.split("\n").len()
+                        let every: str = if lines > 1 { "Show all $lines lines" } else { "Show all of it" }
+                        // How a command ended is at the end of what it printed, so that is the part to keep.
+                        if output && over > 0 && !whole { unroll(mut v, l, g, "before", every, e.id) }
+                        draw_mono(mut v, l, "t", if over == 0 || whole { rows } else if output { rows[over..].to_vec() } else { rows[0..most].to_vec() }, g.mono - 0.5, l.soft, inner)
+                        if !output && over > 0 && !whole { unroll(mut v, l, g, "after", every, e.id) }
+                    }
+                    if long && whole { unroll(mut v, l, g, "less", "Show less", e.id) }
+                }
+            }
+            let who: str = if d.by.len() > 0 { "Allowed by ${d.by}" } else if e.kind == "approved" { "Allowed by ${e.who}" } else if e.kind == "declined" { "Declined by ${e.who}" } else { "" }
+            if who.len() > 0 {
+                v.rect("rule2", ui.Box { w: pt(w - inset), h: pt(1.0), style: rule })
+                v.row("who", ui.Box { w: pt(w - inset), align: .Center, gap: 7.0, pad: ui.Insets.xy(12.0, 7.0) }) { mut v =>
+                    icon(mut v, "g", if e.kind == "declined" { .Close } else { .Check }, g.icon - 2.0, if e.kind == "declined" { l.red } else { l.faint })
+                    line(mut v, "t", who, g.text - 1.0, REGULAR, l.faint, inner - g.icon - 5.0)
+                }
+            }
+        }
+    }
+}
+
+/// Shows every line of an opened step, or only some again.
+fn unroll(mut v: ui.View<Msg>, l: Look, g: Gauge, key: str, label: str, id: i64) {
+    v.row(key, ui.Box { w: .Hug, h: pt(g.row), align: .Center }) { mut v =>
+        v.on_click(.Unfold(id + WHOLE))
+        words(mut v, "t", label, g.text - 0.5, MEDIUM, l.accent)
+    }
+}
+
+/// A step that keeps a line of its own.
+fn alone(mut v: ui.View<Msg>, l: Look, g: Gauge, e: muster.wire.Entry, w: f32) {
+    let wide: f32 = w - g.icon - NEXT
+    let lead: f32 = std.f32.round(g.text * 1.45)
+    if at_home(e) {
+        let yes: bool = e.kind == "approved"
+        v.row("e${e.id}", ui.Box { w: pt(w), gap: NEXT, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
+            v.row("i", ui.Box { w: pt(g.icon), h: pt(lead), align: .Center }) { mut v => icon(mut v, "g", .Note, g.icon, l.faint) }
+            v.col("t", ui.Box { w: pt(wide), gap: 1.0 }) { mut v =>
+                plain(mut v, l, "q", e.body, g.text, lead, l.soft, wide)
+                plain(mut v, l, "a", if yes { "${e.who} chose: ${e.detail}" } else { "${e.who} skipped the question" }, g.text, lead, if yes { l.text } else { l.faint }, wide)
+            }
+        }
+        return
+    }
+    if e.kind == "trouble-note" || e.kind == "lookup" {
+        v.row("e${e.id}", ui.Box { w: pt(w), gap: NEXT, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
+            v.row("i", ui.Box { w: pt(g.icon), h: pt(lead), align: .Center }) { mut v => icon(mut v, "g", if e.kind == "lookup" { .Branch } else { .Warn }, g.icon, if e.kind == "lookup" { l.faint } else { l.red }) }
+            plain(mut v, l, "t", e.body, g.text, lead, l.soft, wide)
+        }
+        return
+    }
+    let topic: bool = e.kind == "posted" && e.amount > 0
+    v.row("e${e.id}", ui.Box { w: .Hug, h: pt(g.row), align: .Center, gap: NEXT, style: if topic { v.style(step_style(l)) } else { v.style(ui.Style {}) } }) { mut v =>
+        if topic { v.on_click(.OpenTopic(e.amount)) }
+        icon(mut v, "g", if e.kind == "posted" { .Board } else if e.kind == "request" { .Out } else { .Branch }, g.icon, l.faint)
+        words(mut v, "t", elide(mut v, if e.kind == "request" { "Asked to send ${outgoing(e.body)}" } else { e.body }, ui.Font.sized(g.text, REGULAR), wide - g.icon - NEXT), g.text, REGULAR, l.soft)
+        if topic { icon(mut v, "a", .Arrow, g.icon - 3.0, l.faint) }
+    }
+}

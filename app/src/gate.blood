@@ -1,0 +1,157 @@
+/// Who may come in at a port that Muster opens on this Mac.
+///
+/// What a thread serves is opened in the person's browser through a listener on 127.0.0.1. Other machines
+/// cannot reach that, but any page in the browser can, and so can what another thread serves. So a browser
+/// has to show a cookie, which it only gets through a link that Muster made and that works once. A request
+/// that a page of somewhere else sends is turned away even with the cookie, and so is one for another
+/// host's name, which is how a page would pretend to be this address.
+///
+/// It reads the head of one request and nothing after it, because a connection is used for one request only.
+namespace muster.app
+
+/// The most a request's head may be.
+const MOST_HEAD: u64 = 32_768
+/// How long a link works.
+const TICKET_MS: i64 = 120_000
+const WAY_IN: str = "/.muster/open?"
+/// What the cookies start with. They never go on to what is served.
+const COOKIE: str = "muster-"
+
+struct Ticket { name: str, until_ms: i64 }
+
+/// What opens one port. `secret` is what the cookie holds.
+pub struct Gate { pub port: u16, secret: str, tickets: Vec<Ticket> = [], used: bool = false }
+
+pub fn Gate.new(port: u16, secret: str) -> Gate { Gate { port, secret: secret.clone() } }
+
+/// A link that lets one browser in, once.
+pub fn Gate.link(mut g: Gate, name: str, now_ms: i64) -> str {
+    g.tickets = [t.clone() for t in g.tickets if t.until_ms > now_ms]
+    g.tickets.push(Ticket { name: name.clone(), until_ms: now_ms + TICKET_MS })
+    "http://127.0.0.1:${g.port}$WAY_IN$name"
+}
+
+/// What to do with a connection, going by what has come on it so far.
+@derive(Eq, Show)
+pub enum Verdict {
+    /// The head is not complete.
+    Wait,
+    /// The whole answer. The connection ends with it.
+    Answer { text: str },
+    /// `head` goes on instead of the first `taken` bytes that came, and then `body` bytes more. After an
+    /// `upgrade` everything goes on, because then it is no longer a request.
+    Pass { head: str, taken: u64, body: u64, upgrade: bool },
+}
+
+/// A plain page that says why nothing is to be seen.
+pub fn page_of(status: str, words: str) -> str {
+    let body: str = "$words\n"
+    "HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn turned_away() -> Verdict { .Answer { text: page_of("403 Forbidden", "Open this from Muster. In the thread, choose Ports and then Open.") } }
+priv fn muddled(why: str) -> Verdict { .Answer { text: page_of("400 Bad Request", why) } }
+
+struct Header { name: str, value: str }
+
+/// The lines of a head, or `None` when there is anything unusual about them. Two programs that read the
+/// same unusual head in two ways are how a second request is hidden in a first.
+priv fn lines_of(head: str) -> Option<(str, Vec<Header>)> {
+    for i in 0..head.len() { if head.byte(i) == 0 || head.byte(i) == 0x7F { return .None } }
+    let lines: Vec<str> = head.split("\r\n")
+    let out: Vec<Header> = []
+    for i in 0..lines.len() {
+        if lines[i].contains("\n") || lines[i].contains("\r") { return .None }
+        if i == 0 { continue }
+        let pair = lines[i].split_once(":") catch { _ => return .None }
+        if pair.before.len() == 0 { return .None }
+        for j in 0..pair.before.len() { if !is_name_byte(pair.before.byte(j)) { return .None } }
+        out.push(Header { name: std.text.ascii_lower_str(pair.before), value: pair.after.trim().clone() })
+    }
+    .Some((lines[0].clone(), out))
+}
+
+priv fn is_name_byte(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-' || b == '_' || b == '.' || b == '+' }
+
+priv fn all_of(headers: Vec<Header>, name: str) -> Vec<str> { [h.value.clone() for h in headers if h.name == name] }
+
+/// The value, "" without one, and `None` when it is there more than once.
+priv fn one_of(headers: Vec<Header>, name: str) -> Option<str> {
+    let found: Vec<str> = all_of(headers, name)
+    if found.len() > 1 { .None } else if found.len() == 1 { .Some(found[0].clone()) } else { .Some("") }
+}
+
+/// Whether the cookie is there, and the cookies that are not Muster's.
+priv fn Gate.cookies(g: Gate, headers: Vec<Header>) -> (bool, str) {
+    let known: bool = false
+    let rest: Vec<str> = []
+    for line in all_of(headers, "cookie") {
+        for part in line.split(";") {
+            let p: str = part.trim().clone()
+            if p.len() == 0 { continue }
+            if !p.starts_with(COOKIE) { rest.push(p); continue }
+            if std.crypto.ct_eq(p, "$COOKIE${g.port}=${g.secret}") { known = true }
+        }
+    }
+    (known, std.text.join(rest, "; "))
+}
+
+/// Decides about a connection. A link that is used here does not work a second time.
+pub fn Gate.judge(mut g: Gate, came: [u8], now_ms: i64) -> Verdict {
+    let end: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= came.len && i < MOST_HEAD {
+        if came[i] == 13 && came[i + 1] == 10 && came[i + 2] == 13 && came[i + 3] == 10 { end = i; break }
+        i += 1
+    }
+    if end == 0 {
+        // Whatever it is, it is not a request, so there is no use in waiting for the rest.
+        if came.len > 0 && !(came[0] >= 'A' && came[0] <= 'Z') { return muddled("Muster only opens web pages here.") }
+        return if came.len >= MOST_HEAD { .Answer { text: page_of("431 Request Header Fields Too Large", "This request is too long.") } } else { .Wait }
+    }
+    let .Ok(head) = try std.bytes.to_str(came[0..end]) else { return muddled("This request cannot be read.") }
+    let .Some((first, headers)) = lines_of(head) else { return muddled("This request cannot be read.") }
+    let words: Vec<str> = first.split(" ")
+    if words.len() != 3 || words[0].len() == 0 || !words[1].starts_with("/") || !(words[2] == "HTTP/1.1" || words[2] == "HTTP/1.0") { return muddled("This request cannot be read.") }
+    let host: str = one_of(headers, "host") ?? ""
+    if host != "127.0.0.1:${g.port}" && host != "localhost:${g.port}" { return turned_away() }
+    if words[1].starts_with(WAY_IN) { return g.enter(words[0], words[1][WAY_IN.len()..], now_ms) }
+
+    let (known, cookies): (bool, str) = g.cookies(headers)
+    let .Some(origin) = one_of(headers, "origin") else { return turned_away() }
+    let .Some(site) = one_of(headers, "sec-fetch-site") else { return turned_away() }
+    // What another port on this Mac serves counts as the same site, and has no more business here than any other page.
+    // A worker would stay in the browser after the port is closed, and see what is opened there next.
+    if all_of(headers, "service-worker").len() > 0 { return turned_away() }
+    if !known || !(origin.len() == 0 || origin == "http://$host") || !(site.len() == 0 || site == "same-origin" || site == "none") { return turned_away() }
+
+    if all_of(headers, "transfer-encoding").len() > 0 { return .Answer { text: page_of("411 Length Required", "Muster can only pass this on when it says how long it is.") } }
+    let .Some(length) = one_of(headers, "content-length") else { return muddled("This request cannot be read.") }
+    let body: u64 = 0
+    if length.len() > 0 {
+        for j in 0..length.len() { if length.byte(j) < '0' || length.byte(j) > '9' { return muddled("This request cannot be read.") } }
+        body = std.num.parse_u64(length) catch { _ => return muddled("This request cannot be read.") }
+    }
+    let upgrade: bool = std.text.ascii_lower_str(one_of(headers, "upgrade") ?? "") == "websocket"
+    if upgrade && body > 0 { return muddled("This request cannot be read.") }
+    let out: str = "$first\r\n"
+    for h in headers {
+        if h.name == "cookie" || h.name == "connection" || h.name == "keep-alive" || h.name == "proxy-connection" || h.name == "upgrade" { continue }
+        out.push("${h.name}: ${h.value}\r\n")
+    }
+    if cookies.len() > 0 { out.push("cookie: $cookies\r\n") }
+    out.push(if upgrade { "connection: Upgrade\r\nupgrade: websocket\r\n\r\n" } else { "connection: close\r\n\r\n" })
+    .Pass { head: out, taken: end + 4, body, upgrade }
+}
+
+/// Trades a link for the cookie.
+priv fn Gate.enter(mut g: Gate, method: str, name: str, now_ms: i64) -> Verdict {
+    let good: bool = false
+    for t in g.tickets { if t.until_ms > now_ms && std.crypto.ct_eq(name, t.name) { good = true } }
+    if !good || method != "GET" { return .Answer { text: page_of("403 Forbidden", "This link was used already or is too old. Choose Open in Muster again.") } }
+    g.tickets = [t.clone() for t in g.tickets if t.name != name]
+    // Whatever had this address before leaves nothing behind for this page.
+    let clean: str = if g.used { "" } else { "Clear-Site-Data: \"cache\", \"storage\"\r\n" }
+    g.used = true
+    .Answer { text: "HTTP/1.1 303 See Other\r\nLocation: /\r\n${clean}Set-Cookie: $COOKIE${g.port}=${g.secret}; Path=/; HttpOnly; SameSite=Strict\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+}

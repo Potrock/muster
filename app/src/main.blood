@@ -63,10 +63,46 @@ priv fn at_end(mut r: ui.app.Runner<Win, Msg>, log: ui.Id) -> bool {
     near
 }
 
+/// Draws the lists and lines of a thread's folder anew where they were scrolled to.
+priv fn follow_scroll(mut r: ui.app.Runner<Win, Msg>, mut s: State) {
+    let .Some(ix) = r.find_slot(.Main) else { return }
+    let moved: bool = false
+    if r.take_slot(ix) is .Some(slot) {
+        moved = s.scrolled(slot.session.scene.scroll_of(s.list_id()), slot.session.scene.scroll_of(s.text_id()))
+        r.restore_slot(ix, move slot)
+    }
+    if moved { r.invalidate(.Main); r.wake_now() }
+}
+
 /// What scrolls on this page.
 pub fn State.log_id(s: State) -> ui.Id {
     let main: ui.Id = ui.key("window").child("body").child("main")
     if s.page == .Topic { main.child("topic").child("page").child("log${s.topic}") } else { main.child("thread").child("page").child("log${s.open}") }
+}
+
+/// Tells the terminal how much room it has, when that or the look of the window has changed.
+fn fit_pane(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    let .Some(ix) = r.find_slot(.Main) else { return }
+    let size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    if r.take_slot(ix) is .Some(slot) { size = slot.session.scene.vp(); r.restore_slot(ix, move slot) }
+    let (w, h): (f32, f32) = pane_room(size)
+    if h < CELL || (w == s.place.w && h == s.place.h && s.dark == s.place.dark) { return }
+    let cell: f32 = 0.0
+    let _ = r.with_window(.Main) { mut win => { cell = win.measure_text("0000000000000000000000000000000000000000", CELL, MONO, "") / 40.0 } }
+    let _ = r.send(mut s, .Main, .Place(.Room { w, h, cell, now_ns: r.now_ns() }), update)
+}
+
+/// Tells the Mac that a terminal takes text, as it knows of text fields by itself. Without that it leaves out
+/// letters made with Option or accents, and does not let anybody compose Chinese or Japanese.
+fn place_caret(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    let caret: Option<ui.Rect> = s.caret()
+    if caret == s.place.caret { return }
+    s.place.caret = caret
+    let _ = r.with_window(.Main) { mut w => {
+        // Afterwards it is whichever text field the window has.
+        let at: ui.ImeCursor = if caret is .Some(c) { ui.ImeCursor.at(c, 0, 0) } else { w.core.ime_cursor }
+        let _ = w.set_ime_cursor(at)
+    } }
 }
 
 priv const SERVICE: str = "app.muster"
@@ -86,24 +122,34 @@ priv fn remember(session: str) needs { ui.desktop.CredentialHost } {
 }
 
 /// Does what the last messages asked of the window and the Mac.
-priv fn settle(mut r: ui.app.Runner<Win, Msg>, mut s: State, jobs: std.sync.Sink<Job>, badge: u64) -> u64
+priv fn settle(mut r: ui.app.Runner<Win, Msg>, mut s: State, jobs: std.sync.Sink<Job>, tray: std.sync.Shared<std.sync.Mutex<Tray>>, badge: u64) -> u64
     needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost }
 {
     if std.mem.take(mut s.keep) is .Some(session) { remember(session) }
     std.Vec.drain_with<Job>(std.mem.take(mut s.jobs)) { move job => { let _ = jobs.send(move job) } }
+    if s.page == .Terminal { fit_pane(mut r, mut s) }
+    s.refresh_pane()
+    place_caret(mut r, mut s)
+    put_in(tray, std.mem.take(mut s.place.orders))
     match std.mem.replace(mut s.wish, .Nothing) {
         .Nothing => {},
         .Copy { text } => { let _ = r.with_window(.Main) { mut w => { let _ = w.clipboard_write(text) } } },
         .Paste => {
             let pasted: str = ""
             let _ = r.with_window(.Main) { mut w => { pasted = w.clipboard_read() ?? "" } }
-            if pasted.len() > 0 { let _ = r.send(mut s, .Main, .Type(.Put { text: pasted.replace("\r\n", "\n") }), update) }
+            if s.page == .Terminal { let _ = r.send(mut s, .Main, .Place(.Pasted(pasted)), update); put_in(tray, std.mem.take(mut s.place.orders)) }
+            else if pasted.len() > 0 { let _ = r.send(mut s, .Main, .Type(.Put { text: pasted.replace("\r\n", "\n") }), update) }
+        },
+        .Open { link, copy } => {
+            if copy.len() > 0 { let _ = r.with_window(.Main) { mut w => { let _ = w.clipboard_write(copy) } } }
+            ui.desktop.open_url(link) catch { _ => { s.notice = "Could not open your browser." } }
         },
     }
-    // The desktop shows through the whole window, as glass where the Mac has it and as a blur where it does not.
+    // The desktop shows through the whole window, blurred. The Mac's newer glass only takes in what is inside a
+    // window, so behind one it is the same white or black over every desktop.
     if s.glazed is .None || s.glazed != .Some(s.dark) {
         s.glazed = .Some(s.dark)
-        let _ = r.with_window(.Main) { mut w => { let _ = w.set_glass(ui.GlassKnobs { appearance: if s.dark { .Dark } else { .Light }, ..ui.GlassKnobs.glass(.Regular, 0.0) }) } }
+        let _ = r.with_window(.Main) { mut w => { let _ = w.set_glass(ui.GlassKnobs { appearance: if s.dark { .Dark } else { .Light }, glass_opacity: 0.0, frost_opacity: 1.0, ..ui.GlassKnobs.glass(.Regular, 0.0) }) } }
     }
     // The composer floats over the page and grows with what is written, so the end moves up with it.
     if s.page == .Thread || s.page == .Topic {
@@ -111,6 +157,7 @@ priv fn settle(mut r: ui.app.Runner<Win, Msg>, mut s: State, jobs: std.sync.Sink
         if written != s.written { s.written = written; if s.ended { s.to_end = true } }
         else if s.end_by_ns == 0 { s.ended = at_end(mut r, s.log_id()) }
     }
+    if is_peek(s.page) { follow_scroll(mut r, mut s) }
     if s.to_end { s.to_end = false; s.end_by_ns = r.now_ns() + END_MS * 1_000_000 }
     if s.end_by_ns > 0 {
         scroll_to_end(mut r, s.log_id())
@@ -147,6 +194,8 @@ pub fn main() -> u8 {
             let key: str = std.sys.Env.var("MUSTER_KEY") ?? ""
             let host: u64 = r.window_handle(.Main)
             let send_job: std.sync.Sink<Job> = jobs.sink()
+            let tray: std.sync.Shared<std.sync.Mutex<Tray>> = Tray.new()
+            let words: std.sync.Channel<Word> = std.sync.Channel.unbounded<Word>()
             scope {
                 let line = fork {
                     // It brings its own connections, which threads cannot share.
@@ -154,21 +203,31 @@ pub fn main() -> u8 {
                         provide { http.Call.FromClient } { talk(jobs, news, host, address, key, saved) }
                     }
                 }
+                let cable = fork { provide { std.sys.Host, http.DnsLookup } { carry(tray, words, host) ?? () } }
                 while r.next(mut s, shell, { _, s, mut v => draw(s, mut v) }, update) {
+                    come_for_words(tray)
+                    loop {
+                        let .Ok(word) = words.try_recv() else { break }
+                        let _ = r.send(mut s, .Main, .Place(.Heard(move word, r.now_ns())), update)
+                    }
                     loop {
                         let .Ok(item) = news.try_recv() else { break }
                         let follow: bool = ((item is .Fresh { .. } && s.page == .Thread) || (item is .Seen { .. } && s.page == .Topic)) && at_end(mut r, s.log_id())
                         let _ = r.send(mut s, .Main, .Heard(move item), update)
                         if follow { s.to_end = true }
                     }
-                    badge = settle(mut r, mut s, send_job, badge)
+                    badge = settle(mut r, mut s, send_job, tray, badge)
                 }
                 send_job.release()
                 jobs.close()
+                close_tray(tray)
                 std.tasks.Task.join_ok(move line)
+                std.tasks.Task.join_ok(move cable)
             }
             jobs.release()
             news.release()
+            Tray.release(move tray)
+            words.release()
             0
         }
     }

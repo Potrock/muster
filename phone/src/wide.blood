@@ -1,0 +1,92 @@
+/// What a screen with room for two pages shows next to a list: the answer that was chosen in the inbox, or
+/// a word about what to choose.
+namespace muster.phone
+
+/// The page next to a list from which nothing is open.
+fn next_to(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, list: Place) {
+    let s: muster.app.State = ph.s
+    match list.page {
+        .Inbox => if s.card(s.picked) is .Some(c) && muster.app.needs_you(c) { brief(mut v, p, ph, c) } else if s.desk.beat >= 0 { nothing(mut v, p, if s.calls() > 0 { "Choose something from the list" } else { "" }, true) },
+        .Threads => nothing(mut v, p, "Choose a thread", true),
+        .Board => nothing(mut v, p, "Choose a topic", false),
+        .Tasks => nothing(mut v, p, "Choose a task", false),
+        .Search => nothing(mut v, p, "What you choose opens here", false),
+        _ => schedules(mut v, p, ph),
+    }
+}
+
+/// Muster's mark in the middle of an empty page.
+fn nothing(mut v: ui.View<muster.app.Msg>, p: Pen, text: str, start: bool) {
+    // The bar of a list with nothing next to it is the keyboard's business, not this page's.
+    v.col("nothing", ui.Box { w: muster.app.pt(p.w), h: .Fill, align: .Center, justify: .Center, gap: 18.0, pad: ui.Insets { top: p.top, bottom: if p.keyboard > p.bottom { p.keyboard } else { p.bottom } } }) { mut v =>
+        muster.app.emblem(mut v, "emblem", 72.0)
+        if text.len() > 0 { muster.app.words(mut v, "t", text, p.z(16.0), muster.app.REGULAR, p.l.soft) }
+        if start { button(mut v, p, "new", "Start a thread", .Plain, p.z(170.0), .Go(.New)) }
+    }
+}
+
+/// The thread chosen in the inbox: all of what the agent says, what can be done about it, and room to answer.
+/// Taking a step brings up the next one, so the inbox can be worked through without leaving it.
+fn brief(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, c: muster.wire.Card) {
+    let s: muster.app.State = ph.s
+    let l: muster.app.Look = p.l
+    let w: f32 = p.col()
+    page(mut v, p, p.top + HEAD + 18.0, ph.dock_room(p, mut v), 18.0) { mut v =>
+        if s.item(c.id) is .Some(i) {
+            if i.approvals.len() == 0 { muster.app.markdown(mut v, l, "word", i.word, p.z(16.0), l.text, w) }
+            for a in i.approvals { approval(mut v, p, a, w) }
+            if i.approvals.len() == 0 && i.steps.len() > 0 { steps(mut v, p, i.steps, w) }
+        } else { waiting(mut v, p) }
+        button(mut v, p, "read", "Open the whole thread", .Quiet, w, .Open(c.id))
+    }
+    head(mut v, p, c.title, "${muster.app.project_name(s, c.project)}, ${c.owner}, ${muster.app.ago(s.now_ms, c.updated_ms)}", 2.0) { mut v =>
+        round(mut v, p, "snooze", "Snooze", .Snooze, false, .SnoozeMenu(c.id))
+        round(mut v, p, "done", "Mark as done", .Check, false, .Mark(c.id, "read"))
+    }
+    dock(mut v, p, ph.dock_tall(p, mut v)) { mut v =>
+        composer(mut v, p, ph, if s.to_agent { "Tell the agent what to do next" } else { "A note for the team" }, 1.0, p.dock_w(), true, "Send", { mut _v => }) { mut v => to_whom(mut v, p, s) }
+    }
+}
+
+/// Whether what is written goes to the agent.
+pub fn to_whom(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) {
+    tool(mut v, p, "agent", "Agent", .Bolt, s.to_agent, .ToAgent(true))
+    tool(mut v, p, "note", "Team note", .Note, !s.to_agent, .ToAgent(false))
+}
+
+// ---- the bar at the right edge ----
+
+const RAIL: f32 = 64.0
+const RAIL_TAB: f32 = 54.0
+
+/// The bar with the pages where iOS keeps the right edge for one: low, where the thumb is.
+fn rail(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
+    let r: Room = ph.room
+    let now: muster.app.Page = ph.section()
+    let place: ui.Insets = ui.Insets { left: r.w - (r.right + RAIL) / 2.0, bottom: p.tabs_up() }
+    v.col("rail", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: place, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.col("bar", ui.Box { w: muster.app.pt(RAIL), style: v.style(ui.Style { pad: ui.Insets.all(5.0), ..p.afloat(RAIL / 2.0) }) }) { mut v =>
+            each_tab(mut v, p, ph.s, now, RAIL_TAB * 5.0, true)
+        }
+    }
+}
+
+// ---- signing in on two halves ----
+
+/// Like the two pages of a book, or with the keyboard on the lower half.
+fn sign_in_open(mut v: ui.View<muster.app.Msg>, form: Pen, other: Pen, ph: Phone, above: bool) {
+    let greeting: Pen = other
+    if above {
+        pane(mut v, form, "form") { mut v => page(mut v, form, form.top + 8.0, form.below(false), 12.0) { mut v => if ph.s.starting { waiting(mut v, form) } else { welcome(mut v, form, 0.0); credentials(mut v, form, ph) } } }
+        return
+    }
+    if ph.s.starting { return }
+    pane(mut v, greeting, "greeting") { mut v =>
+        v.col("in", ui.Box { w: muster.app.pt(greeting.w), h: .Fill, justify: .Center, gap: 14.0, pad: ui.Insets { left: 44.0, right: 28.0, bottom: if greeting.keyboard > greeting.bottom { greeting.keyboard } else { 0.0 } } }) { mut v => welcome(mut v, Pen { w: greeting.w - 40.0, ..greeting }, 96.0) }
+    }
+    pane(mut v, form, "form") { mut v =>
+        let tall: f32 = form.z(300.0)
+        let free: f32 = form.h - (if form.keyboard > form.bottom { form.keyboard } else { 0.0 })
+        page(mut v, form, if free > tall + 2.0 * form.top { (free - tall) / 2.0 } else { form.top }, form.below(false), 14.0) { mut v => credentials(mut v, form, ph) }
+    }
+}

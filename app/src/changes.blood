@@ -1,0 +1,315 @@
+/// The pages about a thread's folder: what changed in it, and every file that is there.
+namespace muster.app
+
+/// From this width on, the list stays beside what was chosen in it.
+const TWO_UP: f32 = 820.0
+const LIST_W: f32 = 296.0
+
+/// `+12 −3`, in the colours of the lines themselves. Nothing for a file that only moved.
+pub fn counts(mut v: ui.View<Msg>, l: Look, key: str, added: i64, removed: i64, size: f32) {
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        if added > 0 { words(mut v, "a", "+$added", size, MEDIUM, l.green) }
+        if removed > 0 { words(mut v, "r", "−$removed", size, MEDIUM, l.red) }
+    }
+}
+
+/// How wide [[counts]] gets.
+pub fn counts_width(mut v: ui.View<Msg>, added: i64, removed: i64, size: f32) -> f32 {
+    let font: ui.Font = ui.Font.sized(size, MEDIUM)
+    let a: f32 = if added > 0 { std.f32.ceil(v.measure_text("+$added", font)) + 1.0 } else { 0.0 }
+    let r: f32 = if removed > 0 { std.f32.ceil(v.measure_text("−$removed", font)) + 1.0 } else { 0.0 }
+    a + r + (if a > 0.0 && r > 0.0 { 6.0 } else { 0.0 })
+}
+
+/// What happened to a file, for the line under its name. A change is what everybody expects, so it is not said.
+pub fn fate(f: muster.wire.Changed) -> str {
+    let from: str = folder_part(f.path)
+    let what: str = match f.kind { k if k == "new" => "New", k if k == "gone" => "Deleted", k if k == "moved" => "Moved from ${f.was}", _ => "" }
+    if what.len() == 0 { from } else if from.len() == 0 || f.kind == "moved" { what } else { "$what, in $from" }
+}
+
+/// Bytes, the way people say them.
+pub fn weight(bytes: i64) -> str {
+    if bytes < 1000 { return count(bytes, "byte") }
+    let kb: i64 = (bytes + 500) / 1000
+    if kb < 1000 { "$kb KB" } else { let tenths: i64 = (bytes + 50_000) / 100_000; "${tenths / 10}.${tenths % 10} MB" }
+}
+
+/// Said in place of the list of changes, or nothing when there is a list. `.None` while there is no telling yet.
+pub fn State.no_changes(s: State) -> Option<str> {
+    let .Some(c) = s.peek.changes else { return if s.peek.changes_why.len() > 0 { .Some(s.peek.changes_why.clone()) } else { .None } }
+    if c.files.len() > 0 { return .Some("") }
+    if !c.compared { return .Some(c.note.clone()) }
+    .Some("${if c.note.len() > 0 { "${c.note} " } else { "" }}Nothing has changed so far.")
+}
+
+/// What is said above the lines of the file on screen, or instead of them.
+pub fn State.text_note(s: State) -> str {
+    if s.page == .Files || s.page == .Sheet { return if s.peek.file_why.len() > 0 { s.peek.file_why.clone() } else { s.peek.file_note.clone() } }
+    if s.peek.diff_why.len() > 0 { return s.peek.diff_why.clone() }
+    if s.peek.diff is .Some(d) { d.note.clone() } else { "" }
+}
+
+/// The lines on screen once they are known.
+pub fn State.text_here(s: State) -> Option<Vec<muster.wire.Hunk>> {
+    if s.page == .Files || s.page == .Sheet { return s.peek.text.clone() }
+    if s.peek.diff is .Some(d) { .Some(d.hunks.clone()) } else { .None }
+}
+
+/// The changed file on screen.
+pub fn State.changed_here(s: State) -> Option<muster.wire.Changed> {
+    if s.peek.changes is .Some(c) { c.files.find({ f => f.path == s.peek.path }) } else { .None }
+}
+
+/// The lines of the file on screen, for a page that scrolls. `side` is the room beside words.
+pub fn text_body(mut v: ui.View<Msg>, s: State, t: Type, side: f32) {
+    let whole: bool = s.page == .Files || s.page == .Sheet
+    let note: str = s.text_note()
+    if note.len() > 0 {
+        v.col("note", ui.Box { w: pt(t.w), pad: ui.Insets.xy(side, 14.0) }) { mut v => plain(mut v, t.l, "t", note, t.size + 1.0, std.f32.round((t.size + 1.0) * 1.45), t.l.soft, t.w - 2.0 * side) }
+    }
+    match s.text_here() {
+        .Some(hunks) => code(mut v, t, "code", hunks, s.peek.unfolded, whole, s.peek.text_at),
+        .None => if note.len() == 0 { v.row("wait", ui.Box { w: pt(t.w), h: pt(120.0), align: .Center, justify: .Center }) { mut v => spinner(mut v, "spin", 20.0, t.l.faint) } },
+    }
+}
+
+/// How the rows of a list of files are drawn.
+@derive(Copy)
+pub struct Rows {
+    pub l: Look,
+    pub w: f32,
+    /// The height of one row, and the type size of a name.
+    pub h: f32,
+    pub size: f32,
+    pub side: f32,
+    /// How tall the view is that they scroll in, and what is above them there.
+    pub tall: f32,
+    pub above: f32 = 0.0,
+    /// Whether a folder begins with the way out of it. A phone has that at the top of the page.
+    pub up: bool = true,
+    /// How far a row that is marked or pointed at stays from the edges. At 0 it goes from one to the other.
+    pub inset: f32 = 0.0,
+    /// The fill of the row that is open and the corners of every row, where they are not the Mac's.
+    pub open: Option<ui.Style> = Option.None,
+}
+
+/// Every changed file. The one that is open is marked when `marked`.
+pub fn changed_rows(mut v: ui.View<Msg>, r: Rows, s: State, marked: bool) {
+    let .Some(c) = s.peek.changes else { return }
+    let l: Look = r.l
+    listed(mut v, r, "rows", c.files.len(), s.peek.list_at) { mut v, i =>
+        let f: muster.wire.Changed = c.files[i]
+        let on: bool = marked && f.path == s.peek.path
+        row_of(mut v, r, i, on, .Some(.Peek(.Diff { path: f.path.clone(), was: f.was.clone() }))) { mut v =>
+            let small: f32 = r.size - 1.0
+            let taken: f32 = if f.binary { std.f32.ceil(v.measure_text("Binary", ui.Font.sized(small, REGULAR))) + 1.0 } else { counts_width(mut v, f.added, f.removed, small) }
+            let sub: str = fate(f)
+            let room: f32 = r.w - 2.0 * r.side - taken - 22.0
+            v.col("what", ui.Box { w: pt(room), gap: 2.0 }) { mut v =>
+                line(mut v, "t", name_part(f.path), r.size, MEDIUM, if f.kind == "gone" { l.soft } else { l.text }, room)
+                if sub.len() > 0 { line(mut v, "s", sub, small, REGULAR, l.faint, room) }
+            }
+            v.space()
+            if f.binary { words(mut v, "n", "Binary", small, REGULAR, l.faint) } else { counts(mut v, l, "n", f.added, f.removed, small) }
+        }
+    }
+}
+
+/// What is in the folder on screen, after a row that leads to the folder around it.
+pub fn folder_rows(mut v: ui.View<Msg>, r: Rows, s: State, marked: bool) {
+    let l: Look = r.l
+    let here: str = s.peek.folder
+    let up: u64 = if r.up && here.len() > 0 { 1 } else { 0 }
+    let items: Vec<muster.wire.Leaf> = if s.folder_here() is .Some(f) { f.items.clone() } else { [] }
+    listed(mut v, r, "rows", items.len() + up, s.peek.list_at) { mut v, i =>
+        // The icon, and the gaps between the four things in a row.
+        let room: f32 = r.w - 2.0 * r.side - r.size - 3.0 - 33.0
+        if i < up {
+            row_of(mut v, r, i, false, .Some(.Peek(.Folder { path: folder_part(here) }))) { mut v =>
+                icon(mut v, "g", .Back, r.size + 3.0, l.soft)
+                line(mut v, "t", if folder_part(here).len() > 0 { name_part(folder_part(here)) } else { "All files" }, r.size, REGULAR, l.soft, room)
+            }
+            return
+        }
+        let f: muster.wire.Leaf = items[i - up]
+        let path: str = if here.len() > 0 { "$here/${f.name}" } else { f.name.clone() }
+        let msg: Option<Msg> = match f.kind { k if k == "folder" => .Some(.Peek(.Folder { path: path.clone() })), k if k == "file" => .Some(.Peek(.Sheet { path: path.clone() })), _ => .None }
+        row_of(mut v, r, i, marked && path == s.peek.file, move msg) { mut v =>
+            let said: str = match f.kind { k if k == "folder" => "", k if k == "link" => "Link", _ => weight(f.size) }
+            let small: f32 = r.size - 1.0
+            let taken: f32 = if said.len() > 0 { std.f32.ceil(v.measure_text(said, ui.Font.sized(small, REGULAR))) + 1.0 } else { r.size - 1.0 }
+            icon(mut v, "g", if f.kind == "folder" { .Folder } else if f.kind == "link" { .Out } else { .File }, r.size + 3.0, if f.kind == "folder" { l.soft } else { l.faint })
+            line(mut v, "t", f.name, r.size, REGULAR, if f.kind == "link" { l.faint } else { l.text }, room - taken)
+            v.space()
+            if said.len() > 0 { words(mut v, "n", said, small, REGULAR, l.faint) } else { icon(mut v, "in", .Chevron, r.size - 1.0, l.faint) }
+        }
+    }
+}
+
+/// `n` rows of one height, of which only those near the view are drawn.
+@inline
+priv fn listed(mut v: ui.View<Msg>, r: Rows, key: str, n: u64, at: f32, row: |mut ui.View<Msg>, u64| -> ()) {
+    v.col(key, ui.Box { w: pt(r.w), pad: ui.Insets.xy(r.inset, 0.0) }) { mut v =>
+        let from: u64 = 0
+        while from < n && !is_near_view(r.above + r.h * from.to_f32(), r.h, at, r.tall) { from += 1 }
+        let to: u64 = from
+        while to < n && is_near_view(r.above + r.h * to.to_f32(), r.h, at, r.tall) { to += 1 }
+        if from > 0 { v.spacer("above", pt(1.0), pt(r.h * from.to_f32())) }
+        for i in from..to { row(mut v, i) }
+        if to < n { v.spacer("below", pt(1.0), pt(r.h * (n - to).to_f32())) }
+    }
+}
+
+@inline
+priv fn row_of(mut v: ui.View<Msg>, r: Rows, i: u64, on: bool, move msg: Option<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let l: Look = r.l
+    let press: bool = msg is .Some(_)
+    let style: ui.Style = ui.Style { bg: if on { .Some(l.tint(0.08)) } else { .None }, hover_bg: if press { .Some(l.tint(0.05)) } else { .None }, pressed_bg: if press { .Some(l.tint(0.1)) } else { .None }, radius: if r.inset > 0.0 { 8.0 } else { 0.0 }, corners: .Squircle, pad: ui.Insets.xy(r.side - r.inset, 0.0) }
+    if r.open is .Some(own) { style = ui.Style { pad: style.pad, bg: if on { own.bg } else { .None }, pressed_bg: if press { own.pressed_bg } else { .None }, ..own } }
+    v.row_ix(i, ui.Box { w: pt(r.w - 2.0 * r.inset), h: pt(r.h), align: .Center, gap: 11.0, style: v.style(style) }) { mut v =>
+        if msg is .Some(m) { v.on_click(m.clone()); v.describe(if on { ui.SELECTED } else { 0 }, "") }
+        body(mut v)
+    }
+}
+
+// ---- the Mac's page ----
+
+fn peek_id() -> ui.Id { ui.key("window").child("body").child("main").child("peek").child("in") }
+/// What scrolls on it.
+pub fn State.list_id(s: State) -> ui.Id { peek_id().child(s.list_key()) }
+pub fn State.text_id(s: State) -> ui.Id { peek_id().child("text").child(s.text_key()) }
+
+fn peek_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32, h: f32) {
+    // With nothing to choose from there is no second half.
+    let bare: bool = (s.page == .Changes || s.page == .Diff) && s.no_changes() is .Some(why) && why.len() > 0
+    let two: bool = w >= TWO_UP && !bare
+    let chosen: bool = s.page == .Diff || s.page == .Sheet
+    let tall: f32 = h - 59.0
+    v.col("peek", ui.Box { w: pt(w), h: .Fill, style: panel }) { mut v =>
+        peek_head(mut v, l, s, w)
+        v.row("in", ui.Box { w: pt(w), h: pt(tall) }) { mut v =>
+            let side: f32 = if two { LIST_W } else { w }
+            if two || !chosen || bare { list_pane(mut v, l, s, side, tall, two) }
+            if two { v.rect("rule", ui.Box { w: pt(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(l.line) }) }) }
+            if two || (chosen && !bare) { text_pane(mut v, l, s, if two { w - side - 1.0 } else { w }, tall, two) }
+        }
+    }
+}
+
+fn peek_head(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let files: bool = s.page == .Files || s.page == .Sheet
+    let room: f32 = w - 260.0
+    v.row("head", ui.Box { w: pt(w), h: pt(58.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 14.0, right: 14.0 } }) { mut v =>
+        icon_button(mut v, l, "back", "Back to the thread", .Back, false, .Escape)
+        v.col("what", ui.Box { w: pt(room), gap: 2.0, pad: ui.Insets { left: 6.0 } }) { mut v =>
+            line(mut v, "t", if s.card(s.open) is .Some(c) { c.title } else { "" }, READ, SEMIBOLD, l.text, room - 6.0)
+            v.row("sub", ui.Box { w: .Hug, h: pt(16.0), align: .Center, gap: 7.0 }) { mut v =>
+                let .Some(c) = s.peek.changes else { words(mut v, "n", "Changes and files", LABEL, REGULAR, l.faint); return }
+                let left: f32 = room - 6.0
+                if c.compared {
+                    let n: str = if c.tally.files == 0 { "No changes" } else { "${count(c.tally.files, "file")} changed" }
+                    words(mut v, "n", n, LABEL, MEDIUM, l.soft)
+                    left -= wide(mut v, n, LABEL, MEDIUM) + 7.0
+                }
+                if c.tally.added + c.tally.removed > 0 { counts(mut v, l, "c", c.tally.added, c.tally.removed, LABEL); left -= counts_width(mut v, c.tally.added, c.tally.removed, LABEL) + 7.0 }
+                if c.branch.len() > 0 && left > LEAST {
+                    v.row("branch", ui.Box { w: .Hug, align: .Center, gap: 5.0, style: v.style(ui.Style { radius: 6.0, corners: .Squircle, hover_bg: .Some(l.tint(0.07)), pad: ui.Insets.xy(4.0, 0.0) }) }) { mut v =>
+                        v.on_click(.CopyText(c.branch.clone()))
+                        v.describe(0, "Copy the branch’s name")
+                        icon(mut v, "g", .Branch, 12.0, l.faint)
+                        let _ = facts(mut v, [Fact { key: "t", text: c.branch.clone(), face: REGULAR, color: l.faint }], 0.0, left - 41.0)
+                        icon(mut v, "copy", .Copy, 11.0, l.faint)
+                    }
+                }
+            }
+        }
+        v.space()
+        pill(mut v, l, "changes", "Changes", .Branch, !files, .Peek(.Changes))
+        pill(mut v, l, "files", "Files", .Folder, files, .Peek(.Folder { path: s.peek.folder.clone() }))
+    }
+    v.rect("rule", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
+}
+
+/// A sentence above a list, about all of it.
+fn said_alone(mut v: ui.View<Msg>, l: Look, key: str, text: str, w: f32) {
+    v.col(key, ui.Box { w: pt(w), pad: ui.Insets.xy(20.0, 18.0) }) { mut v => plain(mut v, l, "t", text, ROW, 20.0, l.soft, w - 40.0) }
+}
+
+fn list_pane(mut v: ui.View<Msg>, l: Look, s: State, w: f32, h: f32, two: bool) {
+    let files: bool = s.page == .Files || s.page == .Sheet
+    let rows: Rows = Rows { l, w, h: if files { 32.0 } else { 48.0 }, size: ROW, side: 18.0, tall: h, above: 8.0, inset: 8.0 }
+    v.scroll(s.list_key(), ui.Box { w: pt(w), h: .Fill }) { mut v =>
+        v.col("column", ui.Box { w: pt(w), pad: ui.Insets { top: 8.0, bottom: 24.0 } }) { mut v =>
+            if files {
+                if s.peek.folder_why.len() > 0 { said_alone(mut v, l, "why", s.peek.folder_why, w) }
+                else if s.folder_here() is .Some(f) {
+                    let said: str = if f.note.len() == 0 && f.items.len() == 0 { "This folder is empty." } else { f.note.clone() }
+                    if said.len() > 0 { said_alone(mut v, l, "note", said, w) }
+                }
+                else { waiting_here(mut v, l, w) }
+                folder_rows(mut v, rows, s, two)
+                return
+            }
+            match s.no_changes() {
+                .None => waiting_here(mut v, l, w),
+                .Some(why) => if why.len() > 0 { blank(mut v, l, "why", .Branch, "Nothing to show here", why, w) } else {
+                    if s.peek.changes is .Some(c) { if c.note.len() > 0 { said_alone(mut v, l, "note", c.note, w) } }
+                    changed_rows(mut v, rows, s, two)
+                },
+            }
+        }
+    }
+}
+
+fn waiting_here(mut v: ui.View<Msg>, l: Look, w: f32) {
+    v.row("wait", ui.Box { w: pt(w), h: pt(80.0), align: .Center, justify: .Center }) { mut v => spinner(mut v, "spin", 18.0, l.faint) }
+}
+
+fn text_pane(mut v: ui.View<Msg>, l: Look, s: State, w: f32, h: f32, two: bool) {
+    let files: bool = s.page == .Files || s.page == .Sheet
+    let path: str = if files { s.peek.file.clone() } else { s.peek.path.clone() }
+    v.col("text", ui.Box { w: pt(w), h: .Fill }) { mut v =>
+        if path.len() == 0 {
+            if files { v.col("none", ui.Box { w: pt(w), h: .Fill, justify: .Center, pad: ui.Insets { bottom: 40.0 } }) { mut v => blank(mut v, l, "t", .File, "No file is open", "One you choose is shown here.", w) } }
+            return
+        }
+        v.row("bar", ui.Box { w: pt(w), h: pt(44.0), align: .Center, gap: 4.0, pad: ui.Insets { left: if two { 12.0 } else { 14.0 }, right: 14.0 } }) { mut v =>
+            if !two { icon_button(mut v, l, "list", if files { "All files" } else { "All changes" }, .Back, false, if files { .Peek(.Folder { path: s.peek.folder.clone() }) } else { .Peek(.Changes) }) }
+            let f: Option<muster.wire.Changed> = if files { .None } else { s.changed_here() }
+            let taken: f32 = if f is .Some(c) && !c.binary { counts_width(mut v, c.added, c.removed, LABEL) + 10.0 } else { 0.0 }
+            line(mut v, "t", path, LABEL, MEDIUM, l.text, w - taken - (if two { 100.0 } else { 136.0 }))
+            if f is .Some(c) && !c.binary { v.spacer("gap", pt(6.0), pt(1.0)); counts(mut v, l, "c", c.added, c.removed, LABEL) }
+            v.space()
+            // What was deleted and what has no lines cannot be read.
+            let gone: bool = f is .Some(c) && (c.kind == "gone" || c.binary)
+            if !files && !gone { icon_button(mut v, l, "whole", "Read the whole file", .File, false, .Peek(.Sheet { path: path.clone() })) }
+            icon_button(mut v, l, "copy", "Copy the path", .Copy, false, .CopyText(path.clone()))
+        }
+        v.rect("rule", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
+        v.scroll(s.text_key(), ui.Box { w: pt(w), h: .Fill }) { mut v =>
+            v.col("column", ui.Box { w: pt(w), pad: ui.Insets { top: 8.0, bottom: 40.0 } }) { mut v => text_body(mut v, s, Type { l, w, tall: h - 45.0, above: 8.0, size: LABEL }, 14.0) }
+        }
+    }
+}
+
+/// How wide the way from a thread to its folder is, at the top of the thread.
+fn tally_width(mut v: ui.View<Msg>, t: muster.wire.Tally) -> f32 {
+    if !t.open { return 0.0 }
+    if t.files == 0 { return 34.0 }
+    std.f32.ceil(v.measure_text(count(t.files, "file"), ui.Font.sized(LABEL, MEDIUM))) + counts_width(mut v, t.added, t.removed, LABEL) + 58.0
+}
+
+/// The way from a thread to its folder: how much changed, or only the files when nothing did.
+fn tally_button(mut v: ui.View<Msg>, l: Look, t: muster.wire.Tally) {
+    if !t.open { return }
+    if t.files == 0 { icon_button(mut v, l, "files", "Files", .Folder, false, .Peek(.Folder { path: "" })); return }
+    let style: ui.Style = ui.Style { corners: .Capsule, hover_bg: .Some(l.tint(0.07)), pressed_bg: .Some(l.tint(0.12)), pad: ui.Insets.xy(12.0, 0.0) }
+    v.row("changes", ui.Box { w: .Hug, h: pt(30.0), align: .Center, gap: 8.0, style: v.style(style) }) { mut v =>
+        v.on_click(.Peek(.Changes))
+        v.describe(0, "See what changed: ${count(t.files, "file")}, ${count(t.added, "line")} added, ${t.removed} removed")
+        icon(mut v, "g", .Branch, 14.0, l.soft)
+        words(mut v, "t", count(t.files, "file"), LABEL, MEDIUM, l.text)
+        if t.added + t.removed > 0 { counts(mut v, l, "c", t.added, t.removed, LABEL) }
+    }
+}

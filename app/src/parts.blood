@@ -1,0 +1,154 @@
+/// What the Mac's pages have in common: the line at their top, a page with nothing on it yet, and how
+/// words share a line that is too short for all of them.
+namespace muster.app
+
+// ---- sharing a line ----
+
+/// What each of a few things on one line gets of `room`. Short ones get what they want, and the long
+/// ones divide the rest, so that one long name does not push the others out.
+pub fn shares(wants: [f32], room: f32) -> Vec<f32> {
+    let out: Vec<f32> = [0.0 for _ in wants]
+    let open: Vec<u64> = [i for i in 0..wants.len()]
+    let left: f32 = room
+    while open.len() > 0 {
+        let even: f32 = if left > 0.0 { std.f32.floor(left / open.len().to_f32()) } else { 0.0 }
+        let rest: Vec<u64> = []
+        for i in open { if wants[i] <= even { out[i] = wants[i]; left -= wants[i] } else { rest.push(i) } }
+        if rest.len() == open.len() { for i in rest { out[i] = even }; break }
+        open = rest
+    }
+    out
+}
+
+/// How things of these widths fall into rows: where each row begins and ends.
+pub fn in_rows(widths: [f32], gap: f32, room: f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let x: f32 = 0.0
+    for i in 0..widths.len() {
+        if i > from && x + widths[i] > room { out.push((from, i)); from = i; x = 0.0 }
+        x += widths[i] + gap
+    }
+    if from < widths.len() { out.push((from, widths.len())) }
+    out
+}
+
+/// A few words on a line with others.
+struct Fact {
+    key: str, text: str, face: u8, color: ui.Color, size: f32 = LABEL
+    /// Whether it is said in full or not at all.
+    whole: bool = false
+}
+
+/// Fewer points than this say nothing, so a fact that would get less is left out.
+const LEAST: f32 = 84.0
+
+/// How wide each fact is drawn in `room`. The first come first: what has no room is left out from the end.
+fn fact_widths(mut v: ui.View<Msg>, facts: [Fact], gap: f32, room: f32) -> Vec<f32> {
+    let wants: Vec<f32> = [wide(mut v, f.text, f.size, f.face) for f in facts]
+    let n: u64 = wants.len()
+    while n > 1 {
+        let need: f32 = gap * (n - 1).to_f32()
+        for i in 0..n { need += if wants[i] < LEAST || facts[i].whole { wants[i] } else { LEAST } }
+        if need <= room { break }
+        n -= 1
+    }
+    if n == 0 { return [] }
+    let left: f32 = room - gap * (n - 1).to_f32()
+    let kept: Vec<f32> = [if facts[i].whole { 0.0 } else { wants[i] } for i in 0..n]
+    for i in 0..n { if facts[i].whole { left -= wants[i] } }
+    let out: Vec<f32> = shares(kept, left)
+    for i in 0..n { if facts[i].whole { out[i] = wants[i] } }
+    out
+}
+
+/// Facts beside each other, `gap` apart, in the row that is being drawn. Returns the room they took.
+fn facts(mut v: ui.View<Msg>, list: [Fact], gap: f32, room: f32) -> f32 {
+    let widths: Vec<f32> = fact_widths(mut v, list, gap, room)
+    let used: f32 = 0.0
+    for i in 0..widths.len() {
+        line(mut v, list[i].key, list[i].text, list[i].size, list[i].face, list[i].color, widths[i])
+        used += widths[i] + (if i > 0 { gap } else { 0.0 })
+    }
+    used
+}
+
+/// How wide a line of text is, as `words` draws it.
+fn wide(mut v: ui.View<Msg>, text: str, size: f32, face: u8) -> f32 { std.f32.ceil(v.measure_text(text, ui.Font.sized(size, face))) + 1.0 }
+
+/// How wide a [[push_button]] without a hint is.
+fn button_width(mut v: ui.View<Msg>, label: str, weight: Weight) -> f32 { wide(mut v, label, ROW, if weight is .Quiet { REGULAR } else { MEDIUM }) + 28.0 }
+
+// ---- choices ----
+
+/// One of a few things to choose from. `project` is 0 when it has no colour of its own.
+struct Pick { key: str, name: str, on: bool, msg: Msg, project: i64 = 0 }
+
+/// Things to choose one of, with a word before them. They go on in a next row when there are many.
+fn choices(mut v: ui.View<Msg>, l: Look, key: str, label: str, list: [Pick], w: f32) {
+    let gap: f32 = 4.0
+    let before: f32 = if label.len() > 0 { wide(mut v, label, ROW, REGULAR) + 8.0 } else { 0.0 }
+    let around: f32 = 24.0
+    let widths: Vec<f32> = []
+    for c in list {
+        let side: f32 = around + (if c.project > 0 { 17.0 } else { 0.0 })
+        let want: f32 = wide(mut v, c.name, ROW, MEDIUM) + side
+        widths.push(if want > w - before { w - before } else { want })
+    }
+    v.row(key, ui.Box { w: pt(w) }) { mut v =>
+        if before > 0.0 { v.row("l", ui.Box { w: pt(before), h: pt(30.0), align: .Center }) { mut v => words(mut v, "t", label, ROW, REGULAR, l.faint) } }
+        v.col("rows", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+            for (from, to) in in_rows(widths, gap, w - before) {
+                v.row("r$from", ui.Box { w: .Hug, align: .Center, gap }) { mut v =>
+                    for i in from..to { option(mut v, l, list[i].key, list[i].name, list[i].project, list[i].on, widths[i], list[i].msg.clone()) }
+                }
+            }
+        }
+    }
+}
+
+// ---- a page ----
+
+/// Where every page begins.
+const PAGE_TOP: f32 = 44.0
+
+/// What a page is called and what it is for, with what can be done about all of it at the end.
+/// `taken` is the room the buttons need. What follows is 12 points further down, so 20 in all.
+fn page_head(mut v: ui.View<Msg>, l: Look, title: str, about: str, w: f32, taken: f32, buttons: |mut ui.View<Msg>| -> ()) {
+    v.row("head", ui.Box { w: pt(w), align: .Center, gap: 4.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+        v.col("t", ui.Box { w: pt(w - taken), gap: 5.0 }) { mut v =>
+            line(mut v, "t", title, PAGE, SEMIBOLD, l.text, w - taken)
+            plain(mut v, l, "sub", about, ROW, 17.0, l.soft, w - taken)
+        }
+        v.space()
+        buttons(mut v)
+    }
+}
+
+/// A place with nothing in it: what it is, and what would be there. In the middle of `w`.
+fn blank(mut v: ui.View<Msg>, l: Look, key: str, glyph: Glyph, title: str, why: str, w: f32) {
+    let most: f32 = if w - 40.0 > 380.0 { 380.0 } else { w - 40.0 }
+    v.col(key, ui.Box { w: pt(w), align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 64.0) }) { mut v =>
+        v.row("dish", ui.Box { w: pt(48.0), h: pt(48.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(l.sunken) }) }) { mut v => icon(mut v, "g", glyph, 22.0, l.soft) }
+        v.col("t", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+            line(mut v, "t", title, READ, SEMIBOLD, l.text, blank_width(mut v, title, most))
+            centred(mut v, "why", why, ROW, 19.0, l.soft, most)
+        }
+    }
+}
+
+fn blank_width(mut v: ui.View<Msg>, title: str, most: f32) -> f32 { let w: f32 = wide(mut v, title, READ, SEMIBOLD); if w < most { w } else { most } }
+
+/// Wrapped text with every line in the middle.
+fn centred(mut v: ui.View<Msg>, key: str, text: str, size: f32, lead: f32, color: ui.Color, w: f32) {
+    if text.len() == 0 { return }
+    let lines: Vec<Span> = break_lines(mut v, text, ui.Font.sized(size, REGULAR), w)
+    v.col(key, ui.Box { w: .Hug, align: .Center }) { mut v =>
+        for i in 0..lines.len() { v.row_ix(i, ui.Box { w: .Hug, h: pt(lead), align: .Center }) { mut v => words(mut v, "t", text[lines[i].from..lines[i].to].trim(), size, REGULAR, color) } }
+    }
+}
+
+/// A list that is on its way.
+fn waiting_for(mut v: ui.View<Msg>, l: Look, w: f32) {
+    v.row("wait", ui.Box { w: pt(w), h: pt(120.0), align: .Center, justify: .Center }) { mut v => spinner(mut v, "spin", 20.0, l.faint) }
+}

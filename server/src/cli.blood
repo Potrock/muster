@@ -306,6 +306,17 @@ pub fn Talk.steer(mut t: Talk, words: str) -> bool {
     true
 }
 
+/// Changes how much the agent may do from here on, in the middle of its work. Where it can be told, it is.
+/// Muster answers for people what is not to be asked any more, because no agent takes full access later
+/// than its start. What Codex, or a sandbox, was allowed at the start holds until the next turn.
+pub fn Talk.allow(mut t: Talk, access: Access) {
+    if t.start.access == access { return }
+    t.start.access = access
+    if t.start.tongue is .Claude {
+        t.out.push("{\"type\":\"control_request\",\"request_id\":\"mode\",\"request\":{\"subtype\":\"set_permission_mode\",\"mode\":\"${if access is .Edits { "acceptEdits" } else { "default" }}\"}}")
+    }
+}
+
 /// Asks the agent to stop what it is doing. It answers with [[Word.Ended]].
 pub fn Talk.stop(mut t: Talk) {
     let (session, turn): (str, str) = (q(t.session), q(t.turn))
@@ -461,8 +472,10 @@ priv fn Talk.hear_claude(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>
             return
         }
         let input: std.json.Cursor = ask.field("input")?
-        let (title, detail): (str, str) = t.claude_errand(t.own_name(ask.str_or("tool_name", "a tool")?), input)?
+        let tool: str = ask.str_or("tool_name", "a tool")?
+        let (title, detail): (str, str) = t.claude_errand(t.own_name(tool), input)?
         t.open.push(Pending { key: id.clone(), yes: "{\"behavior\":\"allow\",\"updatedInput\":${raw_text(input)?}}", no: "", about: detail.clone() })
+        if t.start.access is .Full || (t.start.access is .Edits && (tool == "mcp__sandbox__write" || tool == "mcp__sandbox__edit")) { t.answer(id, true, ""); return }
         words.push(.Asks { question: Question { key: id, title, detail } })
     } else if kind == "assistant" || kind == "user" {
         // What a helper agent does inside a tool call is that call's business.
@@ -643,6 +656,7 @@ priv fn Talk.hear_codex(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>)
 priv fn Talk.codex_asked(mut t: Talk, id: str, method: str, p: std.json.Cursor, mut words: Vec<Word>) fails { std.json.Bad } {
     let yes: str = "{\"decision\":\"accept\"}"
     let no: str = "{\"decision\":\"decline\"}"
+    let full: bool = t.start.access is .Full
     if method == "item/commandExecution/requestApproval" {
         let reason: str = p.opt_str("reason")? ?? ""
         let outside: bool = p.str_or("approvalId", "")?.starts_with("sandbox-retry")
@@ -650,17 +664,18 @@ priv fn Talk.codex_asked(mut t: Talk, id: str, method: str, p: std.json.Cursor, 
         let detail: str = command.clone()
         if reason.len() > 0 && !outside { detail.push("\n\n$reason") }
         // Yes to a command is yes to it working, so the sandbox getting in the way is not asked about again.
-        if outside && t.allowed.any({ c => c == command }) { t.respond(id, yes); return }
+        if full || (outside && t.allowed.any({ c => c == command })) { t.respond(id, yes); return }
         t.open.push(Pending { key: id.clone(), yes, no, about: command.clone() })
         words.push(.Asks { question: Question { key: id.clone(), title: if outside { "Run a command outside its sandbox" } else { "Run a command" }, detail } })
     } else if method == "item/fileChange/requestApproval" {
         let e: Errand = t.errand(p.str_or("itemId", "")?) ?? Errand { key: "", tool: "", title: "Edit files", detail: p.opt_str("reason")? ?? "" }
         // Here Codex settles this by itself. In a sandbox it leaves it to Muster.
-        if t.start.away is .Helper { .. } && t.start.access is .Edits { t.respond(id, yes); return }
+        if full || (t.start.away is .Helper { .. } && t.start.access is .Edits) { t.respond(id, yes); return }
         t.open.push(Pending { key: id.clone(), yes, no, about: e.detail.clone() })
         words.push(.Asks { question: Question { key: id.clone(), title: e.title.clone(), detail: e.detail.clone() } })
     } else if method == "item/permissions/requestApproval" {
         let wanted: str = raw_text(p.field("permissions")?)?
+        if full { t.respond(id, "{\"permissions\":$wanted,\"scope\":\"turn\"}"); return }
         t.open.push(Pending { key: id.clone(), yes: "{\"permissions\":$wanted,\"scope\":\"turn\"}", no: "{\"permissions\":{},\"scope\":\"turn\"}", about: wanted.clone() })
         words.push(.Asks { question: Question { key: id.clone(), title: "Reach more than its folder", detail: p.opt_str("reason")? ?? wanted } })
     } else if method == "mcpServer/elicitation/request" { t.respond(id, "{\"action\":\"decline\"}") }

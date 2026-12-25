@@ -1,0 +1,79 @@
+/// Signing the server's agents in and out from the app. This is a service of its own beside [[Api]],
+/// so that a server without it answers 404 and the app can say so.
+///
+/// `pass` is the same as for [[Api]]. Everyone may look. Only one person may change anything, and for
+/// anyone else a call that would answers 403 with a sentence that says who.
+namespace muster.wire
+
+/// Where an agent's login stands, and what is being done about it.
+@derive(std.Json, Eq, Show)
+pub struct Login {
+    /// The agent's id, as in [[Agent]].
+    pub agent: str,
+    pub name: str,
+    /// `in` or `out`. `missing` when the program is not on the server, `unused` when it is there and the
+    /// server's settings leave it out. `unknown` when it did not say, and empty until it was asked.
+    pub state: str = "",
+    /// What it is signed in with, such as `Claude Max`. Empty when it does not say.
+    pub kind: str = "",
+    /// Whether it works with a key from the server's settings, so there is nothing to sign in to.
+    pub fixed: bool = false,
+    /// How far the latest sign-in came: `starting`, `waiting` for the person, `done`, `failed`,
+    /// `cancelled`, `late`, or empty. A sign-out is `leaving`, then `left` or `stayed`.
+    pub stage: str = "",
+    /// Who began it.
+    pub who: str = "",
+    /// Which attempt this is. Sent back with whatever is done about it.
+    pub attempt: i64 = 0,
+    /// Where to sign in, always `https`. Like `code` and `asks`, only the person who began it gets it.
+    pub link: str = "",
+    /// What to type there, if anything.
+    pub code: str = "",
+    /// Whether the page there ends with a code to paste here, and whether one was passed on already.
+    pub asks: bool = false,
+    pub sent: bool = false,
+    /// What went wrong, in a sentence.
+    pub why: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Logins {
+    pub logins: Vec<Login> = [],
+    /// Whether whoever asked may sign agents in and out, and the name of the person who may.
+    pub may: bool = false,
+    pub keeper: str = "",
+}
+
+/// What is said to a sign-in under way. `code` is empty when it is only to be cancelled.
+@derive(std.Json, Eq, Show)
+pub struct LoginWord {
+    pub attempt: i64,
+    pub code: str = "",
+}
+
+@derive(http.Api)
+@http.api(prefix: "/v1/logins")
+pub service Doors {
+    /// Asking also has the server look again, so what changed shows a moment later.
+    @http.get(path: "/")
+    @http.headers(pass: "Authorization")
+    fn logins(pass: str) -> Logins fails { http.Answered }
+
+    @http.post(path: "/{agent}/begin")
+    @http.headers(pass: "Authorization")
+    fn begin(agent: str, pass: str) -> () fails { http.Answered }
+
+    /// Passes on the code that the page ended with.
+    @http.post(path: "/{agent}/code")
+    @http.headers(pass: "Authorization")
+    fn hand_in(agent: str, pass: str, ask: LoginWord) -> () fails { http.Answered }
+
+    @http.post(path: "/{agent}/cancel")
+    @http.headers(pass: "Authorization")
+    fn cancel(agent: str, pass: str, ask: LoginWord) -> () fails { http.Answered }
+
+    /// Signs the agent out.
+    @http.post(path: "/{agent}/end")
+    @http.headers(pass: "Authorization")
+    fn end(agent: str, pass: str) -> () fails { http.Answered }
+}

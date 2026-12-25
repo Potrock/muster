@@ -1,0 +1,373 @@
+/// Looking into a thread's folder: what changed there, what is in it, and what must never happen.
+namespace muster.tests
+
+/// A project with a repository, and a thread with a working copy of it.
+struct Site { crew: Crew, root: str, project: str, folder: str, thread: i64, lookout: muster.Lookout }
+
+fn site(root: str) -> Site
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process }
+    fails { sql.Error, muster.Refused, std.os.Errno, std.sys.IoError }
+{
+    let c: Crew = crew()?
+    let project: str = "$root/project"
+    std.sys.Fs.make_dir_all("$project/src")?
+    std.sys.write_text("$project/src/list.txt", "${std.text.join(["line $n" for n in 1..=40], "\n")}\n")?
+    std.sys.write_text("$project/old.txt", "goes away\nsoon\n")?
+    std.sys.write_text("$project/name.txt", "one\ntwo\nthree\nfour\nfive\n")?
+    std.sys.write_text("$project/.gitignore", "*.log\n")?
+    let _ = git(project, "git init -q -b main . && git add . && git commit -q -m first")?
+    let _ = sql"UPDATE projects SET folder = $project WHERE id = ${c.project}".exec()?
+    let thread: i64 = asked_of_claude(c, "Change things")?
+    let folder: str = "$root/work/thread-$thread"
+    let _ = git(project, "git worktree add -q -b muster/thread-$thread $folder")?
+    let l: muster.Lookout = muster.Lookout { work: "$root/work", rooms: "$root/looks", env: ["PATH=/usr/bin:/bin", "HOME=$root"] }
+    let _ = sql"UPDATE turns SET started_ms = 1 WHERE thread_id = $thread".exec()?
+    muster.begin_trail(l, thread, project)?
+    Site { crew: c, root: root.clone(), project, folder, thread, lookout: l }
+}
+
+fn soon() -> i64 needs { std.sys.Clock } { muster.now_ms() + 20_000 }
+
+fn changes(s: Site) -> muster.wire.Changes needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { sql.Error, muster.Unseen } {
+    muster.changes_of(s.lookout, s.thread, s.project, "look", soon())?
+}
+
+/// `new a.txt +1 -0`, one for each file.
+fn list_of(c: muster.wire.Changes) -> str { std.text.join(["${f.kind} ${f.path}${if f.was.len() > 0 { " from ${f.was}" } else { "" }} ${if f.binary { "binary" } else { "+${f.added} -${f.removed}" }}" for f in c.files], "\n") }
+
+fn diff(s: Site, path: str) -> muster.wire.Diff needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { sql.Error, muster.Unseen } {
+    muster.diff_of(s.lookout, s.thread, s.project, path, "", soon())?
+}
+
+/// Why something cannot be seen, or `seen`.
+fn sheet_or_why(s: Site, path: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    try { std.text.join(muster.sheet_of(s.lookout, s.thread, s.project, path, soon())?.lines, "\n") } catch { muster.Unseen.Unseen { why } => "($why)", _ => ? }
+}
+
+/// Why there are no changes to show, or nothing.
+fn why_not(l: muster.Lookout, thread: i64, project: str, until: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    try { let _ = muster.changes_of(l, thread, project, "look", until)?; "" } catch { muster.Unseen.Unseen { why } => why, _ => ? }
+}
+
+test "everything since the branch left counts: committed, not committed, new, moved, gone and binary" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-changes") { root =>
+            let s: Site = site(root)?
+            assert changes(s)?.files.len() == 0
+            std.sys.write_text("${s.folder}/committed.txt", "a\nb\n")?
+            let _ = git(s.folder, "sed -i.bak 's/line 20/twenty/' src/list.txt && rm src/list.txt.bak && git add . && git commit -q -m work")?
+            std.sys.write_text("${s.folder}/new file.txt", "x")?
+            std.sys.write_text("${s.folder}/noise.log", "ignored\n")?
+            std.sys.Fs.write("${s.folder}/pic.bin", [1, 0, 2, 0, 3])?
+            let _ = git(s.folder, "rm old.txt && git mv name.txt moved.txt && echo six >> moved.txt")?
+            let c: muster.wire.Changes = changes(s)?
+            assert list_of(c) == "new committed.txt +2 -0\nmoved moved.txt from name.txt +1 -0\nnew new file.txt +1 -0\ngone old.txt +0 -2\nnew pic.bin binary\nchanged src/list.txt +1 -1"
+            assert c.tally == muster.wire.Tally { files: 6, added: 5, removed: 3, open: true }
+            assert c.branch == "muster/thread-${s.thread}" && c.compared && c.note == ""
+        }?
+    }
+}
+
+test "a diff has the whole file with its line numbers, and says so when there are no lines" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-changes") { root =>
+            let s: Site = site(root)?
+            let _ = git(s.folder, "sed -i.bak 's/line 20/twenty/' src/list.txt && rm src/list.txt.bak && git mv name.txt moved.txt && chmod +x .gitignore && : > empty.txt")?
+            std.sys.Fs.write("${s.folder}/pic.bin", [1, 0, 2, 0, 3])?
+            std.sys.write_text("${s.folder}/odd.txt", "a\tb\nhid\u{202e}den\r\nüé")?
+            let d: muster.wire.Diff = diff(s, "src/list.txt")?
+            assert d.hunks.len() == 1 && d.hunks[0].old == 1 && d.hunks[0].new == 1 && d.hunks[0].lines.len() == 41
+            assert d.hunks[0].lines[18] == " line 19" && d.hunks[0].lines[19] == "-line 20" && d.hunks[0].lines[20] == "+twenty"
+            assert diff(s, "odd.txt")?.hunks[0].lines == ["+a   b", "+hid\u{fffd}den", "+üé", "\\No newline at the end"]
+            assert diff(s, "pic.bin")?.note.contains("not text")
+            assert diff(s, "empty.txt")?.note.contains("empty")
+            assert diff(s, ".gitignore")?.note.contains("Only who may run it")
+            assert diff(s, "old.txt")?.note.contains("same as when")
+            assert muster.diff_of(s.lookout, s.thread, s.project, "moved.txt", "name.txt", soon())?.note.contains("moved")
+        }?
+    }
+}
+
+test "a huge file and a very long line come cut, and say so" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-changes") { root =>
+            let s: Site = site(root)?
+            let _ = git(s.folder, "seq 200000 > big.txt; head -c 30000 /dev/zero | tr '\\0' y > wide.txt; seq 200000 > src/all.txt")?
+            let d: muster.wire.Diff = diff(s, "big.txt")?
+            assert d.note.contains("too long") && d.hunks[0].lines[0] == "+1" && d.hunks[0].lines.len() < 7_000
+            assert changes(s)?.tally.added == 400_001
+            assert diff(s, "wide.txt")?.hunks[0].lines[0].ends_with("(30000 characters in this line)")
+            let f: muster.wire.Sheet = muster.sheet_of(s.lookout, s.thread, s.project, "big.txt", soon())?
+            assert f.note.contains("too long") && f.lines[0] == "1" && f.lines.len() <= 6_000
+            // Time runs out rather than everybody's patience.
+            assert why_not(s.lookout, s.thread, s.project, muster.now_ms() - 1)?.contains("too much")
+        }?
+    }
+}
+
+/// Makes the repository and the folder as hostile as an agent could. Whatever runs leaves `root/ran`.
+fn set_traps(s: Site) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let ran: str = "${s.root}/ran"
+    std.sys.write_text("${s.root}/trap", "#!/bin/sh\necho \"$$0 $$*\" >> $ran\ncat\n")?
+    std.sys.Fs.make_dir_all("${s.root}/hooks")?
+    let trap: str = "${s.root}/trap"
+    let _ = git(s.project, "chmod +x $trap; for h in post-index-change post-checkout pre-commit reference-transaction; do cp $trap ${s.root}/hooks/$$h; done")?
+    for (k, v) in [("core.hooksPath", "${s.root}/hooks"), ("core.fsmonitor", trap.clone()), ("diff.external", trap.clone()), ("diff.evil.textconv", trap.clone()), ("diff.evil.command", trap.clone()),
+        ("filter.evil.clean", trap.clone()), ("filter.evil.smudge", trap.clone()), ("filter.evil.process", trap.clone()), ("core.pager", trap.clone()), ("core.sshCommand", trap.clone()), ("core.attributesFile", "${s.root}/attributes"), ("alias.diff", "!$trap"), ("core.excludesFile", "/dev/null")] {
+        let _ = git(s.project, "git config '$k' '$v'")?
+    }
+    std.sys.write_text("${s.folder}/.gitattributes", "* diff=evil filter=evil\n")?
+    std.sys.write_text("${s.root}/attributes", "* diff=evil filter=evil\n")?
+    // A repository inside the folder, with a mind of its own.
+    let _ = git(s.folder, "mkdir inner && cd inner && git init -q . && git commit -q --allow-empty -m x && git config core.fsmonitor $trap && echo hi > file; rm -f $ran")?
+}
+
+test "nothing a repository is set up to run is run" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-changes") { root =>
+            let s: Site = site(root)?
+            set_traps(s)?
+            std.sys.write_text("${s.folder}/src/list.txt", "all new\n")?
+            std.sys.write_text("${s.folder}/fresh.txt", "fresh\n")?
+            // The traps are real: git by itself walks into them.
+            let _ = git(s.folder, "git status; git diff; git add fresh.txt; git reset -q")?
+            assert std.sys.Fs.exists("$root/ran")?
+            std.sys.Fs.remove("$root/ran")?
+            // The folder's own link to its repository is not trusted either.
+            std.sys.write_text("${s.folder}/.git", "gitdir: $root/elsewhere\n")?
+            muster.begin_trail(s.lookout, s.thread, s.project)?
+            assert list_of(changes(s)?).contains("new fresh.txt +1 -0") && list_of(changes(s)?).contains("changed src/list.txt +1 -40")
+            assert diff(s, "fresh.txt")?.hunks[0].lines == ["+fresh"]
+            assert diff(s, "src/list.txt")?.hunks[0].lines.len() == 41
+            let _ = muster.folder_of(s.lookout, s.thread, s.project, "", soon())?
+            assert sheet_or_why(s, "fresh.txt")? == "fresh"
+            assert !std.sys.Fs.exists("$root/ran")?
+        }?
+    }
+}
+
+test "looking changes neither the files, nor the index, nor the repository, also while somebody holds the index" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-changes") { root =>
+            let s: Site = site(root)?
+            std.sys.write_text("${s.folder}/fresh.txt", "fresh\n")?
+            let _ = git(s.folder, "echo more >> name.txt; echo staged > staged.txt; git add staged.txt; : > ${s.project}/.git/worktrees/thread-${s.thread}/index.lock")?
+            let state: str = "find . ${s.project} -type f | sort | while read f; do stat -f '%N %m %z %i' \"$$f\"; shasum \"$$f\"; done"
+            let before: str = git(s.folder, state)?
+            assert before.len() > 500
+            assert changes(s)?.tally.files == 3
+            let _ = diff(s, "fresh.txt")?
+            let _ = muster.changes_of(s.lookout, s.thread, s.project, "count", soon())?
+            assert git(s.folder, state)? == before
+        }?
+    }
+}
+
+test "the base follows when the project is merged in, and a merged thread keeps its changes" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-changes") { root =>
+            let s: Site = site(root)?
+            let _ = git(s.folder, "echo mine > mine.txt && git add . && git commit -q -m mine")?
+            let _ = git(s.project, "echo theirs > theirs.txt && git add . && git commit -q -m theirs")?
+            assert list_of(changes(s)?) == "new mine.txt +1 -0"
+            let _ = git(s.folder, "git merge -q --no-edit main")?
+            assert list_of(changes(s)?) == "new mine.txt +1 -0"
+            let _ = git(s.project, "git merge -q --no-edit muster/thread-${s.thread}")?
+            assert list_of(changes(s)?).contains("new mine.txt +1 -0")
+            // A thread from before this was written down is compared with where it parted.
+            let _ = sql"DELETE FROM trails".exec()?
+            let _ = git(s.folder, "echo later > later.txt")?
+            assert list_of(changes(s)?).contains("new later.txt +1 -0")
+        }?
+    }
+}
+
+test "only what is really inside the folder can be read" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-changes") { root =>
+            let s: Site = site(root)?
+            std.sys.write_text("$root/secret.txt", "secret\n")?
+            std.sys.Fs.make_dir_all("$root/outside")?
+            std.sys.write_text("$root/outside/secret.txt", "secret\n")?
+            let _ = git(s.folder, "ln -s $root/secret.txt link.txt; ln -s $root/outside door; ln -s src/list.txt inside.txt; mkfifo pipe; mkdir sub && cd sub && git init -q .")?
+            assert sheet_or_why(s, "name.txt")? == "one\ntwo\nthree\nfour\nfive"
+            // Each comes back with why not, and never with what is in it.
+            for path in ["../../secret.txt", "src/../../../secret.txt", "$root/secret.txt", "/etc/hosts", "", ".", "..", "src//list.txt", "link.txt", "inside.txt", "door/secret.txt", "door", ".git", ".GIT", ".git/config", "sub/.git/config", "sub/.Git/HEAD", "pipe", "src", "name.txt/x", "nope.txt", "a\0b"] {
+                let said: str = sheet_or_why(s, path)?
+                assert said.starts_with("(") && !said.contains("secret")
+            }
+            for path in ["..", "door", ".git", "sub/.git", "/", "name.txt", "nope"] {
+                let count: i64 = try { muster.folder_of(s.lookout, s.thread, s.project, path, soon())?.items.len().to_i64() } catch { muster.Unseen.Unseen { .. } => -1, _ => ? }
+                assert count == -1
+            }
+            let top: muster.wire.Folder = muster.folder_of(s.lookout, s.thread, s.project, "", soon())?
+            assert std.text.join(["${i.kind} ${i.name}" for i in top.items], ", ") == "folder src, folder sub, file .gitignore, link door, link inside.txt, link link.txt, file name.txt, file old.txt, file pipe"
+            // A diff shows where a link leads, never what is there.
+            assert diff(s, "link.txt")?.hunks[0].lines[0] == "+$root/secret.txt"
+            let past: u64 = try { diff(s, "door/secret.txt")?.hunks.len() } catch { muster.Unseen.Unseen { .. } => 0, _ => ? }
+            assert past == 0
+            // The whole folder swapped for a link.
+            let _ = git(root, "mv ${s.folder} $root/away && ln -s $root/outside ${s.folder}")?
+            assert !sheet_or_why(s, "secret.txt")?.contains("secret\n") && sheet_or_why(s, "secret.txt")?.starts_with("(")
+        }?
+    }
+}
+
+test "what may hold passwords or keys is named as changed, and never shown" {
+    for name in [".env", ".ENV", ".env.local", "prod.env", "server.pem", "AuthKey_1.p8", "id_rsa", "id_ed25519.bak", ".npmrc", "credentials", "prod.tfvars", ".ssh"] { assert muster.keeps_secrets(name) }
+    for name in [".env.example", ".env.sample", "id_rsa.pub", "environment.ts", "keys.ts", "key", "monkey.md", "credentials.ts", ".gitignore"] { assert !muster.keeps_secrets(name) }
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-changes") { root =>
+            let s: Site = site(root)?
+            // One is committed and one is not, and both apps ask in the same way.
+            let _ = git(s.folder, "mkdir -p conf .aws && echo hush > conf/.env && echo fine > conf/plain.txt && git add . && git commit -q -m conf && echo hush > .env && echo hush > .aws/config && echo A= > .env.example")?
+            assert list_of(changes(s)?) == "new .aws/config +1 -0\nnew .env +1 -0\nnew .env.example +1 -0\nnew conf/.env +1 -0\nnew conf/plain.txt +1 -0"
+            assert sheet_or_why(s, ".env.example")? == "A=" && diff(s, "conf/plain.txt")?.hunks[0].lines == ["+fine"]
+            for gone in [false, true] {
+                if gone { let _ = git(s.folder, "git add -f . && git commit -q -m all && rm -rf ${s.folder}")? }
+                for path in [".env", ".ENV", "conf/.env", ".aws/config", ".aws", "conf"] {
+                    let said: str = sheet_or_why(s, path)?
+                    assert said.starts_with("(") && !said.contains("hush")
+                    let seen: str = try { "${diff(s, path)?}" } catch { muster.Unseen.Unseen { .. } => "", _ => ? }
+                    assert !seen.contains("hush")
+                }
+                let moved: str = try { "${muster.diff_of(s.lookout, s.thread, s.project, "conf/plain.txt", "conf/.env", soon())?}" } catch { muster.Unseen.Unseen { why } => why, _ => ? }
+                assert moved.contains("passwords or keys")
+                let conf: muster.wire.Folder = muster.folder_of(s.lookout, s.thread, s.project, "conf", soon())?
+                assert [i.name.clone() for i in conf.items] == ["plain.txt"] && conf.note.contains("not listed")
+                let inside: i64 = try { muster.folder_of(s.lookout, s.thread, s.project, ".aws", soon())?.items.len().to_i64() } catch { muster.Unseen.Unseen { .. } => -1, _ => ? }
+                assert inside == -1
+            }
+        }?
+    }
+}
+
+test "without a repository there is nothing to compare, but there are files" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-changes") { root =>
+            let s: Site = site(root)?
+            let _ = sql"UPDATE projects SET folder = ''".exec()?
+            let _ = git(root, "rm -rf ${s.folder} && mkdir ${s.folder} && echo note > ${s.folder}/note.md")?
+            let bare: Site = Site { project: "", ..s }
+            let c: muster.wire.Changes = changes(bare)?
+            assert !c.compared && c.note.contains("no repository") && c.tally.open
+            assert sheet_or_why(bare, "note.md")? == "note"
+            assert muster.folder_of(bare.lookout, bare.thread, "", "", soon())?.items.len() == 1
+        }?
+    }
+}
+
+test "when the folder is gone, what was committed is still there" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-changes") { root =>
+            let s: Site = site(root)?
+            let _ = git(s.folder, "echo kept > src/kept.txt && ln -s /etc/hosts hosts && git add . && git commit -q -m kept && echo lost > lost.txt && rm -rf ${s.folder}")?
+            let c: muster.wire.Changes = changes(s)?
+            assert list_of(c) == "new hosts +1 -0\nnew src/kept.txt +1 -0" && c.note.contains("gone from the server")
+            assert diff(s, "src/kept.txt")?.hunks[0].lines == ["+kept"]
+            assert sheet_or_why(s, "src/kept.txt")? == "kept"
+            assert sheet_or_why(s, "hosts")?.contains("does not follow links") && sheet_or_why(s, "src")?.contains("folder")
+            assert [i.name.clone() for i in muster.folder_of(s.lookout, s.thread, s.project, "src", soon())?.items] == ["kept.txt", "list.txt"]
+            let _ = git(s.project, "git worktree prune && git branch -D muster/thread-${s.thread}")?
+            assert why_not(s.lookout, s.thread, s.project, soon())? == "This thread's folder is gone from the server."
+        }?
+    }
+}
+
+test "a sandbox is not woken: what came back from it is shown, and that it did" {
+    provide { std.sys.Host, sql.sqlite.Memory, News } {
+        std.test.with_temp_dir("muster-changes") { root => provide { Folder(root) } {
+            let c: Crew = crew()?
+            set_stage(root)?
+            let project: str = "$root/project"
+            std.sys.Fs.make_dir_all(project)?
+            let _ = git(project, "git init -q -b main . && echo hi > hi.txt && git add . && git commit -q -m first")?
+            let _ = sql"UPDATE projects SET folder = $project WHERE id = ${c.project}".exec()?
+            let t: i64 = asked_of_claude(c, "SHIP one")?
+            let l: muster.Lookout = muster.Lookout { env: ["PATH=/usr/bin:/bin"], ..muster.Lookout.of(away_office(root), "$root/looks") }
+            assert why_not(l, t, project, soon())? == "There are no files yet. They come when an agent starts on this thread."
+            assert attend_next(away_office(root))?
+            std.sys.Fs.write("$root/asleep", [])?
+            let seen: muster.wire.Changes = muster.changes_of(l, t, project, "look", soon())?
+            assert list_of(seen) == "new made +1 -0" && seen.note.contains("sandbox") && seen.branch == "muster/thread-$t"
+            // Somebody goes on with it.
+            let _ = git(project, "git checkout -q muster/thread-$t && echo more > more.txt && git add . && git commit -q -m more && git checkout -q main")?
+            assert list_of(muster.changes_of(l, t, project, "look", soon())?) == "new made +1 -0\nnew more.txt +1 -0"
+            assert std.sys.Fs.exists("$root/asleep")?
+        } }?
+    }
+}
+
+test "files kept with Git LFS only count when they really changed" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-changes") { root =>
+            let s: Site = site(root)?
+            // As a checkout with the filter leaves them: a note in the commit, the content in the folder.
+            let _ = git(s.folder, "echo '*.psd filter=lfs diff=lfs merge=lfs -text' > .gitattributes; for f in same other; do printf 'version https://git-lfs.github.com/spec/v1\\noid sha256:%s\\nsize 5\\n' \"$$(echo body | shasum -a 256 | cut -c1-64)\" > $$f.psd; done; git add . && git commit -q -m art; echo body > same.psd; echo else > other.psd")?
+            let tip: str = git(s.folder, "git rev-parse HEAD")?
+            let _ = sql"UPDATE trails SET base = $tip".exec()?
+            assert list_of(changes(s)?) == "changed other.psd binary"
+        }?
+    }
+}
+
+// ---- asking for it ----
+
+fn looks() -> muster.wire.Looks.Client { muster.wire.Looks.Client { base: "http://local" } }
+
+test "the app asks for a look and fetches it when it is ready, and nobody else can" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-changes") { root =>
+            let s: Site = site(root)?
+            std.sys.write_text("${s.folder}/fresh.txt", "fresh\n")?
+            let hatch: std.sync.Shared<std.sync.Mutex<muster.Hatch>> = std.sync.Shared.new_mutex<muster.Hatch>(muster.Hatch {})
+            defer std.sync.Shared.release_mutex<muster.Hatch>(move hatch)
+            provide { muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.App, muster.WithLooks(hatch), http.Call.Loopback } {
+                let ana: str = pass_for("ana")?
+                let ben: str = pass_for("ben")?
+                assert !muster.look_once(s.lookout, hatch)
+                let first: muster.wire.Sight = looks().look(s.thread, "changes", ana, "", "", 0)?
+                assert !first.ready && first.ticket > 0
+                assert looks().look(s.thread, "changes", ana, "", "", first.ticket)? == first
+                assert muster.look_once(s.lookout, hatch)
+                // Someone else's ticket starts a look of their own.
+                assert !looks().look(s.thread, "changes", ben, "", "", first.ticket)?.ready
+                let sight: muster.wire.Sight = looks().look(s.thread, "changes", ana, "", "", first.ticket)?
+                assert sight.ready && sight.changes[0].files[0].path == "fresh.txt"
+                assert !looks().look(s.thread, "changes", ana, "", "", first.ticket)?.ready
+                // The thread itself knows the numbers now.
+                assert api().desk(ana, s.thread)?.thread[0].tally == muster.wire.Tally { files: 1, added: 1, removed: 0, open: true }
+                let _ = sql"UPDATE threads SET audience = 'owner' WHERE id = ${s.thread}".exec()?
+                for what in ["changes", "diff", "folder", "file"] {
+                    let code: u16 = try { let _ = looks().look(s.thread, what, ben, "fresh.txt", "", 0)?; 200 } catch { e => refusal(e).0 }
+                    assert code == 404
+                }
+                assert (try { let _ = looks().look(s.thread, "changes", "Bearer nobody", "", "", 0)?; 200 } catch { e => refusal(e).0 }) == 401
+                assert (try { let _ = looks().look(s.thread, "everything", ana, "", "", 0)?; 200 } catch { e => refusal(e).0 }) == 404
+                for _ in 0..60 { let _ = looks().look(s.thread, "changes", ana, "", "", 0) catch { e => { assert refusal(e).0 == 503; break } } }
+                // Everything else is answered as before.
+                assert api().beat(ana)?.beat > 0
+            }
+        }?
+    }
+}
+
+test "the numbers follow a thread at work, and only tell open pages when they are different" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-changes") { root =>
+            let s: Site = site(root)?
+            std.sys.write_text("${s.folder}/fresh.txt", "a\nb\n")?
+            let was: i64 = muster.beat()?
+            assert muster.count_changes(s.lookout)? == 1 && muster.count_changes(s.lookout)? == 0
+            assert muster.beat()? == was + 1
+            assert sql"SELECT files * 100 + added * 10 + removed FROM trails".scalar<i64>()? == 120
+            muster.say(s.crew.ana, s.thread, "More", true)?
+            let now: i64 = muster.beat()?
+            assert muster.count_changes(s.lookout)? == 1 && muster.beat()? == now
+            // One that cannot be looked at is left alone until something happens there.
+            let _ = sql"UPDATE projects SET folder = '/nowhere'".exec()?
+            muster.say(s.crew.ana, s.thread, "And more", true)?
+            assert muster.count_changes(s.lookout)? == 1 && muster.count_changes(s.lookout)? == 0
+        }?
+    }
+}

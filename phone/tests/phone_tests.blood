@@ -194,3 +194,253 @@ test "the menu of a thread leads to its model, and closes" {
     hand(mut p, .Escape)
     assert p.s.choosing == .Nothing && p.s.page == .Thread
 }
+
+/// How many jobs tell the server about this phone, and forgets them.
+fn offers(mut p: muster.phone.Phone) -> u64 {
+    let n: u64 = 0
+    for j in p.s.jobs { if j is .Device { .. } { n += 1 } }
+    p.s.jobs = []
+    n
+}
+
+fn pushing(beat: i64, push: str, cards: Vec<muster.wire.Card>, told: Vec<str> = []) -> muster.wire.Desk {
+    let d: muster.wire.Desk = desk(beat, cards)
+    d.push = push.clone()
+    d.told = told.clone()
+    d.now_ms = beat * 1_000
+    d
+}
+
+test "the phone says where Apple finds it when the server asks, and not to one that does not" {
+    let p: muster.phone.Phone = signed_in([])
+    p.found("a1", "s", true)
+    hear(mut p, .Fresh { desk: pushing(2, "", []) })
+    assert offers(mut p) == 0
+    hear(mut p, .Fresh { desk: pushing(3, "wanted", []) })
+    assert offers(mut p) == 1
+    hear(mut p, .Fresh { desk: pushing(4, "wanted", []) })
+    assert offers(mut p) == 0
+    hear(mut p, .Fresh { desk: pushing(64, "wanted", []) })
+    assert offers(mut p) == 1
+    hear(mut p, .Fresh { desk: pushing(65, "on", []) })
+    p.found("a1", "s", true)
+    assert offers(mut p) == 0
+    p.found("b2", "s", true)
+    assert p.s.jobs[0] is .Device { ask } && ask == muster.wire.Device { token: "b2", stamp: "s", dev: true }
+    assert offers(mut p) == 1
+}
+
+test "what the server tells the phone, the phone does not tell again" {
+    let p: muster.phone.Phone = signed_in([card(1, false), card(2, false)])
+    p.s.active = false
+    hear(mut p, .Fresh { desk: pushing(2, "on", [card(1, true), card(2, false)]) })
+    assert p.s.alerts.len() == 0 && p.marks() == ["t1"]
+    // Apple cannot be reached any more, so the phone goes on by itself from there.
+    hear(mut p, .Fresh { desk: pushing(3, "", [card(1, true), card(2, true)]) })
+    assert p.s.alerts.len() == 1 && p.s.alerts[0].thread == 2
+    // iOS had closed the app meanwhile: the server still knows what was said.
+    let q: muster.phone.Phone = muster.phone.Phone { known: "" }
+    q.s.active = false
+    hear(mut q, .SignedIn { address: "https://muster.example.com", token: "t" })
+    hear(mut q, .Fresh { desk: pushing(4, "", [card(1, true), card(2, true)], ["thread-1"]) })
+    assert q.s.alerts.len() == 1 && q.s.alerts[0].thread == 2
+}
+
+test "an answer on a notification is for that question, and says so when it came too late" {
+    let p: muster.phone.Phone = signed_in([card(1, true)])
+    p.s.active = false
+    p.answer(17, true, "thread-1")
+    assert p.s.jobs.len() == 1 && p.s.jobs[0] is .Do { deed: .Decide { approval: 17, approve: true, choice: -1 } }
+    hear(mut p, .Refused { why: "Somebody was quicker.", deed: .Decide { approval: 17, approve: true, choice: -1 } })
+    hear(mut p, .Fresh { desk: pushing(2, "on", [card(1, true)]) })
+    assert p.s.alerts.len() == 1 && p.s.alerts[0].thread == 1 && p.s.alerts[0].body == "Somebody was quicker."
+    // On screen the page says it.
+    p.s.alerts = []
+    p.s.active = true
+    p.answer(18, false, "thread-1")
+    hear(mut p, .Refused { why: "Somebody was quicker.", deed: .Decide { approval: 18, approve: false, choice: -1 } })
+    assert p.s.alerts.len() == 0 && p.s.notice == "Somebody was quicker."
+}
+
+
+fn step(id: i64, kind: str, body: str, detail: str, amount: i64) -> muster.wire.Entry {
+    muster.wire.Entry { id, kind: kind.clone(), who: "Agent", body: body.clone(), detail: detail.clone(), amount, at_ms: 0 }
+}
+
+fn draw(p: muster.phone.Phone, mut v: ui.View<muster.app.Msg>) { muster.phone.screen(p, mut v) }
+
+test "a thumb can hit every step, at any width and any size of text" {
+    let p: muster.phone.Phone = signed_in([card(1, false)])
+    let output: str = std.text.join(["line $n" for n in 1..=60], "\n")
+    p.s.page = .Thread
+    p.s.open = 1
+    p.s.thread = .Some(muster.wire.Thread { id: 1, turn: 1, steps: [], approvals: [], since_ms: 0, doing: "", entries: [step(1, "command", "make", output, 2), step(2, "edit", "Edit a.py", "- old\n+ new", 0), step(3, "finish", "Done.", "", 9000)] })
+    p.s.unfolded = [3, -1, 1]
+    for (width, scale) in [(320.0f32, 1.0f32), (402.0, 1.0), (402.0, 1.6), (900.0, 0.8)] {
+        p.scale = scale
+        p.room = muster.phone.Room { w: width }
+        let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, width, 874.0)
+        let shell: ui.FakeShell = ui.FakeShell {}
+        let _ = w.step_with(p, mut shell, ui.OutlineText {}, draw)
+        let turn: ui.Id = ui.key("phone").child("body").child("thread1").child("log1").child("column").child("f3")
+        let steps: ui.Id = turn.child("steps").child("r0")
+        for id in [turn.child("head").child("line"), steps.child("g1"), steps.child("l1").child("e1"), steps.child("l1").child("e2"), steps.child("l1").child("in1").child("box").child("out").child("before")] {
+            let .Some(at) = w.slab.shown.find(id) else { assert false; return }
+            assert w.slab.shown.presented[at].h >= muster.phone.TOUCH
+            assert w.slab.shown.presented[at].x + w.slab.shown.presented[at].w <= width
+        }
+    }
+}
+
+// ---- one page or two ----
+
+const COVER: muster.phone.Room = muster.phone.Room { w: 466.0, h: 678.0, top: 0.0, bottom: 34.0, right: 84.0, rail: 174.0 }
+const OPEN: muster.phone.Room = muster.phone.Room { w: 951.0, h: 669.0, top: 0.0, bottom: 34.0, right: 84.0, rail: 124.0, crease: .Some(muster.phone.Crease { upright: true, from: 455.5, to: 495.5, bent: false }) }
+const TALL: muster.phone.Room = muster.phone.Room { w: 669.0, h: 951.0, top: 82.0, bottom: 34.0, clock: 525.0, crease: .Some(muster.phone.Crease { upright: false, from: 455.5, to: 495.5, bent: false }) }
+const LAPTOP: muster.phone.Room = muster.phone.Room { w: 669.0, h: 951.0, top: 82.0, bottom: 34.0, clock: 525.0, crease: .Some(muster.phone.Crease { upright: false, from: 455.5, to: 495.5, bent: true }) }
+
+fn fold(mut p: muster.phone.Phone, room: muster.phone.Room) {
+    let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+    p.fit(room, mut cmds)
+}
+
+fn topic(id: i64, body: str) -> muster.wire.Topic {
+    muster.wire.Topic { id, channel: "launch", who: "Ana", agent: "", body: body.clone(), at_ms: 1000, updated_ms: 1000, replies: 0, labels: [], task: [] }
+}
+
+fn board(topics: Vec<muster.wire.Topic>) -> muster.wire.Board { muster.wire.Board { topics: topics.clone(), open: [], watches: [] } }
+
+test "the width and the hinge decide how many pages there are" {
+    assert muster.phone.Room {}.split() == .One
+    assert COVER.split() == .One
+    assert OPEN.split() == .Beside
+    assert TALL.split() == .Beside
+    assert LAPTOP.split() == .Above
+    // Wide enough, and no hinge to mind.
+    assert muster.phone.Room { w: 900.0, h: 600.0 }.split() == .Beside
+    assert COVER.on_edge() && OPEN.on_edge() && !TALL.on_edge() && !muster.phone.Room {}.on_edge()
+}
+
+test "nothing lies on the hinge, and panes stay inside the window" {
+    let (list, page): (muster.phone.Frame, muster.phone.Frame) = OPEN.panes()
+    // Pages have a margin of 16 points on each side, and only that may reach into the strip.
+    assert list.x + list.w - 16.0 <= 455.5 && page.x + 16.0 >= 495.5
+    assert page.x + page.w <= OPEN.w
+    let (below, above): (muster.phone.Frame, muster.phone.Frame) = LAPTOP.panes()
+    assert above.y + above.h <= 455.5 && below.y >= 495.5 && below.y + below.h == LAPTOP.h
+    let (left, right): (muster.phone.Frame, muster.phone.Frame) = TALL.panes()
+    assert left.x + left.w == right.x && right.x + right.w == TALL.w
+    let (a, b): (muster.phone.Frame, muster.phone.Frame) = COVER.panes()
+    assert a == b && a.w < COVER.w - 60.0
+}
+
+test "choosing from the list shows it next to the list, and back never goes through earlier choices" {
+    let p: muster.phone.Phone = signed_in([card(1, false), card(2, false)])
+    fold(mut p, OPEN)
+    hand(mut p, .Go(.Threads))
+    hand(mut p, .Open(1))
+    hand(mut p, .Open(2))
+    assert p.is_open(muster.phone.Place { page: .Thread, thread: 2 }) && !p.is_open(muster.phone.Place { page: .Thread, thread: 1 })
+    assert p.beside().page == .Threads && p.section() == .Threads
+    assert p.trail.len() == 1
+    // The list is on the screen, so there is nothing to go back to.
+    assert p.back_from() is .None
+    fold(mut p, COVER)
+    assert p.s.page == .Thread && p.s.open == 2 && p.back_from() is .Some(_)
+    hand(mut p, .Escape)
+    assert p.s.page == .Threads && p.trail.len() == 0
+}
+
+test "what a page leads to has a way back in its own pane" {
+    let p: muster.phone.Phone = signed_in([card(1, false)])
+    fold(mut p, OPEN)
+    hand(mut p, .Go(.Threads))
+    hand(mut p, .Open(1))
+    hand(mut p, .OpenTopic(7))
+    assert p.beside().page == .Threads
+    assert p.back_from() == .Some(OPEN.panes().1.x)
+    hand(mut p, .Escape)
+    assert p.s.page == .Thread && p.s.open == 1
+}
+
+test "folding and unfolding keep the place, the way back and an open sheet" {
+    let p: muster.phone.Phone = signed_in([card(1, false)])
+    hand(mut p, .Go(.Threads))
+    hand(mut p, .Open(1))
+    hand(mut p, .SnoozeMenu(1))
+    for room in [OPEN, TALL, LAPTOP, COVER] {
+        fold(mut p, room)
+        assert p.s.page == .Thread && p.s.open == 1 && p.s.snoozing == 1 && p.trail.len() == 1
+        assert p.back_from() is .None
+    }
+    hand(mut p, .Escape)
+    assert p.s.snoozing == 0 && p.s.page == .Thread
+}
+
+test "folding while an answer is written in the inbox opens the thread it is for" {
+    let p: muster.phone.Phone = signed_in([card(3, true), card(4, true)])
+    fold(mut p, OPEN)
+    hand(mut p, .Pick(4))
+    hand(mut p, .Focus)
+    assert p.s.page == .Inbox && p.keys == .Take { field: .Composer }
+    p.s.draft = muster.app.Draft.new("Yes, but")
+    p.s.draft.focused = true
+    fold(mut p, COVER)
+    assert p.s.page == .Thread && p.s.open == 4 && p.s.draft.text() == "Yes, but"
+    assert p.keys == .Take { field: .Composer }
+}
+
+test "folding without writing leaves the inbox as it is" {
+    let p: muster.phone.Phone = signed_in([card(3, true)])
+    fold(mut p, OPEN)
+    hand(mut p, .Pick(3))
+    fold(mut p, COVER)
+    assert p.s.page == .Inbox && p.trail.len() == 0
+}
+
+test "the board stays next to a topic and is kept up to date" {
+    let p: muster.phone.Phone = signed_in([])
+    fold(mut p, OPEN)
+    hand(mut p, .Go(.Board))
+    let all: muster.app.View = muster.app.View {}
+    hear(mut p, .Seen { view: all.clone(), board: board([topic(7, "Prices"), topic(8, "Banner")]) })
+    hand(mut p, .OpenTopic(7))
+    assert p.list_board() is .Some(b) && b.topics.len() == 2
+    assert p.s.jobs.any({ j => j is .Beside { view } && view == .Some(all.clone()) })
+    hear(mut p, .Seen { view: all.clone(), board: board([topic(7, "Prices")]) })
+    assert p.s.page == .Topic && p.list_board() is .Some(now) && now.topics.len() == 1
+    // With one page nobody sees the list, so nobody asks for it.
+    p.s.jobs.clear()
+    fold(mut p, COVER)
+    assert p.s.jobs.any({ j => j is .Beside { view } && view is .None })
+}
+
+test "a list that was never seen, or was seen for another channel, is not shown" {
+    let p: muster.phone.Phone = signed_in([])
+    fold(mut p, OPEN)
+    hand(mut p, .Go(.Board))
+    assert p.list_board() is .None
+    hear(mut p, .Seen { view: muster.app.View { channel: "launch" }, board: board([topic(7, "Prices")]) })
+    hand(mut p, .OpenTopic(7))
+    assert p.list_board() is .None
+}
+
+test "nothing goes back from signing in, whatever the shape" {
+    let p: muster.phone.Phone = muster.phone.Phone {}
+    hear(mut p, .Stranger { address: "" })
+    for room in [COVER, OPEN, LAPTOP] {
+        fold(mut p, room)
+        assert !p.two() && p.back_from() is .None
+    }
+    assert OPEN.signs_in_halves() && LAPTOP.signs_in_halves() && !TALL.signs_in_halves() && !COVER.signs_in_halves()
+}
+
+test "a sheet has room for more than its name in every shape, also with large type" {
+    let p: muster.phone.Phone = signed_in([card(1, false)])
+    p.scale = 1.6
+    for room in [muster.phone.Room {}, COVER, OPEN, TALL, LAPTOP] {
+        fold(mut p, room)
+        let (list, page): (muster.phone.Frame, muster.phone.Frame) = room.panes()
+        for f in [list, page] { assert p.pen(f, muster.phone.Place { page: .Threads }).sheet_room() > 200.0 }
+    }
+}

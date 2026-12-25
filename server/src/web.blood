@@ -119,6 +119,7 @@ priv fn thread_wire(me: Member, id: i64) -> muster.wire.Thread needs { sql.Db } 
         approvals: approvals_wire(id)?,
         since_ms: match turn { .Some(u) => u.claimed_ms, .None => 0 },
         doing: match call { .Some(c) => doing(c), .None => under_way },
+        tally: tally_of(id)?,
     }
 }
 
@@ -250,6 +251,7 @@ priv fn desk_wire(me: Member, open: i64, terms: Terms) -> muster.wire.Desk needs
         models: [model_wire(m) for m in models_of(terms.agents)?],
         usual: terms.usual(me.id)?,
         access_limit: terms.limit.word(),
+        terminals: terms.terminals.covers(me.id)?,
     }
 }
 
@@ -324,7 +326,7 @@ priv fn carry_out(me: i64, deed: Deed, terms: Terms) -> i64 needs { sql.Db, std.
             return id
         },
         .ChooseRun { thread, ask } => {
-            choose_run(me, thread, terms.pick(ask, "")?)?
+            choose_run(me, thread, terms.pick(ask, "")?, terms)?
             remember_run(me, ask)?
         },
         .AddProject { ask } => return add_project(ask.slug.trim(), ask.name)?,
@@ -383,6 +385,16 @@ pub layer Front(move terms: Terms): muster.wire.Api needs { sql.Db, std.sys.Cloc
         try { muster.sign_out(token(pass))? } catch { e => fail trouble("sign out", "$e") }
     }
 
+    fn add_device(pass: str, ask: muster.wire.Device) -> () fails { http.Answered } {
+        let me: Member = reader(pass)?
+        if !terms.push { fail no(400, "This server does not send notifications.") }
+        try { muster.add_device(token(pass), me.id, ask.token, ask.stamp, ask.dev)? } catch {
+            Refused.Invalid { why } => fail no(400, why),
+            Refused.SignedOut | Refused.Missing | Refused.TooLate => fail missing(),
+            e => fail trouble("a phone", "$e"),
+        }
+    }
+
     fn beat(pass: str) -> muster.wire.Beat fails { http.Answered } {
         let _ = reader(pass)?
         muster.wire.Beat { beat: try { muster.beat()? } catch { e => fail trouble("beat", "$e") } }
@@ -390,7 +402,14 @@ pub layer Front(move terms: Terms): muster.wire.Api needs { sql.Db, std.sys.Cloc
 
     fn desk(pass: str, thread: i64) -> muster.wire.Desk fails { http.Answered } {
         let me: Member = reader(pass)?
-        try { desk_wire(me, thread, terms)? } catch {
+        try {
+            let before: Ends = log_ends()?
+            let d: muster.wire.Desk = desk_wire(me, thread, terms)?
+            let (push, told): (str, Vec<str>) = greet_device(token(pass), terms.push, before)?
+            d.push = push
+            d.told = told
+            d
+        } catch {
             Refused.SignedOut => fail signed_out(),
             Refused.Missing => fail missing(),
             Refused.TooLate => fail too_late(),

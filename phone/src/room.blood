@@ -1,0 +1,227 @@
+/// What iOS says about the screen, and how a page is laid out on it: one page at a time, or the list on one
+/// half and what is open on the other. Nothing here knows which iPhone it is on.
+namespace muster.phone
+
+/// The strip along a hinge that has to stay clear, between `from` and `to`. `upright` when it runs from top
+/// to bottom, and `bent` while the phone is only partly open.
+@derive(Copy, Eq, Show)
+pub struct Crease { pub upright: bool, pub from: f32, pub to: f32, pub bent: bool }
+
+/// The window in points, and the parts of it that belong to iOS.
+@derive(Copy, Eq, Show)
+pub struct Room {
+    /// An iPhone 18 Pro, until iOS says otherwise.
+    pub w: f32 = 402.0,
+    pub h: f32 = 874.0,
+    pub top: f32 = 59.0,
+    pub bottom: f32 = 34.0,
+    pub left: f32 = 0.0,
+    pub right: f32 = 0.0,
+    pub keyboard: f32 = 0.0,
+    /// Where the clock begins when it only takes the right end of the top. What is left of it is free.
+    pub clock: f32 = 0.0,
+    /// How far down the right edge the clock and camera reach, on a screen where iOS keeps that edge for a bar.
+    pub rail: f32 = 0.0,
+    pub crease: Option<Crease> = Option.None,
+}
+
+/// One page, two side by side, or two above each other.
+@derive(Copy, Eq, Show)
+pub enum Split { One, Beside, Above }
+
+/// A pane, from its top left corner in the window.
+@derive(Copy, Eq, Show)
+pub struct Frame { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// The least width that holds two pages.
+const TWO: f32 = 620.0
+/// The share of it the list gets where no hinge says where to divide it.
+const LIST: f32 = 0.44
+
+/// Half open like a laptop there is a page on each side of the hinge, whatever the width.
+pub fn Room.split(r: Room) -> Split {
+    if r.crease is .Some(c) && c.bent && !c.upright { return .Above }
+    if r.w - r.left - r.right >= TWO { .Beside } else { .One }
+}
+
+/// Whether the bar with the pages goes down the right edge instead of across the bottom.
+pub fn Room.on_edge(r: Room) -> bool { r.rail > 0.0 && r.right > 60.0 }
+
+/// Where pages end on the right. The bar has room to spare on their side.
+priv fn Room.end(r: Room) -> f32 { r.w - r.right + (if r.on_edge() { 6.0 } else { 0.0 }) }
+
+/// The pane for the list and the one for what is open. With one page, both are that.
+pub fn Room.panes(r: Room) -> (Frame, Frame) {
+    match r.split() {
+        .One => { let all: Frame = Frame { x: r.left, y: 0.0, w: r.end() - r.left, h: r.h }; (all, all) },
+        .Above => {
+            let (from, to): (f32, f32) = if r.crease is .Some(c) { (c.from, c.to) } else { (r.h / 2.0, r.h / 2.0) }
+            (Frame { x: r.left, y: to, w: r.end() - r.left, h: r.h - to }, Frame { x: r.left, y: 0.0, w: r.end() - r.left, h: from })
+        },
+        .Beside => {
+            let cut: f32 = r.left + std.f32.round((r.end() - r.left) * LIST)
+            // A page has a margin of its own, which may lie in the strip by the hinge.
+            let (a, b): (f32, f32) = if r.crease is .Some(c) && c.upright { (c.from + SIDE, c.to - SIDE) } else { (cut, cut) }
+            (Frame { x: r.left, y: 0.0, w: a - r.left, h: r.h }, Frame { x: b, y: 0.0, w: r.end() - b, h: r.h })
+        },
+    }
+}
+
+/// Whether signing in uses both halves. Only a hinge down the middle or one that is bent makes two of the screen;
+/// without either the form is a column of its own.
+pub fn Room.signs_in_halves(r: Room) -> bool { r.split() == .Above || (r.split() == .Beside && r.crease is .Some(c) && c.upright) }
+
+/// How the button that leaves a page looks and where it leads.
+@derive(Copy, Eq, Show)
+pub enum Leave { Nowhere, Back, Close, Root { page: muster.app.Page } }
+
+/// The pen for a pane. `at` is the page that is drawn in it.
+pub fn Phone.pen(ph: Phone, f: Frame, at: Place) -> Pen {
+    let r: Room = ph.room
+    let under: f32 = r.h - f.y - f.h
+    let two: bool = r.split() != .One
+    // Next to the clock there is room, and by a hinge there is none to keep.
+    let top: f32 = if f.y > 0.0 { 4.0 } else if r.top <= 12.0 || (r.clock > 0.0 && f.x + f.w <= r.clock) { 12.0 } else { r.top }
+    Pen {
+        l: look(ph.s.dark, ph.sharp), glass: ph.glass, sharp: ph.sharp, w: f.w, h: f.h, top,
+        // Nothing shows under what stands at the end of a page that ends at the hinge.
+        bottom: if under > 0.0 { 1.0 } else { r.bottom },
+        keyboard: if r.keyboard > under { r.keyboard - under } else { 0.0 },
+        scale: ph.scale, live: ph.live && !is_covered(ph.s),
+        x: f.x, y: f.y, under, two,
+        past: if f.x + f.w >= r.end() - 1.0 { r.w - f.x - f.w } else { 0.0 },
+        foot: !r.on_edge() && is_root(at) && at.page != .SignIn,
+        edge: if r.on_edge() && !two { r.w - r.right / 2.0 - f.x } else { 0.0 },
+        rail: r.rail,
+        leave: ph.leave(at),
+    }
+}
+
+/// Whether there are two pages on the screen.
+pub fn Phone.two(p: Phone) -> bool { p.room.split() != .One && p.s.page != .SignIn }
+
+/// The way out of the page `at`, given what else is on the screen.
+fn Phone.leave(p: Phone, at: Place) -> Leave {
+    if !p.two() { return .Back }
+    // A list of files next to one of them. The way back is on the file.
+    if is_files(at) && at.page != p.s.page { return .Nowhere }
+    if is_list(at) { return if is_root(at) { .Nowhere } else { .Root { page: p.section() } } }
+    if at.page == .New || (at.page == .Schedules && p.s.schedule_form) { return .Close }
+    // The list is there to choose from, so only what was opened from another page has a way back. In the
+    // inbox that is the answer the thread was opened from.
+    if p.trail.len() > 0 && !is_list(p.trail[p.trail.len() - 1]) { .Back } else if p.beside().page == .Inbox && at.page != .Schedules { .Back } else { .Nowhere }
+}
+
+/// Where a finger that goes back has to start, or nothing when there is no way back.
+pub fn Phone.back_from(p: Phone) -> Option<f32> {
+    let here: Place = p.place()
+    if here.page == .SignIn || is_covered(p.s) || is_root(here) { return .None }
+    if !p.two() { return .Some(0.0) }
+    if is_list(here) { return .Some(p.room.panes().0.x) }
+    if p.leave(here) == .Nowhere { .None } else { .Some(p.room.panes().1.x) }
+}
+
+// ---- the list, and what is open ----
+
+/// Whether a page is a list that other things are opened from. Those stay on the screen next to them.
+pub fn is_list(p: Place) -> bool { is_root(p) || p.page == .Board || p.page == .Search }
+
+fn is_files(p: Place) -> bool { p.page == .Changes || p.page == .Files }
+
+/// The list next to what is open: the last one on the way here.
+pub fn Phone.beside(p: Phone) -> Place {
+    let here: Place = p.place()
+    if is_list(here) { return here }
+    let i: u64 = p.trail.len()
+    // A file is chosen from the files around it, which are nearer than the thread they belong to.
+    let files: muster.app.Page = if here.page == .Diff { .Changes } else { .Files }
+    while i > 0 {
+        i -= 1
+        if is_list(p.trail[i]) || ((here.page == .Diff || here.page == .Sheet) && p.trail[i].page == files) { return p.trail[i].clone() }
+    }
+    Place { page: .Inbox }
+}
+
+/// The page in the bar that this is under.
+pub fn Phone.section(p: Phone) -> muster.app.Page {
+    let here: Place = p.place()
+    if is_root(here) { return here.page }
+    for at in p.trail { if is_root(at) { return at.page } }
+    if here.page == .Board { .Board } else { .Inbox }
+}
+
+/// What the list next to it was opened with, for the row that shows it.
+pub fn Phone.is_open(p: Phone, at: Place) -> bool { p.two() && p.place() == at }
+
+/// Whether the list on screen has `at` in it, so that opening it is choosing there and not going further.
+priv fn Phone.offers(p: Phone, at: Place) -> bool {
+    let s: muster.app.State = p.s
+    let list: Place = p.beside()
+    match list.page {
+        .Inbox => if at.page == .Thread { s.waiting().any({ c => c.id == at.thread }) } else { at.page == .Topic && s.desk.board.any({ b => b.topic.id == at.topic }) },
+        .Threads => { if at.page != .Thread { return false }; for (_, cards) in s.roster() { if cards.any({ c => c.id == at.thread }) { return true } }; false },
+        .Search => at.page == .Thread && s.found.any({ f => f.thread == at.thread }),
+        .Board | .Tasks => at.page == .Topic && p.list_board() is .Some(b) && b.topics.any({ t => t.id == at.topic }),
+        _ => false,
+    }
+}
+
+/// After choosing from the list, back leads to the list and not to what was chosen before.
+fn Phone.settle_trail(mut p: Phone) {
+    let here: Place = p.place()
+    if !p.two() || is_list(here) || !p.offers(here) { return }
+    while p.trail.len() > 0 && !is_list(p.trail[p.trail.len() - 1]) { p.trail.pop() catch { std.NotFound { .. } => return } }
+}
+
+// ---- the board next to a topic ----
+
+/// The board as the page that lists it would ask for it.
+priv fn view_of(at: Place, s: muster.app.State) -> Option<muster.app.View> {
+    match at.page {
+        .Board => .Some(muster.app.View { channel: at.channel.clone() }),
+        .Tasks => .Some(muster.app.View { channel: s.channel.clone(), tasks: true }),
+        _ => .None,
+    }
+}
+
+/// What is known of the board on the page that lists it, also while a topic is open next to it.
+pub fn Phone.list_board(p: Phone) -> Option<muster.wire.Board> {
+    let at: Place = p.beside()
+    if p.s.page == at.page && p.s.board is .Some(b) { return .Some(b.clone()) }
+    let .Some(kept) = p.shelf else { return .None }
+    if view_of(at, p.s) is .Some(v) && v == kept.0 { .Some(kept.1.clone()) } else { .None }
+}
+
+/// Keeps the list as it was last seen, because the app itself only knows the page it is on.
+fn Phone.keep_shelf(mut p: Phone, msg: muster.app.Msg) {
+    if msg is .Heard(.Seen { view, board }) && view.topic == 0 { p.shelf = .Some((view.clone(), board.clone())) }
+}
+
+/// Asks for news of the list as well while a topic is open next to it.
+fn Phone.look_beside(mut p: Phone) {
+    let at: Place = p.beside()
+    let want: Option<muster.app.View> = if p.two() && p.s.page != at.page { view_of(at, p.s) } else { .None }
+    if want == p.watched { return }
+    p.watched = want.clone()
+    p.s.jobs.push(.Beside { view: want })
+}
+
+// ---- folding ----
+
+/// Takes over what iOS says about the screen. Folding, unfolding and turning only change where things are
+/// drawn: what is open, the way back and what is written stay.
+pub fn Phone.fit(mut p: Phone, room: Room, mut cmds: ui.Cmds<muster.app.Msg>) {
+    let was: Room = p.room
+    if was == room { return }
+    let two: bool = p.two()
+    p.room = room
+    // The text gets another width, so its height has to be measured again.
+    if was.w != room.w || was.split() != room.split() { p.tall = 0.0 }
+    // With two pages an answer can be written next to the inbox. With one, that happens in the thread.
+    if two && !p.two() && p.s.page == .Inbox && p.s.picked != 0 && p.s.draft.focused {
+        let thread: i64 = p.s.picked
+        p.on(.Open(thread), mut cmds)
+        p.keys = .Take { field: .Composer }
+    }
+    p.look_beside()
+}

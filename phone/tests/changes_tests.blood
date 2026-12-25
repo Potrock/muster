@@ -1,0 +1,135 @@
+/// A thread's folder on the phone: the way back out of it, and drawing long files in little room.
+namespace muster.phone.tests
+
+/// Thread 1, open, with one changed file counted.
+fn with_changes() -> muster.phone.Phone {
+    let p: muster.phone.Phone = signed_in([card(1, false), card(2, false)])
+    hand(mut p, .Go(.Threads))
+    hand(mut p, .Open(1))
+    let d: muster.wire.Desk = desk(2, [card(1, false), card(2, false)])
+    d.thread = [muster.wire.Thread { id: 1, turn: 1, entries: [], steps: [], approvals: [], since_ms: 0, doing: "", tally: muster.wire.Tally { files: 2, added: 3, removed: 1, open: true } }]
+    hear(mut p, .Fresh { desk: d })
+    p
+}
+
+fn all_seen(mut p: muster.phone.Phone) {
+    let files: Vec<muster.wire.Changed> = [muster.wire.Changed { path: "a.rs", added: 2 }, muster.wire.Changed { path: "src/b.rs", added: 1, removed: 1 }]
+    hear(mut p, .Sighted { ask: muster.app.Ask { thread: 1, what: "changes" }, sight: muster.wire.Sight { ready: true, changes: [muster.wire.Changes { branch: "muster/thread-1", files, tally: p.s.tally() }] } })
+}
+
+test "back leads from a file to the list of changes and from there to the thread, however many were read" {
+    let p: muster.phone.Phone = with_changes()
+    hand(mut p, .Peek(.Changes))
+    all_seen(mut p)
+    hand(mut p, .Peek(.Diff { path: "a.rs", was: "" }))
+    hand(mut p, .Peek(.Diff { path: "src/b.rs", was: "" }))
+    hand(mut p, .Peek(.Unfold { line: 4 }))
+    hand(mut p, .Escape)
+    assert p.s.page == .Changes
+    hand(mut p, .Escape)
+    assert p.s.page == .Thread && p.s.open == 1
+    hand(mut p, .Escape)
+    assert p.s.page == .Threads
+}
+
+test "back goes up through the folders one came through, and to the diff a file was opened from" {
+    let p: muster.phone.Phone = with_changes()
+    hand(mut p, .Peek(.Folder { path: "" }))
+    hand(mut p, .Peek(.Folder { path: "src" }))
+    hand(mut p, .Peek(.Sheet { path: "src/b.rs" }))
+    hand(mut p, .Escape)
+    assert p.s.page == .Files && p.s.peek.folder == "src"
+    hand(mut p, .Escape)
+    assert p.s.page == .Files && p.s.peek.folder == ""
+    hand(mut p, .Escape)
+    assert p.s.page == .Thread
+    hand(mut p, .Peek(.Diff { path: "src/b.rs", was: "" }))
+    hand(mut p, .Peek(.Sheet { path: "src/b.rs" }))
+    hand(mut p, .Escape)
+    assert p.s.page == .Diff && p.s.peek.path == "src/b.rs"
+}
+
+test "a notification that opens another thread leaves a way back into the folder" {
+    let p: muster.phone.Phone = with_changes()
+    hand(mut p, .Peek(.Changes))
+    hand(mut p, .Open(2))
+    assert p.s.open == 2
+    hand(mut p, .Escape)
+    assert p.s.page == .Changes && p.s.open == 1 && p.s.peek.thread == 1
+}
+
+test "what the menu of a thread opens closes the menu" {
+    let p: muster.phone.Phone = with_changes()
+    hand(mut p, .PostMenu(-1))
+    hand(mut p, .Peek(.Changes))
+    assert p.s.post_menu == 0 && p.s.page == .Changes
+}
+
+fn drawn(mut w: ui.Scene<muster.app.Msg>, mut p: muster.phone.Phone) {
+    let shell: ui.FakeShell = ui.FakeShell {}
+    for _ in 0..4 {
+        w.invalidate()
+        let _ = w.step_outline(p, mut shell, ui.OutlineText {})
+        let _ = p.s.scrolled(w.scroll_of(muster.phone.list_id(p)), w.scroll_of(muster.phone.text_id(p)))
+    }
+}
+
+test "every line stays within the page at any width, and a very long file draws only what is near" {
+    let long: str = "+let answer = something(quite, long) + 日本語 + anotherverylongnamewithoutanyspacesinitatall"
+    let lines: Vec<str> = [long.clone() for _ in 0..5_000]
+    for (width, height) in [(320.0f32, 568.0f32), (402.0, 874.0), (780.0, 1_100.0)] {
+        let p: muster.phone.Phone = with_changes()
+        p.room = muster.phone.Room { w: width, h: height }
+        // The widest has the list of files next to it.
+        let page: muster.phone.Frame = p.room.panes().1
+        hand(mut p, .Peek(.Diff { path: "a.rs", was: "" }))
+        all_seen(mut p)
+        hear(mut p, .Sighted { ask: muster.app.Ask { thread: 1, what: "diff", path: "a.rs" }, sight: muster.wire.Sight { ready: true, diffs: [muster.wire.Diff { path: "a.rs", hunks: [muster.wire.Hunk { old: 1, new: 1, lines: lines.clone() }] }] } })
+        let w: ui.Scene<muster.app.Msg> = ui.Scene.new<muster.app.Msg>(width, height)
+        w.reserve(2048)
+        drawn(mut w, mut p)
+        let list: ui.Id = muster.phone.text_id(p)
+        // Next to the list the lines keep to the column of their page. Alone they go from edge to edge.
+        let two: bool = width > 700.0
+        let side: f32 = if two { muster.phone.SIDE } else { 0.0 }
+        let column: ui.Id = list.child("column")
+        let code: ui.Id = if two { column.child("lines").child("code") } else { column.child("code") }
+        let .Some(whole) = w.rect_of(code) else { assert false; return }
+        let tall: f32 = whole.h
+        assert tall > 100_000.0
+        for part in [0.0f32, 0.3, 0.9] {
+            let _ = w.eph.scroll_by(list, tall * part - w.scroll_of(list), 10_000_000.0, 1)
+            drawn(mut w, mut p)
+            assert w.node_count() < 1_800
+            let .Some(now) = w.rect_of(code) else { assert false; return }
+            assert now.h == tall
+            // The line in the middle of the screen is there, and no wider than it.
+            let at: u64 = ((tall * part + height / 2.0 - 120.0) / (tall / 5_000.0)).to_u64()
+            let .Some(line) = w.rect_of(code.index(at)) else { assert false; return }
+            assert line.w == page.w - 2.0 * side && line.x == page.x + side
+            let .Some(first) = w.rect_of(code.index(at).child("t").child("r0")) else { assert false; return }
+            assert first.x + first.w <= width
+        }
+    }
+}
+
+test "on two pages the files stay next to the one that is read" {
+    let p: muster.phone.Phone = with_changes()
+    let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+    p.fit(muster.phone.Room { w: 951.0, h: 669.0 }, mut cmds)
+    hand(mut p, .Peek(.Changes))
+    assert p.beside().page == .Threads
+    hand(mut p, .Peek(.Diff { path: "a.rs", was: "" }))
+    hand(mut p, .Peek(.Diff { path: "src/b.rs", was: "" }))
+    assert p.beside().page == .Changes
+    hand(mut p, .Escape)
+    assert p.s.page == .Changes && p.beside().page == .Threads
+    hand(mut p, .Escape)
+    assert p.s.page == .Thread
+    hand(mut p, .Peek(.Folder { path: "" }))
+    hand(mut p, .Peek(.Sheet { path: "a.rs" }))
+    hand(mut p, .Peek(.Sheet { path: "b.rs" }))
+    assert p.beside().page == .Files
+    hand(mut p, .Escape)
+    assert p.s.page == .Files && p.beside().page == .Threads
+}

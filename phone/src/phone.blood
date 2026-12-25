@@ -5,13 +5,13 @@ namespace muster.phone
 /// A box to type in. iOS puts a text field of its own over each, so that correction, dictation,
 /// selection and pasting work the way people know.
 @derive(Copy, Eq, Show)
-pub enum Field { Composer, Address, Key, Find, Title, ProjectName, ChannelName, LabelText, WatchPrompt }
+pub enum Field { Composer, Address, Key, Find, Title, ProjectName, ChannelName, LabelText, WatchPrompt, LoginCode }
 
-pub const FIELDS: [Field; 9] = [.Composer, .Address, .Key, .Find, .Title, .ProjectName, .ChannelName, .LabelText, .WatchPrompt]
+pub const FIELDS: [Field; 10] = [.Composer, .Address, .Key, .Find, .Title, .ProjectName, .ChannelName, .LabelText, .WatchPrompt, .LoginCode]
 
 /// Somewhere to come back to.
 @derive(Eq, Show)
-pub struct Place { pub page: muster.app.Page, pub thread: i64 = 0, pub topic: i64 = 0, pub channel: str = "" }
+pub struct Place { pub page: muster.app.Page, pub thread: i64 = 0, pub topic: i64 = 0, pub channel: str = "", pub path: str = "", pub was: str = "" }
 
 /// What the keyboard should do next.
 @derive(Copy, Eq, Show)
@@ -21,12 +21,13 @@ pub struct Phone {
     pub s: muster.app.State = muster.app.State {},
     /// The places Back leads through, the last one first to be used.
     pub trail: Vec<Place> = [],
-    /// What the status bar, the home indicator and the keyboard cover, in points.
-    pub top: f32 = 59.0,
-    pub bottom: f32 = 34.0,
-    pub keyboard: f32 = 0.0,
+    /// The screen, and what the clock, the home indicator and the keyboard cover of it.
+    pub room: Room = Room {},
     /// How large the person wants text, where 1 is what iOS starts with.
     pub scale: f32 = 1.0,
+    /// Whether iOS lays glass under what floats, and whether the person asked it for more contrast.
+    pub glass: bool = false,
+    pub sharp: bool = false,
     /// Whether iOS draws what is typed. Pictures have no iOS, so the boxes draw it there.
     pub live: bool = true,
     /// How tall the composer's text is, as iOS set it.
@@ -36,6 +37,17 @@ pub struct Phone {
     pub buzz: bool = false,
     /// What was waiting when the phone last looked, in case iOS closed the app since then.
     pub known: str = "",
+    /// Where Apple finds this phone, once iOS has said so, and the word that stands for this session.
+    pub device: Option<muster.wire.Device> = Option.None,
+    /// When the server was last told, in its own time.
+    pub offered_ms: i64 = 0,
+    /// Questions that were answered on a notification, and where each leads.
+    pub answers: Vec<(i64, str)> = [],
+    /// The board's list as it was last seen, and which one is being watched next to an open topic.
+    pub shelf: Option<(muster.app.View, muster.wire.Board)> = Option.None,
+    pub watched: Option<muster.app.View> = Option.None,
+    /// Which place in the inbox the open thread was taken from.
+    pub held: u64 = 0,
 }
 
 pub fn Phone.place(p: Phone) -> Place {
@@ -44,6 +56,10 @@ pub fn Phone.place(p: Phone) -> Place {
         .Thread => Place { page: .Thread, thread: s.open },
         .Topic => Place { page: .Topic, topic: s.topic },
         .Board => Place { page: .Board, channel: s.channel.clone() },
+        .Changes => Place { page: .Changes, thread: s.open },
+        .Diff => Place { page: .Diff, thread: s.open, path: s.peek.path.clone(), was: s.peek.was.clone() },
+        .Files => Place { page: .Files, thread: s.open, path: s.peek.folder.clone() },
+        .Sheet => Place { page: .Sheet, thread: s.open, path: s.peek.file.clone() },
         other => Place { page: other },
     }
 }
@@ -64,8 +80,15 @@ pub fn Phone.on(mut p: Phone, move msg: muster.app.Msg, mut cmds: ui.Cmds<muster
         if p.s.schedule_form { muster.app.update(mut p.s, .ScheduleForm(false), mut cmds); p.keys = .Leave } else { p.back(mut cmds) }
         return
     }
-    // Reply in the inbox means writing in the thread, where there is room for it.
-    if msg is .Focus && p.s.page == .Inbox {
+    // Choosing in the inbox shows the answer next to it, whatever was open there.
+    if msg is .Pick(_) && p.s.page != .Inbox && p.beside().page == .Inbox {
+        let order: Vec<i64> = p.s.order.clone()
+        p.on(.Go(.Inbox), mut cmds)
+        p.s.order = order
+    }
+    if msg is .ScheduleForm(true) && p.s.page != .Schedules { p.on(.Go(.Schedules), mut cmds) }
+    // Reply in the inbox means writing in the thread, where there is room for it. With two pages there is room.
+    if msg is .Focus && p.s.page == .Inbox && !p.two() {
         if p.s.picked != 0 { let thread: i64 = p.s.picked; p.on(.Open(thread), mut cmds); p.keys = .Take { field: .Composer } }
         return
     }
@@ -81,8 +104,15 @@ pub fn Phone.on(mut p: Phone, move msg: muster.app.Msg, mut cmds: ui.Cmds<muster
     let jobs: u64 = p.s.jobs.len()
     // The phone knows by itself whether it is dark.
     let dark: bool = p.s.dark
-    let chosen: bool = msg is .LabelForm(_) || msg is .SnoozeMenu(_) || msg is .Choosing(_) || msg is .Mark(_, _) || msg is .Act(_) || msg is .EditPost(_, _) || msg is .CopyText(_) || msg is .Open(_)
+    let chosen: bool = msg is .LabelForm(_) || msg is .SnoozeMenu(_) || msg is .Choosing(_) || msg is .Mark(_, _) || msg is .Act(_) || msg is .EditPost(_, _) || msg is .CopyText(_) || msg is .Open(_) || msg is .Peek(_)
     let arrived: bool = msg is .Heard(.Fresh { .. }) && p.s.desk.beat < 0
+    let fresh: bool = msg is .Heard(.Fresh { .. })
+    let alerts: u64 = p.s.alerts.len()
+    // The next session gets a word of its own from iOS.
+    if msg is .Heard(.SignedOut { .. }) || msg is .Heard(.Stranger { .. }) { p.device = .None; p.offered_ms = 0; p.answers = [] }
+    if msg is .Heard(.Refused { why, deed: .Decide { approval, .. } }) { p.say_refused(approval, why) }
+    if before.page == .Inbox && msg is .Open(thread) { let at: u64 = 0; for c in p.s.waiting() { if c.id == thread { p.held = at }; at += 1 } }
+    p.keep_shelf(msg)
     muster.app.update(mut p.s, move msg, mut cmds)
     p.s.dark = dark
     // The Mac puts the cursor back into a thread that just opened. Here that would cover half of it.
@@ -91,13 +121,18 @@ pub fn Phone.on(mut p: Phone, move msg: muster.app.Msg, mut cmds: ui.Cmds<muster
     if chosen { p.s.post_menu = 0 }
     if asked && p.s.jobs.len() > jobs { p.buzz = true }
     if arrived && !p.s.active { p.catch_up() }
+    if fresh { p.leave_to_server(alerts); p.offer(false) }
     if !(keys is .Stay) { p.keys = keys }
     let after: Place = p.place()
-    if after == before { return }
+    if after == before { p.look_beside(); return }
     p.tall = 0.0
     if keys is .Stay { p.keys = .Leave }
     if is_root(after) { p.trail = [] }
+    // One file leads to the next, and back from any of them is the list.
+    else if before.page == after.page && (after.page == .Diff || after.page == .Sheet) { return }
     else if before.page != .New && before.page != .SignIn { p.trail.push(before) }
+    p.settle_trail()
+    p.look_beside()
 }
 
 /// What was typed as a server's address, with `http://` where nobody could have a certificate.
@@ -137,7 +172,7 @@ priv fn keys_after(s: muster.app.State, msg: muster.app.Msg) -> Keys {
         .ChannelForm(true) => .Take { field: .ChannelName },
         .LabelForm(true) => .Take { field: .LabelText },
         .WatchForm(true) => .Take { field: .WatchPrompt },
-        .ProjectForm(false) | .ChannelForm(false) | .LabelForm(false) | .WatchForm(false) | .ScheduleForm(false) | .AddProject | .AddLabel | .AddWatch | .SignIn | .SnoozeMenu(_) | .Choosing(_) => .Leave,
+        .ProjectForm(false) | .ChannelForm(false) | .LabelForm(false) | .WatchForm(false) | .ScheduleForm(false) | .AddProject | .AddLabel | .AddWatch | .SignIn | .SnoozeMenu(_) | .Choosing(_) | .Door(_) => .Leave,
         .Send => if s.page == .Thread || s.page == .Topic { .Stay } else { .Leave },
         _ => .Stay,
     }
@@ -148,12 +183,19 @@ pub fn Phone.back(mut p: Phone, mut cmds: ui.Cmds<muster.app.Msg>) {
     let to: Place = p.trail.pop() ?? Place { page: if p.s.page == .Topic && p.s.back == .Tasks { .Tasks } else { .Inbox } }
     p.keys = .Leave
     p.tall = 0.0
+    if muster.app.is_peek(to.page) && p.s.open != to.thread { muster.app.update(mut p.s, .Open(to.thread), mut cmds) }
     match to.page {
-        .Thread => muster.app.update(mut p.s, .Open(to.thread), mut cmds),
+        // The thread stayed open behind its folder, at the place it was read to.
+        .Thread => muster.app.update(mut p.s, if muster.app.is_peek(p.s.page) && p.s.open == to.thread { .Escape } else { .Open(to.thread) }, mut cmds),
+        .Changes => muster.app.update(mut p.s, .Peek(.Changes), mut cmds),
+        .Diff => muster.app.update(mut p.s, .Peek(.Diff { path: to.path.clone(), was: to.was.clone() }), mut cmds),
+        .Files => muster.app.update(mut p.s, .Peek(.Folder { path: to.path.clone() }), mut cmds),
+        .Sheet => muster.app.update(mut p.s, .Peek(.Sheet { path: to.path.clone() }), mut cmds),
         .Topic => muster.app.update(mut p.s, .OpenTopic(to.topic), mut cmds),
         .Board => { p.s.channel = to.channel.clone(); muster.app.update(mut p.s, .Go(.Board), mut cmds) },
         other => muster.app.update(mut p.s, .Go(other), mut cmds),
     }
+    p.look_beside()
 }
 
 /// Goes where a notification leads: `thread-12` or `topic-7`.
@@ -187,6 +229,54 @@ priv fn Phone.catch_up(mut p: Phone) {
     }
 }
 
+// ---- notifications from the server ----
+
+pub fn link_of(a: muster.app.Alert) -> str { if a.topic > 0 { "topic-${a.topic}" } else { "thread-${a.thread}" } }
+
+/// Drops what the server tells this phone itself, or has told it before. `from` is how many alerts there
+/// were before the last look.
+priv fn Phone.leave_to_server(mut p: Phone, from: u64) {
+    let kept: Vec<muster.app.Alert> = []
+    for i in 0..p.s.alerts.len() {
+        let a: muster.app.Alert = p.s.alerts[i]
+        if i < from || (p.s.desk.push != "on" && !p.s.desk.told.contains(link_of(a))) { kept.push(a.clone()) }
+    }
+    p.s.alerts = kept
+}
+
+/// Tells the server where Apple finds this phone, when it asks. Once a minute is enough for one that keeps asking.
+priv fn Phone.offer(mut p: Phone, anyway: bool) {
+    let .Some(d) = p.device else { return }
+    if p.s.desk.beat < 0 || p.s.desk.push.len() == 0 { return }
+    if !anyway && (p.s.desk.push != "wanted" || (p.offered_ms > 0 && p.s.desk.now_ms - p.offered_ms < 60_000)) { return }
+    p.offered_ms = p.s.desk.now_ms
+    p.s.jobs.push(.Device { ask: d.clone() })
+}
+
+/// iOS said where Apple finds this phone. Now and then that changes.
+pub fn Phone.found(mut p: Phone, token: str, stamp: str, dev: bool) {
+    let d: muster.wire.Device = muster.wire.Device { token: token.clone(), stamp: stamp.clone(), dev }
+    if p.device == .Some(d.clone()) { return }
+    p.device = .Some(d)
+    p.offer(true)
+}
+
+/// Answers the question a notification showed, and no other.
+pub fn Phone.answer(mut p: Phone, approval: i64, approve: bool, link: str) {
+    p.answers.push((approval, link.clone()))
+    p.s.do(.Decide { approval, approve, choice: -1 })
+}
+
+/// Whoever answers on a notification has no page in front of them that could say it did not work.
+priv fn Phone.say_refused(mut p: Phone, approval: i64, why: str) {
+    let link: str = ""
+    for (id, to) in p.answers { if id == approval { link = to.clone() } }
+    if link.len() == 0 { return }
+    p.answers.retain { a => a.0 != approval }
+    if p.s.active { return }
+    p.s.alerts.push(muster.app.Alert { thread: std.num.parse_i64(link.replace("thread-", "")) ?? 0, title: "Your answer did not count", body: why.clone() })
+}
+
 // ---- typing ----
 
 pub fn Phone.text(p: Phone, field: Field) -> str {
@@ -201,6 +291,7 @@ pub fn Phone.text(p: Phone, field: Field) -> str {
         .ChannelName => s.channel_name.clone(),
         .LabelText => s.label_text.clone(),
         .WatchPrompt => s.watch_prompt.clone(),
+        .LoginCode => s.doors.code.clone(),
     }
 }
 
@@ -216,7 +307,7 @@ pub fn Phone.write(mut p: Phone, field: Field, text: str, tall: f32, mut cmds: u
             return
         },
         .Address => .Address, .Key => .Key, .Find => .Find, .Title => .Title,
-        .ProjectName => .ProjectName, .ChannelName => .ChannelName, .LabelText => .LabelText, .WatchPrompt => .WatchPrompt,
+        .ProjectName => .ProjectName, .ChannelName => .ChannelName, .LabelText => .LabelText, .WatchPrompt => .WatchPrompt, .LoginCode => .LoginCode,
     }
     if p.text(field) != text { p.on(.Fill(box, text.clone()), mut cmds) }
 }
@@ -232,6 +323,7 @@ pub fn Phone.submit(mut p: Phone, field: Field, mut cmds: ui.Cmds<muster.app.Msg
         .ChannelName => p.on(.AddChannel, mut cmds),
         .LabelText => p.on(.AddLabel, mut cmds),
         .WatchPrompt => p.on(.AddWatch, mut cmds),
+        .LoginCode => p.on(.Door(.HandIn(p.s.asking())), mut cmds),
     }
 }
 

@@ -1,0 +1,66 @@
+/// Terminals and ports for the pictures. The terminals are fed what programs really write.
+namespace muster.pictures
+
+const E: str = "\x1b"
+
+fn prompt() -> str { "$E[1;36mthread-1$E[0m $E[35mmuster/thread-1$E[0m % " }
+
+fn a_session() -> str {
+    let out: str = "${prompt()}git log --oneline -4\r\n"
+    for (id, text) in [("5f0c2de", "Count what is left of an order by quantity"), ("b7719aa", "Share the discount over what is left"), ("0d41c6e", "Add tests for store credit"), ("91be3f0", "Move the cart's storage next to the cart")] { out.push("$E[33m$id$E[0m $text\r\n") }
+    out.push("${prompt()}python -m pytest -q\r\n")
+    out.push("$E[32m........................................$E[0m$E[31mF$E[0m$E[32m...............$E[0m                [100%]\r\n")
+    out.push("=================================== FAILURES ===================================\r\n")
+    out.push("$E[1;31m_________________________ test_discount_is_shared_fairly __________________________$E[0m\r\n\r\n")
+    out.push("    $E[34mdef$E[0m $E[32mtest_discount_is_shared_fairly$E[0m():\r\n")
+    out.push(">       $E[34massert$E[0m recalculate(order, refund) == Decimal($E[33m\"41.65\"$E[0m)\r\n")
+    out.push("$E[1;31mE       AssertionError: assert Decimal('41.66') == Decimal('41.65')$E[0m\r\n\r\n")
+    out.push("api/orders/refunds/tests/test_recalculate.py:88: AssertionError\r\n")
+    out.push("$E[31mFAILED$E[0m api/orders/refunds/tests/test_recalculate.py::$E[1mtest_discount_is_shared_fairly$E[0m\r\n")
+    out.push("$E[31m$E[1m1 failed$E[0m, $E[32m56 passed$E[0m$E[31m in 0.84s$E[0m\r\n")
+    out.push("${prompt()}python manage.py runserver 8000 &\r\n[1] 4711\r\nStarting development server at http://127.0.0.1:8000/\r\n${prompt()}")
+    out
+}
+
+fn a_editor(rows: u64, cols: u64) -> str {
+    let out: str = "$E[?1049h$E[H$E[2J"
+    let text: Vec<str> = ["$E[34mfrom$E[0m decimal $E[34mimport$E[0m Decimal", "", "CENT = Decimal($E[33m\"0.01\"$E[0m)", "", "", "$E[34mdef$E[0m $E[32mrecalculate$E[0m(order: Order, refund: Refund) -> Decimal:", "    left = lines_left(order, refund)", "    total = sum(line.price * line.quantity $E[34mfor$E[0m line $E[34min$E[0m left)", "    $E[90m# A discount belongs to the whole order.$E[0m", "    share = total / order.total_before_discount", "    $E[34mreturn$E[0m (total - order.discount * share).quantize(CENT)"]
+    for i in 0..rows - 2 { if i < text.len() { out.push("$E[90m${if i < 9 { " " } else { "" }}${i + 1} $E[0m${text[i]}\r\n") } else { out.push("$E[94m~$E[0m\r\n") } }
+    let bar: str = " recalculate_totals.py [+]"
+    out.push("$E[7m$bar${" ".repeat(cols - bar.len() - 13)}10,5     All $E[0m\r\n-- INSERT --$E[10;8H$E[6 q")
+    out
+}
+
+/// Tells the state something as the network thread would.
+fn hear(mut s: muster.app.State, move w: muster.app.Word, mut cmds: ui.Cmds<muster.app.Msg>) { muster.app.update(mut s, .Place(.Heard(move w, 1_000_000)), mut cmds) }
+
+/// Shows the open thread's terminal, or its ports.
+fn open_place(mut s: muster.app.State, name: str) {
+    let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+    s.desk.terminals = true
+    let ports: bool = name.starts_with("ports")
+    muster.app.update(mut s, if ports { .Place(.Ports) } else { .Place(.Terminal) }, mut cmds)
+    let (w, h): (f32, f32) = muster.app.pane_room(ui.Size { w: 1240.0, h: 820.0 })
+    muster.app.update(mut s, .Place(.Room { w, h, cell: 7.8, now_ns: 1_000_000 }), mut cmds)
+    let two: muster.wire.Terminals = muster.wire.Terminals { terminals: [muster.wire.Terminal { id: 5, title: "npm run dev" }, muster.wire.Terminal { id: 7, title: if name == "terminal-vim" { "vim recalculate_totals.py" } else { "thread-1" } }], here: 7 }
+    hear(mut s, .Joined { thread: 1 }, mut cmds)
+    hear(mut s, .Said { thread: 1, down: .Terminals(if name == "terminal-none" { muster.wire.Terminals {} } else { two }) }, mut cmds)
+    if ports {
+        let found: muster.wire.Ports = if name == "ports" { muster.wire.Ports { ports: [muster.wire.Port { port: 5173, program: "node" }, muster.wire.Port { port: 8000, program: "python3.12" }] } } else if name == "ports-sandbox" { muster.wire.Ports { why: "This thread works in a sandbox. Muster cannot open a terminal there yet, or what it serves." } } else { muster.wire.Ports {} }
+        hear(mut s, .Said { thread: 1, down: .Ports(found) }, mut cmds)
+        if name == "ports" { hear(mut s, .Served { thread: 1, port: 5173, here: 60418, link: "" }, mut cmds); hear(mut s, .Served { thread: 2, port: 3000, here: 51872, link: "" }, mut cmds) }
+        return
+    }
+    if name == "terminal-none" { hear(mut s, .Said { thread: 1, down: .No { why: "This thread works in a sandbox. Muster cannot open a terminal there yet, or what it serves." } }, mut cmds); return }
+    let shape: muster.wire.Shape = muster.wire.Shape { rows: ((h - 20.0) / 17.0).to_u16(), cols: ((w - 32.0) / 7.8).to_u16(), dark: s.dark }
+    let screen: str = if name == "terminal-vim" { a_editor(shape.rows.to_u64(), shape.cols.to_u64()) } else { a_session() }
+    hear(mut s, .Said { thread: 1, down: .Screen { id: 7, shape, bytes: std.bytes.of_str(screen) } }, mut cmds)
+    hear(mut s, .Said { thread: 1, down: .Ports(muster.wire.Ports { ports: [muster.wire.Port { port: 8000, program: "python3.12" }] }) }, mut cmds)
+    muster.app.update(mut s, .Place(.Press(.Focus(true), 1_000_000)), mut cmds)
+    if name == "terminal-over" { hear(mut s, .Said { thread: 1, down: .Terminals(muster.wire.Terminals { terminals: [muster.wire.Terminal { id: 5, title: "npm run dev" }] }) }, mut cmds); hear(mut s, .Said { thread: 1, down: .Ended { id: 7, why: "The shell has ended." } }, mut cmds) }
+    if name == "terminal-lost" { hear(mut s, .Parted { thread: 1, why: "The connection to the server was lost.", again: true }, mut cmds) }
+    if name == "terminal-end" { muster.app.update(mut s, .Place(.Doubt(7)), mut cmds) }
+    if name == "terminal-paste" { muster.app.update(mut s, .Place(.Pasted("cd /srv/shop\nrm -r build\nmake install\n")), mut cmds) }
+    if name == "terminal-find" { muster.app.update(mut s, .Place(.Press(.OpenFind, 2_000_000)), mut cmds); muster.app.update(mut s, .Place(.Press(.Commit { text: "discount", composed: true }, 2_000_000)), mut cmds) }
+    s.refresh_pane()
+}

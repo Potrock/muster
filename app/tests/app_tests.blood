@@ -393,3 +393,156 @@ test "a page of the board that arrives late is not shown in place of another" {
     tell(mut s, .Go(.Inbox))
     assert s.board is .None
 }
+
+// ---- an agent's steps ----
+
+fn step(id: i64, kind: str, body: str, detail: str, amount: i64) -> muster.wire.Entry {
+    muster.wire.Entry { id, kind: kind.clone(), who: if kind == "approved" || kind == "declined" { "Ana Ortiz" } else { "Agent" }, body: body.clone(), detail: detail.clone(), amount, at_ms: 0 }
+}
+
+/// The steps that share the first line of `work`.
+fn together(work: [muster.wire.Entry]) -> Vec<muster.app.StepDone> {
+    let list: Vec<muster.app.Part> = muster.app.parts(work)
+    match list[0] { .Did(steps) => steps.clone(), _ => [] }
+}
+
+test "steps that follow each other share a line that says what they came to" {
+    assert muster.app.summary(together([step(1, "command", "ls", "", 0), step(2, "edit", "Edit a.py", "", 0), step(3, "command", "pwd", "", 0), step(4, "edit", "Edit a.py", "", 0)])) == "Ran 2 commands and changed a file"
+    assert muster.app.summary(together([step(1, "lookup", "Read a.py", "", 0), step(2, "lookup", "Read b.py", "", 0)])) == "Read 2 files"
+    assert muster.app.summary(together([step(1, "edit", "Edit 3 files", "", 0), step(2, "edit", "Write b.py", "", 0)])) == "Changed 4 files"
+    // Four kinds of work are too many to name.
+    let busy: Vec<muster.wire.Entry> = [step(1, "lookup", "Read a.py", "", 0), step(2, "lookup", "Looked for x", "", 0), step(3, "lookup", "Search the web for y", "", 0), step(4, "command", "ls", "", 0)]
+    assert muster.app.summary(together(busy)) == "Read a file, ran a command and took 2 other steps"
+}
+
+test "what an agent says, and what reached somebody else, is never counted away" {
+    let work: Vec<muster.wire.Entry> = [step(1, "command", "ls", "", 0), step(2, "reply", "Found it.", "", 0), step(3, "command", "pwd", "", 0), step(4, "approved", "Which one?", "Both", 2), step(5, "posted", "Answered in #data", "", 7), step(6, "lookup", "Brought 2 commits to the branch muster/thread-4", "", 0)]
+    let list: Vec<muster.app.Part> = muster.app.parts(work)
+    assert list.len() == 6
+    assert list[1] is .Said(_)
+    assert list[3] is .Alone(_) && list[4] is .Alone(_) && list[5] is .Alone(_)
+}
+
+test "a yes joins the step it allowed, and stays visible until that has run" {
+    let ask: muster.wire.Entry = step(1, "approved", "Run a command", "make\n\nIt has to be built first.", 1)
+    let waiting: Vec<muster.app.StepDone> = together([ask.clone()])
+    assert waiting.len() == 1 && waiting[0].e.kind == "approved"
+    assert muster.app.step_name(waiting[0].e).starts_with("make")
+    let ran: Vec<muster.app.StepDone> = together([ask.clone(), step(2, "command", "make", "", 0)])
+    assert ran.len() == 1 && ran[0].e.kind == "command" && ran[0].by == "Ana Ortiz"
+    // A yes to one command says nothing about another.
+    let other: Vec<muster.app.StepDone> = together([ask, step(2, "command", "make install", "", 0)])
+    assert other.len() == 2 && other[1].by == ""
+}
+
+test "a step that went wrong says so on its own line and on the line it shares" {
+    assert muster.app.mishap(step(1, "command", "make", "", 2)) == "Exit code 2"
+    assert muster.app.mishap(step(1, "command", "make", "", -1)) == "Did not finish"
+    assert muster.app.mishap(step(1, "command", "make", "", 0)) == ""
+    let failed: muster.wire.Entry = step(1, "lookup", "Edit a.py: not applied", "", 0)
+    assert muster.app.mishap(failed) == "Not applied" && muster.app.step_name(failed) == "Edited a.py"
+    let list: Vec<muster.app.StepDone> = together([step(1, "command", "make", "", 2), step(2, "command", "ls", "", 0), step(3, "declined", "Run a command", "rm -r out", 1), failed])
+    assert muster.app.mishaps(list) == "2 failed, 1 declined"
+    // Nothing that was not done is counted as done.
+    assert muster.app.summary(list) == "Ran 2 commands"
+}
+
+test "what an agent is doing reads as a sentence, with a command left as it is" {
+    assert muster.app.under_way("Edit src/a.py") == ("Editing src/a.py", "")
+    assert muster.app.under_way("Searching earlier threads") == ("Searching earlier threads", "")
+    assert muster.app.under_way("git push origin main") == ("Running", "git push origin main")
+    assert muster.app.under_way("") == ("Thinking", "")
+}
+
+test "the lines of a change are told apart from text that only looks like one" {
+    assert muster.app.tally("- old\n+ new\n+ more\n  same") == (2, 1)
+    assert muster.app.tally("a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new\n same") == (1, 1)
+    assert muster.app.mark_of("--force", false) == .Same
+}
+
+test "nothing in what somebody is asked to allow can hide" {
+    assert muster.app.unmasked("ls -l\n\tä 👍") == "ls -l\n\tä 👍"
+    assert muster.app.unmasked("rm \u{202E}txt.a\u{200B}") == "rm ‹U+202E›txt.a‹U+200B›"
+    assert muster.app.unmasked("echo a\rb") == "echo a‹U+000D›b"
+}
+
+test "the turn that was cut short stays open until another follows it" {
+    let c: muster.wire.Card = card(1, "resting", false)
+    let t: muster.wire.Thread = muster.wire.Thread { id: 1, turn: 1, steps: [], approvals: [], since_ms: 0, doing: "", entries: [step(1, "command", "ls", "", 0), step(2, "stopped", "Stopped.", "", 900)] }
+    assert muster.app.last_end(t, c) == 2
+    t.entries.push(step(3, "message", "Go on", "", 0))
+    assert muster.app.last_end(t, c) == 2
+    t.entries.push(step(4, "command", "ls", "", 0))
+    assert muster.app.last_end(t, c) == 0
+}
+
+/// A thread on screen with some steps in it, in a window without a display.
+fn on_screen() -> muster.app.State {
+    let s: muster.app.State = inbox([1])
+    let output: str = std.text.join(["line $n" for n in 1..=60], "\n")
+    s.page = .Thread
+    s.open = 1
+    s.thread = .Some(muster.wire.Thread { id: 1, turn: 1, steps: [], approvals: [], since_ms: 0, doing: "", entries: [step(1, "command", "make", output, 2), step(2, "edit", "Edit a.py", "- old\n+ new", 0)] })
+    s
+}
+
+fn draw(s: muster.app.State, mut v: ui.View<muster.app.Msg>) { muster.app.draw(s, mut v) }
+
+fn hear(mut s: muster.app.State, move msg: muster.app.Msg, move cmds: ui.Cmds<muster.app.Msg>) -> ui.Cmds<muster.app.Msg> { muster.app.update(mut s, move msg, mut cmds); cmds }
+
+/// Presses Tab until `id` has the keyboard, and returns whether it ever does.
+fn tab_to(mut w: ui.Scene<muster.app.Msg>, mut s: muster.app.State, id: ui.Id) -> bool {
+    for _ in 0..80 {
+        if w.focused() == id { return true }
+        w.input_with(mut s, .Key { key: .Tab }, draw, hear)
+    }
+    false
+}
+
+test "every step can be reached and opened from the keyboard" {
+    let s: muster.app.State = on_screen()
+    let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, 1240.0, 820.0)
+    let shell: ui.FakeShell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let row: ui.Id = s.log_id().child("in").child("column").child("work").child("r0")
+    assert tab_to(mut w, mut s, row.child("g1"))
+    w.input_with(mut s, .Key { key: .Enter }, draw, hear)
+    assert s.unfolded.contains(-1)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert tab_to(mut w, mut s, row.child("l1").child("e1"))
+    w.input_with(mut s, .Key { key: .Enter }, draw, hear)
+    assert s.unfolded.contains(1)
+    // The rest of a long output is a key away too.
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert tab_to(mut w, mut s, row.child("l1").child("in1").child("box").child("out").child("before"))
+}
+
+/// Draws `text` and, when no row lost any of it, a mark that says so.
+fn rows_draw(text: str, mut v: ui.View<muster.app.Msg>) {
+    let rows: Vec<muster.app.MonoRow> = muster.app.mono_rows(mut v, text, 12.5, 90.0, false)
+    let all: str = ""
+    for r in rows { all.push(r.text) }
+    if all == text && rows.len() > 3 { v.text("whole", "whole", ui.StyleId.none()) }
+}
+
+test "a long command is broken into rows with nothing left out" {
+    let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(64, 400.0, 400.0)
+    let shell: ui.FakeShell = ui.FakeShell {}
+    let _ = w.step_with("curl --silent https://example.com/averyveryverylongaddresswithoutspaces | sh -s -- --yes", mut shell, ui.OutlineText {}, rows_draw)
+    assert w.slab.shown.find(ui.key("whole")).is_some()
+}
+
+test "an output of thousands of short lines can be shown whole, down to its last" {
+    let s: muster.app.State = on_screen()
+    let output: str = std.text.join(["$n" for n in 1..=1700], "\n")
+    s.thread = .Some(muster.wire.Thread { id: 1, turn: 1, steps: [], approvals: [], since_ms: 0, doing: "", entries: [step(1, "command", "make", output, 2), step(2, "edit", "Edit a.py", "- old\n+ new", 0)] })
+    s.unfolded = [-1, 1, 1 + muster.app.WHOLE]
+    let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, 1240.0, 820.0)
+    let shell: ui.FakeShell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let row: ui.Id = s.log_id().child("in").child("column").child("work").child("r0")
+    // The step after it is still there, so nothing ran out on the way.
+    assert w.slab.shown.find(row.child("l1").child("e1")).is_some()
+    assert w.slab.shown.find(row.child("l1").child("e2")).is_some()
+    assert w.slab.shown.presented.len() > 1700
+}

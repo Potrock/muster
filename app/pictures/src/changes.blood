@@ -1,0 +1,58 @@
+/// A thread's folder for the pictures: some changes, one of them in full, and the files around it.
+namespace muster.pictures
+
+fn changed(path: str, kind: str, added: i64, removed: i64) -> muster.wire.Changed { muster.wire.Changed { path: path.clone(), kind: kind.clone(), added, removed } }
+
+fn all_changes() -> muster.wire.Changes {
+    let moved: muster.wire.Changed = muster.wire.Changed { path: "web/cart/storage.ts", was: "web/storage.ts", kind: "moved", added: 6, removed: 2 }
+    let photo: muster.wire.Changed = muster.wire.Changed { path: "web/public/empty-cart.png", kind: "new", binary: true }
+    muster.wire.Changes {
+        branch: "muster/thread-1",
+        files: [
+            changed("api/orders/refunds/recalculate_totals.py", "changed", 7, 4),
+            changed("api/orders/refunds/tests/test_recalculate_totals_with_discounts_and_store_credit.py", "new", 84, 0),
+            changed("api/orders/legacy_totals.py", "gone", 0, 131),
+            changed("docs/refunds.md", "changed", 12, 3),
+            moved, photo,
+        ],
+        tally: muster.wire.Tally { files: 6, added: 109, removed: 140, open: true },
+    }
+}
+
+fn one_diff() -> muster.wire.Diff {
+    let lines: Vec<str> = []
+    for t in ["\"\"\"What an order comes to after something was sent back.\"\"\"", "from decimal import Decimal", "", "from orders.models import Order, Refund", "from orders.tax import rate_for", "from payments import ledger", "", "CENT = Decimal(\"0.01\")", "", "", "def lines_left(order: Order, refund: Refund) -> list:", "    sent_back = {line.sku for line in refund.lines}", "    return [line for line in order.lines if line.sku not in sent_back]", "", "", "def recalculate(order: Order, refund: Refund) -> Decimal:", "    left = lines_left(order, refund)"] { lines.push(" $t") }
+    lines.push("-    total = sum(line.price for line in left)")
+    lines.push("-    tax = total * rate_for(order.country)")
+    lines.push("+    total = sum(line.price * line.quantity for line in left)")
+    lines.push("+    tax = (total - order.discount) * rate_for(order.country)")
+    lines.push("     if order.discount:")
+    lines.push("-        total -= order.discount")
+    lines.push("+        # A discount belongs to the whole order, so what is left of the order carries its share of it and not all of it.")
+    lines.push("+        share = total / order.total_before_discount")
+    lines.push("+        total -= (order.discount * share).quantize(CENT)")
+    for t in ["    return (total + tax).quantize(CENT)", "", "", "def book(order: Order, refund: Refund) -> None:", "    amount = order.paid - recalculate(order, refund)", "    if amount <= 0:", "        return", "    ledger.refund(order.payment_id, amount, reason=refund.reason)", "    order.refunded += amount"] { lines.push(" $t") }
+    lines.push("-    order.save()")
+    lines.push("+    order.save(update_fields=[\"refunded\", \"updated_at\"])")
+    for n in 1..60 { lines.push(" # line $n of what follows") }
+    muster.wire.Diff { path: "api/orders/refunds/recalculate_totals.py", hunks: [muster.wire.Hunk { old: 1, new: 1, lines }] }
+}
+
+fn a_folder() -> muster.wire.Folder {
+    let items: Vec<muster.wire.Leaf> = [muster.wire.Leaf { name: name.clone(), kind: "folder" } for name in ["migrations", "refunds", "tests"]]
+    for (name, size) in [("__init__.py", 0i64), ("admin.py", 2_318), ("models.py", 14_902), ("tax.py", 3_377), ("urls.py", 640), ("views.py", 21_044)] { items.push(muster.wire.Leaf { name: name.clone(), size }) }
+    items.push(muster.wire.Leaf { name: "shared", kind: "link" })
+    muster.wire.Folder { path: "api/orders", items }
+}
+
+/// Opens the folder of the thread on screen at `changes`, `diff`, `files`, `file`, `no-changes` or `asleep`.
+fn look_in(mut s: muster.app.State, name: str) {
+    let page: muster.app.Page = match name { n if n == "diff" => .Diff, n if n == "files" => .Files, n if n == "file" => .Sheet, _ => .Changes }
+    let diff: muster.wire.Diff = one_diff()
+    let text: Vec<str> = [t.clone() for t in diff.hunks[0].lines if !t.starts_with("-")]
+    let file: Vec<str> = [" ${t[1..]}" for t in text]
+    s.page = page
+    s.peek = muster.app.Peek { thread: s.open, changes: .Some(all_changes()), path: diff.path.clone(), diff: .Some(diff), folder: "api/orders", folders: [a_folder()] }
+    if name == "file" { s.peek.file = "api/orders/tax.py"; s.peek.text = .Some([muster.wire.Hunk { old: 1, new: 1, lines: file }]) }
+    if name == "no-changes" { s.peek.changes = .Some(muster.wire.Changes { branch: "muster/thread-1", note: "The files are in this thread's sandbox. Here is what has come back from it: the commits made there." }); s.peek.path = ""; s.peek.diff = .None }
+}

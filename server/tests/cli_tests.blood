@@ -273,3 +273,31 @@ test "Codex in a sandbox: it meets its helper before anything else, and every tu
     assert hear(mut t, [r#"{"id":5,"method":"item/fileChange/requestApproval","params":{"threadId":"th1","itemId":"i1"}}"#]).len() == 0
     assert sent(mut t).contains("accept")
 }
+
+test "access changed while an agent works holds from then on" {
+    let t: muster.Talk = talk(.Claude, .Ask)
+    let _ = hear(mut t, [CLAUDE_INIT])
+    let _ = sent(mut t)
+    t.allow(.Ask)
+    assert sent(mut t) == ""
+    t.allow(.Full)
+    let _ = sent(mut t)
+    assert !hear(mut t, [CLAUDE_BASH, CLAUDE_MAY]).any({ w => w is .Asks { .. } })
+    assert sent(mut t).contains("\"behavior\":\"allow\"")
+    // An agent that was started with everything is told that it has to ask again.
+    let free: muster.Talk = talk(.Claude, .Full)
+    let _ = hear(mut free, [CLAUDE_INIT])
+    let _ = sent(mut free)
+    free.allow(.Ask)
+    assert sent(mut free).contains("\"subtype\":\"set_permission_mode\",\"mode\":\"default\"")
+    assert hear(mut free, [CLAUDE_MAY]).any({ w => w is .Asks { .. } })
+}
+
+test "Codex: full access given while it works answers what it asks" {
+    let t: muster.Talk = codex(.Ask)
+    let _ = sent(mut t)
+    t.allow(.Full)
+    let words: Vec<muster.Word> = hear(mut t, [r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{"itemId":"c1","command":"make"}}"#])
+    assert !words.any({ w => w is .Asks { .. } })
+    assert sent(mut t).contains("\"accept\"")
+}

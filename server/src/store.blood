@@ -102,6 +102,7 @@ pub fn rekey_member(handle: str) -> str needs { sql.Db, std.sys.Random } fails {
         let _ = tx.exec(sql"UPDATE members SET key_hash = $hashed WHERE id = $id")?
         let _ = tx.exec(sql"DELETE FROM sessions WHERE member_id = $id")?
     })?
+    forget_devices()?
     key
 }
 
@@ -114,6 +115,7 @@ pub fn sign_in(key: str) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.R
     let at: i64 = now_ms()
     let expires: i64 = at + SESSION_MS
     let _ = sql"DELETE FROM sessions WHERE expires_ms <= $at".exec()?
+    forget_devices()?
     let _ = sql"INSERT INTO sessions(id_hash, member_id, expires_ms) VALUES($session_hash, $member, $expires)".exec()?
     .Some(session)
 }
@@ -121,6 +123,7 @@ pub fn sign_in(key: str) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.R
 pub fn sign_out(session: str) needs { sql.Db } fails { sql.Error } {
     let hashed: str = key_hash(session)
     let _ = sql"DELETE FROM sessions WHERE id_hash = $hashed".exec()?
+    forget_devices()?
 }
 
 pub fn session_member(session: str) -> Option<Member> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -385,9 +388,10 @@ pub fn mark_read(member: i64, thread: i64) needs { sql.Db } fails { sql.Error, R
 }
 
 pub fn mark_unread(member: i64, thread: i64) needs { sql.Db } fails { sql.Error, Refused } {
-    let _ = thread_for(.Member { id: member }, thread)?
+    let t: Thread = thread_for(.Member { id: member }, thread)?
     sql.tx_write(|mut tx: sql.Tx| -> () {
         follow(tx, thread, member)?
+        hush(tx, member, "thread-$thread", t.attention_event)?
         let _ = tx.exec(sql"UPDATE participants SET read_event = 0 WHERE thread_id = $thread AND member_id = $member")?
         touch(tx)?
     })?

@@ -93,6 +93,7 @@ pub struct Thread {
     pub since_ms: i64,
     /// What the agent is doing right now, or empty.
     pub doing: str,
+    pub tally: Tally = Tally {},
 }
 
 @derive(Eq, Show, std.Json)
@@ -298,6 +299,13 @@ pub struct Desk {
     pub usual: Run = Run {},
     /// The most an agent can be allowed here, as in [[Run]].
     pub access_limit: str = "full",
+    /// Whether this person may open terminals and ports in threads' folders.
+    pub terminals: bool = false,
+    /// `on` when notifications reach this phone from the server, and `wanted` when they could if it said
+    /// where, as a [[Device]]. Otherwise the app looks out for news itself.
+    pub push: str = "",
+    /// What this phone was already told, as `thread-12` or `topic-7`, for when it looks out itself again.
+    pub told: Vec<str> = [],
 }
 
 @derive(Eq, Show, std.Json)
@@ -317,6 +325,12 @@ pub struct Results { pub found: Vec<Found> }
 
 @derive(Eq, Show, std.Json)
 pub struct SignIn { pub key: str }
+
+/// Where Apple's push service finds this phone. `stamp` is a word the phone made up for this session: it
+/// comes back with every notification, so that an answer cannot end up at another server. `dev` is for an app that came from Xcode, which Apple
+/// reaches another way than one from TestFlight or the App Store.
+@derive(Eq, Show, std.Json)
+pub struct Device { pub token: str, pub stamp: str, pub dev: bool = false }
 
 @derive(Eq, Show, std.Json)
 pub struct Session {

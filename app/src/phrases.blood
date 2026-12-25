@@ -7,7 +7,7 @@ pub fn needs_you(c: muster.wire.Card) -> bool { c.follows && !c.snoozed && (c.st
 /// Whether an agent is working on it right now, or about to.
 pub fn busy(c: muster.wire.Card) -> bool { c.status == "queued" || c.status == "running" }
 
-pub fn by_agent(kind: str) -> bool { kind != "message" && kind != "note" && kind != "nudge" && kind != "scheduled" && kind != "board" && kind != "switched" }
+pub fn by_agent(kind: str) -> bool { kind != "message" && kind != "note" && kind != "nudge" && kind != "scheduled" && kind != "board" && kind != "switched" && kind != "terminal" }
 
 /// Whether this stays between the agent and the thread: a permission, or a question. The rest sends something out.
 pub fn at_home(e: muster.wire.Entry) -> bool { (e.kind == "request" || e.kind == "approved" || e.kind == "declined") && e.amount >= 1 }
@@ -17,6 +17,15 @@ pub fn is_step(e: muster.wire.Entry) -> bool { by_agent(e.kind) && (at_home(e) |
 
 /// Events that show even when a turn's work is folded away, because they reached beyond Muster or stopped it.
 pub fn reaches_out(kind: str) -> bool { kind == "sent" || kind == "approved" || kind == "declined" || kind == "stopped" }
+
+pub fn ends_turn(e: muster.wire.Entry) -> bool { e.kind == "finish" || e.kind == "trouble" || e.kind == "stopped" }
+
+/// The event that ended the last turn, or 0 when an agent has gone on since.
+pub fn last_end(t: muster.wire.Thread, c: muster.wire.Card) -> i64 {
+    let last: i64 = 0
+    for e in t.entries { if ends_turn(e) { last = e.id } else if is_step(e) { last = 0 } }
+    if busy(c) { 0 } else { last }
+}
 
 /// `94000` is `1m 34s`.
 pub fn duration(ms: i64) -> str {

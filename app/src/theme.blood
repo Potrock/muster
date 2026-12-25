@@ -6,18 +6,19 @@ pub struct Look {
     pub dark: bool,
     /// Whether the desktop shows through the window. Where it does, the fills below let some of it through.
     pub glass: bool,
-    /// Behind everything, from the top of the window to the bottom.
+    /// Behind everything, from the top of the window to the bottom. The only fill the desktop shows through.
     pub ground: (ui.Color, ui.Color),
-    /// The pane that pages are read on.
+    /// The pane that pages are read on. Never glass.
     pub pane: ui.Color,
     pub panel: ui.Color,
     /// A step above the pane: cards, fields.
     pub raised: ui.Color,
+    /// What is set apart from the text around it, without a line: code, a field, a choice.
     pub sunken: ui.Color,
     /// What floats over a page that scrolls beneath it.
     pub afloat: ui.Color,
     pub line: ui.Color,
-    /// The lit edge of a piece of glass.
+    /// The edge of what floats.
     pub rim: ui.Color,
     pub text: ui.Color,
     pub soft: ui.Color,
@@ -42,53 +43,85 @@ priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 /// `hex` as it is, or letting through what is behind it when the window is glass.
 priv fn sheer(glass: bool, hex: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(hex, if glass { alpha } else { 1.0 }) }
 
-/// Teal is for what you can do, and gold only for what needs you.
+/// How much of the lowest byte of `hex` is left at `alpha`.
+priv fn share(hex: u32, alpha: f32) -> u32 { ((hex & 255u32).to_f32() * alpha + 0.5).to_u32() }
+
+/// `hex` over the window's glass. The library mixes colours by the light they give off, and macOS then mixes
+/// the window with the desktop by their plain numbers. A light colour comes out too bright that way, up to
+/// white, so it is given here as what makes the two agree.
+priv fn beyond(glass: bool, hex: u32, alpha: f32) -> ui.Color {
+    if !glass { return ui.Color.from_rgb(hex, 1.0) }
+    let c: ui.Color = ui.Color.from_rgb((share(hex >> 16, alpha) << 16) | (share(hex >> 8, alpha) << 8) | share(hex, alpha), 1.0)
+    ui.Color { r: c.r / alpha, g: c.g / alpha, b: c.b / alpha, a: alpha }
+}
+
+/// Teal is for what you can do, and gold only for what needs you. Everything else is nearly without
+/// colour, so that those two are seen. `docs/LOOK.md` says why each of these is what it is, and
+/// `look_tests` holds the text to 4.5 to 1 on everything it is written on.
 pub fn Look.of(dark: bool, glass: bool) -> Look {
     if dark {
         return Look {
             dark, glass,
-            ground: (sheer(glass, 0x0E333B, 0.46), sheer(glass, 0x061318, 0.62)),
-            pane: sheer(glass, 0x0B171B, 0.80), panel: rgb(0x0F1D22), raised: ui.Color.from_rgb(0xBFEFF2, 0.016), sunken: ui.Color.from_rgb(0x000A0D, 0.34), afloat: sheer(glass, 0x15272D, 0.58),
-            line: ui.Color.from_rgb(0xC6F1F4, 0.042), rim: ui.Color.from_rgb(0xD8FBFD, 0.13), text: rgb(0xEAF3F4), soft: rgb(0xA3B5B9), faint: rgb(0x76898E),
-            accent: rgb(0x4FD0D9), accent_wash: ui.Color.from_rgb(0x2FB6C4, 0.085), amber: rgb(0xF5BC55), amber_wash: ui.Color.from_rgb(0xF5B23C, 0.045), amber_dot: rgb(0xF8B93F),
-            red: rgb(0xFF7F87), green: rgb(0x4FD6A3), ink: rgb(0xEAF3F4), on_ink: rgb(0x0F1D22), on_accent: rgb(0x04262C),
+            ground: (beyond(glass, 0x0E1315, 0.84), beyond(glass, 0x0C1012, 0.84)),
+            pane: rgb(0x15191B), panel: rgb(0x15191B), raised: rgb(0x1B2022), sunken: ui.Color.from_rgb(0xDDF3F6, 0.010), afloat: sheer(glass, 0x20272A, 0.94),
+            line: ui.Color.from_rgb(0xDDF3F6, 0.018), rim: ui.Color.from_rgb(0xDDF3F6, 0.034), text: rgb(0xE9EEEF), soft: rgb(0xB0BBBE), faint: rgb(0xA2ADB0),
+            accent: rgb(0x4FCAD6), accent_wash: ui.Color.from_rgb(0x2FB6C4, 0.06), amber: rgb(0xF0B95A), amber_wash: ui.Color.from_rgb(0xF5B23C, 0.025), amber_dot: rgb(0xF2B544),
+            red: rgb(0xFF8A90), green: rgb(0x58D3A2), ink: rgb(0xE9EEEF), on_ink: rgb(0x15191B), on_accent: rgb(0x04262C),
         }
     }
     Look {
         dark, glass,
-        ground: (sheer(glass, 0xDDF0F1, 0.46), sheer(glass, 0xE4ECF4, 0.58)),
-        pane: sheer(glass, 0xFFFFFF, 0.86), panel: rgb(0xFFFFFF), raised: ui.Color.from_rgb(0xFFFFFF, 0.80), sunken: ui.Color.from_rgb(0x0B4A55, 0.045), afloat: sheer(glass, 0xFFFFFF, 0.60),
-        line: ui.Color.from_rgb(0x0A3B45, 0.12), rim: ui.Color.from_rgb(0xFFFFFF, 0.95), text: rgb(0x0E1F24), soft: rgb(0x4A5E64), faint: rgb(0x758990),
-        accent: rgb(0x00788C), accent_wash: ui.Color.from_rgb(0x12B3C4, 0.17), amber: rgb(0x9A5B00), amber_wash: ui.Color.from_rgb(0xFFC933, 0.20), amber_dot: rgb(0xF2A01E),
-        red: rgb(0xC92A3E), green: rgb(0x0B8560), ink: rgb(0x0E1F24), on_ink: rgb(0xFFFFFF), on_accent: rgb(0xFFFFFF),
+        ground: (beyond(glass, 0xF0F3F4, 0.88), beyond(glass, 0xECF0F1, 0.88)),
+        pane: rgb(0xFFFFFF), panel: rgb(0xFFFFFF), raised: rgb(0xFFFFFF), sunken: ui.Color.from_rgb(0x0B2E36, 0.07), afloat: sheer(glass, 0xFFFFFF, 0.92),
+        line: ui.Color.from_rgb(0x0B2E36, 0.10), rim: ui.Color.from_rgb(0x0B2E36, 0.13), text: rgb(0x122023), soft: rgb(0x45555A), faint: rgb(0x526166),
+        accent: rgb(0x006E83), accent_wash: ui.Color.from_rgb(0x12A3B4, 0.16), amber: rgb(0x8A5200), amber_wash: ui.Color.from_rgb(0xFFC933, 0.18), amber_dot: rgb(0xF2A01E),
+        red: rgb(0xC02439), green: rgb(0x086E4D), ink: rgb(0x1B282B), on_ink: rgb(0xFFFFFF), on_accent: rgb(0xFFFFFF),
     }
 }
 
-/// The light along the edge of a piece of glass.
-pub fn Look.edge(l: Look) -> Option<ui.GlassRim> {
-    .Some(if l.dark { ui.GlassRim { width: 1.0, glow_spread: 7.0, glow: 0.012, sheen: 0.7, corner: 0.6, wash: 0.006 } } else { ui.GlassRim { width: 1.0, glow_spread: 12.0, glow: 0.30, sheen: 0.7, corner: 0.5, wash: 0.10 } })
-}
-
-/// The edge of a sheet. White on white would not be seen.
-pub fn Look.brink(l: Look) -> ui.Color { if l.dark { l.rim } else { ui.Color.from_rgb(0x0A3B45, 0.20) } }
-
-/// A sheet of glass that floats over what is under it, blurred where the system can do that.
+/// Something that floats: a nearly solid surface, a hairline around it and a shadow that is really
+/// there. The library's own glass cannot cast one, and it takes the colour of its edge for a glow.
+/// The little that comes through is blurred where the system does that, and too faint to read where not.
 pub fn Look.sheet(l: Look, radius: f32) -> ui.Style {
     ui.Style {
         overlay: true, blocks_input: false, bg: .Some(l.afloat), frost: if l.glass { 1.0 } else { 0.0 },
-        glass: .Surface, glass_rim: l.edge(), border_w: 1.0, border: .Some(l.brink()), radius, corners: .Squircle,
-        shadow_blur: 30.0, shadow_dy: 9.0, shadow_alpha: if l.dark { 0.42 } else { 0.2 },
+        border_w: 1.0, border: .Some(l.rim), radius, corners: .Squircle,
+        shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: if l.dark { 0.45 } else { 0.13 },
     }
 }
 
 /// The fill of a sheet with a lot to read on it.
-pub fn Look.dense(l: Look) -> ui.Color { l.panel.with_alpha(if l.glass { 0.88 } else { 1.0 }) }
+pub fn Look.dense(l: Look) -> ui.Color { if l.dark { rgb(0x20272A) } else { rgb(0xFFFFFF) } }
 
-/// The fill of the place you are in, in a list of places.
+/// The place you are in, in a list of places.
 pub fn Look.chosen(l: Look, on: bool, radius: f32) -> ui.Style {
-    let base: ui.Style = ui.Style { radius, corners: .Squircle, pad: ui.Insets.xy(9.0, 0.0) }
-    if !on { return ui.Style { hover_bg: .Some(l.tint(0.05)), ..base } }
-    ui.Style { bg: .Some(if l.dark { ui.Color.from_rgb(0xBFEFF2, 0.04) } else { ui.Color.from_rgb(0xFFFFFF, 0.62) }), glass: .Surface, glass_rim: l.edge(), border_w: 1.0, border: .Some(l.rim), ..base }
+    ui.Style { radius, corners: .Squircle, pad: ui.Insets.xy(9.0, 0.0), bg: if on { .Some(l.tint(0.07)) } else { .None }, hover_bg: .Some(l.tint(if on { 0.07 } else { 0.04 })) }
+}
+
+/// The one that holds, of a few choices that share a track.
+pub fn Look.thumb(l: Look) -> ui.Style {
+    ui.Style { corners: .Capsule, bg: .Some(if l.dark { ui.Color.from_rgb(0xDDF3F6, 0.036) } else { rgb(0xFFFFFF) }), shadow_blur: 5.0, shadow_dy: 1.0, shadow_alpha: if l.dark { 0.2 } else { 0.12 } }
+}
+
+/// A row that can be pressed and stands among others like it. Its fill sets it apart, not a line.
+/// `first` is the one to take when nothing speaks against it.
+pub fn Look.offer(l: Look, first: bool, radius: f32) -> ui.Style {
+    ui.Style {
+        radius, corners: .Squircle, bg: .Some(if first { l.accent_wash } else { l.sunken }),
+        hover_bg: .Some(if first { l.accent.with_alpha(if l.dark { 0.13 } else { 0.18 }) } else { l.tint(if l.dark { 0.08 } else { 0.14 }) }), pressed_bg: .Some(l.accent.with_alpha(0.2)),
+    }
+}
+
+/// A box around text that is quoted as it is: code, a command, what one printed.
+pub fn Look.quote(l: Look, radius: f32) -> ui.Style { ui.Style { bg: .Some(l.sunken), radius, corners: .Squircle } }
+
+/// Behind what went wrong. The words on it say so, so it only has to be noticed.
+pub fn Look.alarm(l: Look) -> ui.Color { l.red.with_alpha(if l.dark { 0.03 } else { 0.07 }) }
+
+/// What scrolls under something that floats goes out before it gets there. `down` is towards the bottom.
+pub fn Look.fade(l: Look, down: bool) -> ui.Style {
+    let (none, all): (ui.Color, ui.Color) = (l.panel.with_alpha(0.0), l.panel)
+    ui.Style { overlay: true, blocks_input: false, gradient: .Some(ui.Gradient { from: if down { none } else { all }, to: if down { all } else { none }, vertical: true }) }
 }
 
 /// `text` at a low strength, for hovers and selections that must work on any surface.
@@ -99,6 +132,14 @@ pub const REGULAR: u8 = ui.FACE_REGULAR
 pub const MEDIUM: u8 = ui.FACE_MEDIUM
 pub const SEMIBOLD: u8 = ui.FACE_SEMIBOLD
 pub const MONO: u8 = ui.FACE_MONO
+
+/// The sizes of type, and there are no others: a badge, a label, a row, reading, a card's title, a page's.
+pub const TINY: f32 = 11.0
+pub const LABEL: f32 = 12.0
+pub const ROW: f32 = 13.0
+pub const READ: f32 = 15.0
+pub const TITLE: f32 = 18.0
+pub const PAGE: f32 = 26.0
 
 pub fn pt(n: f32) -> ui.Sizing { .Fixed { pt: n } }
 
@@ -131,10 +172,11 @@ pub fn tone(n: u64, dark: bool) -> ui.Color {
 
 /// A round initial for a person.
 pub fn face(mut v: ui.View<Msg>, l: Look, key: str, name: str, size: f32) {
+    // The colour is the dish. Letters in it would be hard to read.
     let tone: ui.Color = shade(name, l.dark)
-    let dish: ui.StyleId = v.style(ui.Style { corners: .Circle, bg: .Some(tone.with_alpha(if l.dark { 0.24 } else { 0.16 })) })
+    let dish: ui.StyleId = v.style(ui.Style { corners: .Circle, bg: .Some(tone.with_alpha(if l.dark { 0.16 } else { 0.24 })) })
     v.row(key, ui.Box { w: pt(size), h: pt(size), align: .Center, justify: .Center, style: dish }) { mut v =>
-        words(mut v, "i", initials(name), size * 0.4, SEMIBOLD, tone)
+        words(mut v, "i", initials(name), size * 0.4, SEMIBOLD, l.text)
     }
     v.decorative()
 }
@@ -151,14 +193,14 @@ pub enum Weight { Primary, Plain, Quiet }
 pub fn push_button(mut v: ui.View<Msg>, l: Look, key: str, label: str, hint: str, weight: Weight, move msg: Msg) {
     let base: ui.Style = ui.Style { corners: .Capsule, pad: ui.Insets.xy(14.0, 0.0) }
     let (style, ink): (ui.Style, ui.Color) = match weight {
-        .Primary => (ui.Style { bg: .Some(l.accent), hover_bg: .Some(l.accent.with_alpha(0.88)), pressed_bg: .Some(l.accent.with_alpha(0.76)), glass: .Pill, glass_rim: .Some(ui.GlassRim { width: 1.0, glow_spread: 6.0, glow: 0.05, sheen: 0.8, wash: 0.05 }), border_w: 1.0, border: .Some(ui.Color.from_rgb(0xFFFFFF, 0.42)), ..base }, l.on_accent),
-        .Plain => (ui.Style { bg: .Some(l.raised), border_w: 1.0, border: .Some(l.line), hover_bg: .Some(l.sunken), pressed_bg: .Some(l.line), ..base }, l.text),
+        .Primary => (ui.Style { bg: .Some(l.accent), hover_bg: .Some(l.accent.with_alpha(0.88)), pressed_bg: .Some(l.accent.with_alpha(0.76)), ..base }, l.on_accent),
+        .Plain => (ui.Style { bg: .Some(l.tint(0.09)), hover_bg: .Some(l.tint(0.13)), pressed_bg: .Some(l.tint(0.17)), ..base }, l.text),
         .Quiet => (ui.Style { hover_bg: .Some(l.tint(0.06)), pressed_bg: .Some(l.tint(0.1)), ..base }, l.soft),
     }
     v.row(key, ui.Box { w: .Hug, h: pt(30.0), align: .Center, gap: 8.0, style: v.style(style) }) { mut v =>
         v.on_click(move msg)
-        words(mut v, "label", label, 13.0, MEDIUM, ink)
-        if hint.len() > 0 { words(mut v, "hint", hint, 11.0, MEDIUM, ink.with_alpha(0.5)) }
+        words(mut v, "label", label, ROW, if weight is .Quiet { REGULAR } else { MEDIUM }, ink)
+        if hint.len() > 0 { words(mut v, "hint", hint, TINY, MEDIUM, ink.with_alpha(0.8)) }
     }
 }
 

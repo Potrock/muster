@@ -35,9 +35,13 @@ static NSString *const News = @"app.muster.news";
 }
 
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response withCompletionHandler:(void (^)(void))done {
-    [Core.shared follow:response.notification.request.identifier];
-    done();
+    [Core.shared respond:response done:done];
 }
+
+- (void)application:(UIApplication *)application didRegisterForRemoteNotificationsWithDeviceToken:(NSData *)token { [Core.shared foundBy:token]; }
+
+/// Usually an app that was signed without push, as a free Apple account does. It goes on looking for news by itself.
+- (void)application:(UIApplication *)application didFailToRegisterForRemoteNotificationsWithError:(NSError *)error { NSLog(@"Muster: no notifications from the server: %@", error.localizedDescription); }
 @end
 
 @interface Scene : UIResponder <UIWindowSceneDelegate>

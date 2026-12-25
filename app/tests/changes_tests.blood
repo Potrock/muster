@@ -1,0 +1,289 @@
+/// Looking into a thread's folder: how changes are folded, wrapped and marked, what is asked for and when,
+/// and that only what is near the view is drawn.
+namespace muster.app.tests
+
+fn hunk(old: i64, new: i64, lines: [str]) -> muster.wire.Hunk { muster.wire.Hunk { old, new, lines: lines.to_vec() } }
+
+fn same(n: u64) -> Vec<str> { [" line $i" for i in 0..n] }
+
+/// `5 lines` for a fold, `(5)` for a gap, and otherwise the sign and the numbers before and after.
+fn drawn(list: [muster.app.Seam]) -> str {
+    std.text.join([match s.kind { .Fold => "${s.hidden} from ${s.new}", .Gap => "(${s.hidden})", .Same => "${s.old}/${s.new}", .Added => "+${s.new}", .Removed => "-${s.old}", .Aside => "\\" } for s in list], " ")
+}
+
+test "unchanged lines fold away except three around a change, and show when asked" {
+    let lines: Vec<str> = same(10)
+    lines.push("-was")
+    lines.push("+is")
+    for t in same(12) { lines.push(t.clone()) }
+    lines.push("+end")
+    for t in same(3) { lines.push(t.clone()) }
+    let h: Vec<muster.wire.Hunk> = [hunk(1, 1, lines)]
+    assert drawn(muster.app.seams(h, [], false)) == "7 from 1 8/8 9/9 10/10 -11 +11 12/12 13/13 14/14 6 from 15 21/21 22/22 23/23 +24 24/25 25/26 26/27"
+    let open: Vec<muster.app.Seam> = muster.app.seams(h, [15], false)
+    assert open.count({ s => s.kind == .Fold }) == 1
+    // All but the seven at the top, which stay one row.
+    assert open.len() == 1 + 3 + 2 + 12 + 1 + 3
+    // A whole file is never folded.
+    assert muster.app.seams([hunk(1, 1, same(50))], [], true).len() == 50
+}
+
+test "a few unchanged lines are not worth a fold, and lines that were not sent are counted" {
+    let near: Vec<str> = ["+a"]
+    for t in same(9) { near.push(t.clone()) }
+    near.push("+b")
+    assert !muster.app.seams([hunk(1, 1, near)], [], false).any({ s => s.kind == .Fold })
+    let two: Vec<muster.wire.Hunk> = [hunk(10, 10, [" x", "+y"]), hunk(40, 41, ["-z", "\\ No newline at end of file"])]
+    assert drawn(muster.app.seams(two, [], false)) == "(9) 10/10 +11 (29) -40 \\"
+    assert muster.app.seams([], [], false).len() == 0
+}
+
+test "lines that were rewritten one for one know each other, and others do not" {
+    let list: Vec<muster.app.Seam> = muster.app.seams([hunk(1, 1, ["-a", "-b", "+c", "+d", " x", "-e", "+f", "+g"])], [], false)
+    assert [s.twin for s in list] == [3u64, 4, 1, 2, 0, 0, 0, 0]
+    assert drawn(list) == "-1 -2 +1 +2 3/3 -4 +4 +5"
+}
+
+test "only what is different in a rewritten line is marked" {
+    let a: str = "    order.save()"
+    let b: str = "    order.save(update=True)"
+    let (from, to): (u64, u64) = muster.app.odd_part(b, a)
+    assert b[from..to] == "update=True"
+    assert muster.app.odd_part(a, b) == (15u64, 15u64)
+    // Two lines that only share their indentation have nothing to compare.
+    assert muster.app.odd_part("        return total", "        x = 1") == (0u64, 0u64)
+    // Never in the middle of a character.
+    let (c, d): (u64, u64) = muster.app.odd_part("price in €, all of it", "price in ₤, all of it")
+    assert "price in €, all of it"[c..d] == "€"
+    assert muster.app.odd_part("", "") == (0u64, 0u64)
+}
+
+fn wrapped(text: str, cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() { let to: u64 = muster.app.row_end(text, at, cols); out.push(text[at..to].clone()); at = to }
+    out
+}
+
+test "long lines wrap after a space where there is a good one, lose nothing, and are as tall as counted" {
+    assert wrapped("let total = sum(line.price)", 14) == ["let total = ", "sum(line.price", ")"]
+    assert wrapped("abcdefghij", 4) == ["abcd", "efgh", "ij"]
+    // Wide characters take two columns, and one that does not fit is still drawn.
+    assert wrapped("日本語です", 4) == ["日本", "語で", "す"]
+    assert wrapped("日", 1) == ["日"]
+    for text in ["", "short", "  indented = value  ", "日本語 and English — mixed 🙂 together, with a longertailthatdoesnotbreakanywhere"] {
+        for cols in 1u64..30u64 {
+            let rows: Vec<str> = wrapped(text, cols)
+            assert std.text.join(rows, "") == text
+            assert muster.app.rows_in(text, cols) == std.num.max(rows.len(), 1)
+        }
+    }
+}
+
+test "names, places and sizes read the way people say them" {
+    assert muster.app.folder_part("src/app/main.rs") == "src/app" && muster.app.name_part("src/app/main.rs") == "main.rs"
+    assert muster.app.folder_part("main.rs") == "" && muster.app.name_part("main.rs") == "main.rs"
+    assert muster.app.fate(muster.wire.Changed { path: "a/b.txt", kind: "new" }) == "New, in a"
+    assert muster.app.fate(muster.wire.Changed { path: "b.txt", kind: "gone" }) == "Deleted"
+    assert muster.app.fate(muster.wire.Changed { path: "a/b.txt", was: "c/b.txt", kind: "moved" }) == "Moved from c/b.txt"
+    assert muster.app.fate(muster.wire.Changed { path: "a/b.txt" }) == "a"
+    assert [muster.app.weight(n) for n in [1i64, 999, 1_000, 14_902, 999_499, 1_250_000]] == ["1 byte", "999 bytes", "1 KB", "15 KB", "999 KB", "1.3 MB"]
+}
+
+// ---- asking ----
+
+fn tally(files: i64) -> muster.wire.Tally { muster.wire.Tally { files, added: files, open: true } }
+
+fn desk_with(id: i64, t: muster.wire.Tally) -> muster.wire.Desk {
+    let d: muster.wire.Desk = desk([card(id, "running", false)])
+    d.thread = [muster.wire.Thread { id, turn: 1, entries: [], steps: [], approvals: [], since_ms: 0, doing: "", tally: t.clone() }]
+    d
+}
+
+/// Thread 3, open, with two changed files.
+fn reading() -> muster.app.State {
+    let s: muster.app.State = inbox([3])
+    tell(mut s, .Open(3))
+    tell(mut s, .Heard(.Fresh { desk: desk_with(3, tally(2)) }))
+    s.jobs.clear()
+    s
+}
+
+/// How many things are listed in the folder on screen.
+fn in_folder(s: muster.app.State) -> u64 { if s.folder_here() is .Some(f) { f.items.len() } else { 0 } }
+
+/// What was asked for since the last time, like `diff src/a.rs`.
+fn asked(mut s: muster.app.State) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in s.jobs { if j is .Peer { ask } { out.push("${ask.what} ${ask.path}${if ask.ticket > 0 { " #${ask.ticket}" } else { "" }}".trim().clone()) } }
+    s.jobs.clear()
+    out
+}
+
+fn ask(what: str, path: str) -> muster.app.Ask { muster.app.Ask { thread: 3, what: what.clone(), path: path.clone() } }
+
+fn two_files() -> muster.wire.Sight {
+    muster.wire.Sight { ready: true, changes: [muster.wire.Changes { branch: "muster/thread-3", files: [muster.wire.Changed { path: "a.rs", added: 1 }, muster.wire.Changed { path: "src/b.rs", added: 1 }], tally: tally(2) }] }
+}
+
+fn a_diff(path: str) -> muster.wire.Sight { muster.wire.Sight { ready: true, diffs: [muster.wire.Diff { path: path.clone(), hunks: [hunk(1, 1, ["+$path"])] }] } }
+
+test "opening the changes asks for them, and picks the first file so that there is something to read" {
+    let s: muster.app.State = reading()
+    tell(mut s, .Peek(.Changes))
+    assert s.page == .Changes && s.open == 3
+    assert asked(mut s) == ["changes"]
+    assert s.no_changes() is .None
+    tell(mut s, .Heard(.Sighted { ask: ask("changes", ""), sight: two_files() }))
+    assert s.no_changes() == .Some("")
+    assert asked(mut s) == ["diff a.rs"]
+    tell(mut s, .Heard(.Sighted { ask: ask("diff", "a.rs"), sight: a_diff("a.rs") }))
+    assert (s.text_here() ?? []).len() == 1
+    tell(mut s, .Peek(.Diff { path: "src/b.rs", was: "" }))
+    assert s.page == .Diff && s.text_here() is .None
+    assert asked(mut s) == ["diff src/b.rs"]
+}
+
+test "an answer that is not ready is asked for again, and one that is no longer wanted is dropped" {
+    let s: muster.app.State = reading()
+    tell(mut s, .Peek(.Diff { path: "a.rs", was: "" }))
+    s.jobs.clear()
+    tell(mut s, .Heard(.Sighted { ask: ask("diff", "a.rs"), sight: muster.wire.Sight { ticket: 9 } }))
+    assert asked(mut s) == ["diff a.rs #9"]
+    tell(mut s, .Peek(.Diff { path: "src/b.rs", was: "" }))
+    s.jobs.clear()
+    tell(mut s, .Heard(.Sighted { ask: ask("diff", "a.rs"), sight: muster.wire.Sight { ticket: 9 } }))
+    tell(mut s, .Heard(.Sighted { ask: ask("diff", "a.rs"), sight: a_diff("a.rs") }))
+    assert asked(mut s).len() == 0 && s.text_here() is .None
+    // Another thread's files never show in this one.
+    tell(mut s, .Heard(.Sighted { ask: muster.app.Ask { thread: 4, what: "diff", path: "src/b.rs" }, sight: a_diff("src/b.rs") }))
+    assert s.text_here() is .None
+}
+
+test "a page left open keeps up with the agent, and only when something else was counted" {
+    let s: muster.app.State = reading()
+    tell(mut s, .Peek(.Changes))
+    tell(mut s, .Heard(.Sighted { ask: ask("changes", ""), sight: two_files() }))
+    s.jobs.clear()
+    tell(mut s, .Heard(.Fresh { desk: desk_with(3, tally(2)) }))
+    assert asked(mut s).len() == 0
+    tell(mut s, .Heard(.Fresh { desk: desk_with(3, tally(5)) }))
+    assert asked(mut s) == ["changes", "diff a.rs"]
+    // What was there stays until the answer comes.
+    assert s.no_changes() == .Some("")
+    tell(mut s, .Escape)
+    tell(mut s, .Heard(.Fresh { desk: desk_with(3, tally(6)) }))
+    assert asked(mut s).len() == 0
+}
+
+test "a file is read with the folder around it, and folders seen before come back at once" {
+    let s: muster.app.State = reading()
+    tell(mut s, .Peek(.Folder { path: "" }))
+    assert s.page == .Files && asked(mut s) == ["folder"]
+    tell(mut s, .Heard(.Sighted { ask: ask("folder", ""), sight: muster.wire.Sight { ready: true, folders: [muster.wire.Folder { path: "", items: [muster.wire.Leaf { name: "src", kind: "folder" }] }] } }))
+    assert in_folder(s) == 1
+    tell(mut s, .Peek(.Sheet { path: "src/b.rs" }))
+    assert s.page == .Sheet && asked(mut s) == ["file src/b.rs", "folder src"]
+    tell(mut s, .Heard(.Sighted { ask: ask("file", "src/b.rs"), sight: muster.wire.Sight { ready: true, sheets: [muster.wire.Sheet { path: "src/b.rs", lines: ["+not a change", ""] }] } }))
+    assert (s.text_here() ?? [])[0].lines == [" +not a change", " "]
+    tell(mut s, .Peek(.Folder { path: "" }))
+    assert in_folder(s) == 1
+}
+
+test "what cannot be seen is said in words, and what was seen before stays" {
+    let s: muster.app.State = reading()
+    tell(mut s, .Peek(.Changes))
+    tell(mut s, .Heard(.Sighted { ask: ask("changes", ""), sight: muster.wire.Sight { ready: true, why: "The folder is gone." } }))
+    assert s.no_changes() == .Some("The folder is gone.")
+    tell(mut s, .Heard(.Sighted { ask: ask("changes", ""), sight: muster.wire.Sight { ready: true, changes: [muster.wire.Changes { note: "There is no repository.", compared: false }] } }))
+    assert s.no_changes() == .Some("There is no repository.")
+    tell(mut s, .Heard(.Sighted { ask: ask("changes", ""), sight: muster.wire.Sight { ready: true, changes: [muster.wire.Changes { branch: "b" }] } }))
+    assert s.no_changes() == .Some("Nothing has changed so far.")
+    tell(mut s, .Heard(.Sighted { ask: ask("changes", ""), sight: two_files() }))
+    tell(mut s, .Heard(.Sighted { ask: ask("changes", ""), sight: muster.wire.Sight { ready: true, why: "Could not reach the server." } }))
+    assert s.no_changes() == .Some("")
+}
+
+test "leaving a thread or signing out keeps nothing of its files" {
+    let s: muster.app.State = reading()
+    tell(mut s, .Peek(.Changes))
+    tell(mut s, .Heard(.Sighted { ask: ask("changes", ""), sight: two_files() }))
+    // Back to the thread, which stayed open, without moving it to its end when it was read further up.
+    s.ended = false
+    s.to_end = false
+    tell(mut s, .Escape)
+    assert s.page == .Thread && s.open == 3 && !s.to_end
+    tell(mut s, .Go(.Inbox))
+    assert s.peek.changes is .None && s.open == 0
+    let t: muster.app.State = reading()
+    tell(mut t, .Peek(.Changes))
+    tell(mut t, .Heard(.Sighted { ask: ask("changes", ""), sight: two_files() }))
+    tell(mut t, .SignOut)
+    assert t.peek.changes is .None
+}
+
+/// A server that has its answer ready at the fourth ask, except about `slow`, and refuses `secret`.
+layer Unhurried: muster.wire.Looks {
+    fn look(_thread: i64, what: str, _pass: str, path: str, _was: str, ticket: i64) -> muster.wire.Sight fails { http.Answered } {
+        if path == "secret" { fail http.Answered { answer: http.Response.problem_json(404, http.ProblemDetails { status: .Some(404), detail: "That thread is not here." }) } }
+        if ticket < 3 || path == "slow" { return muster.wire.Sight { ticket: ticket + 1 } }
+        muster.wire.Sight { ready: true, why: "$what $path" }
+    }
+}
+
+fn seen_by(mut l: muster.app.Line, path: str) -> muster.wire.Sight needs { http.Call } {
+    let out: Vec<muster.app.News> = muster.app.handle(mut l, .Peer { ask: ask("file", path) })
+    match out[0] { .Sighted { sight, .. } => sight.clone(), _ => muster.wire.Sight {} }
+}
+
+test "the network thread asks until the answer is ready, but not for long, and says what went wrong" {
+    provide { Unhurried, muster.wire.Looks.App, http.Call.Loopback } {
+        let line: muster.app.Line = muster.app.Line.new("http://muster.test")
+        assert seen_by(mut line, "a.rs").why == "file a.rs"
+        assert !seen_by(mut line, "slow").ready && seen_by(mut line, "slow").ticket == 7
+        assert seen_by(mut line, "secret").ready && seen_by(mut line, "secret").why == "That thread is not here."
+    }
+}
+
+// ---- drawing ----
+
+/// Draws the app until nothing moves, scrolled the way the window's loop does it.
+fn look_at(mut w: ui.Scene<muster.app.Msg>, mut s: muster.app.State) {
+    let shell: ui.FakeShell = ui.FakeShell {}
+    for _ in 0..4 {
+        w.invalidate()
+        let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => muster.app.draw(s, mut v) }
+        let _ = s.scrolled(w.scroll_of(s.list_id()), w.scroll_of(s.text_id()))
+    }
+}
+
+fn tall(w: ui.Scene<muster.app.Msg>, id: ui.Id) -> f32 { if w.rect_of(id) is .Some(r) { r.h } else { 0.0 } }
+
+test "a very long diff and a long list of files draw only what is near, wherever they are scrolled to" {
+    let s: muster.app.State = reading()
+    tell(mut s, .Peek(.Changes))
+    let files: Vec<muster.wire.Changed> = [muster.wire.Changed { path: "src/file$i.rs", added: i.to_i64() } for i in 0..1_000]
+    tell(mut s, .Heard(.Sighted { ask: ask("changes", ""), sight: muster.wire.Sight { ready: true, changes: [muster.wire.Changes { files, tally: tally(1_000) }] } }))
+    let lines: Vec<str> = ["+line $i" for i in 0..6_000]
+    tell(mut s, .Heard(.Sighted { ask: ask("diff", "src/file0.rs"), sight: muster.wire.Sight { ready: true, diffs: [muster.wire.Diff { path: "src/file0.rs", hunks: [hunk(1, 1, lines)] }] } }))
+    let w: ui.Scene<muster.app.Msg> = ui.Scene.new<muster.app.Msg>(1240.0, 820.0)
+    w.reserve(2048)
+    look_at(mut w, mut s)
+    let code: ui.Id = s.text_id().child("column").child("code")
+    let rows: ui.Id = s.list_id().child("column").child("rows")
+    assert tall(w, code) == 120_000.0
+    assert tall(w, rows) == 48_000.0
+    for (list, text) in [(0.0f32, 0.0f32), (9_000.0, 31_111.0), (40_000.0, 119_000.0), (0.0, 700.0)] {
+        for (id, to) in [(s.list_id(), list), (s.text_id(), text)] { let _ = w.eph.scroll_by(id, to - w.scroll_of(id), 200_000.0, 1) }
+        look_at(mut w, mut s)
+        assert w.scroll_of(s.text_id()) == text && w.scroll_of(s.list_id()) == list
+        assert w.node_count() < 1_500
+        assert tall(w, code) == 120_000.0
+        // The rows at the top and at the bottom of what can be seen are there.
+        let first: u64 = (text / 20.0).to_u64()
+        assert w.rect_of(code.index(first + 2)) is .Some(_)
+        assert w.rect_of(code.index(std.num.min(first + 36, 5_999))) is .Some(_)
+        assert w.rect_of(code.index(if first > 3_000 { 0 } else { 5_999 })) is .None
+        assert w.rect_of(rows.index((list / 48.0).to_u64() + 1)) is .Some(_)
+    }
+}

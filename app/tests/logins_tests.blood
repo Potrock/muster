@@ -1,0 +1,237 @@
+/// Signing the server's agents in from the app.
+namespace muster.app.tests
+
+fn login(agent: str, state: str) -> muster.wire.Login {
+    muster.wire.Login { agent: agent.clone(), name: if agent == "claude" { "Claude Code" } else { "Codex" }, state: state.clone() }
+}
+
+fn known(may: bool, logins: [muster.wire.Login]) -> muster.app.News { .Doors { logins: .Some(muster.wire.Logins { logins: logins.to_vec(), may, keeper: "Ana Ortiz" }) } }
+
+/// A sign-in to Claude under way, whose page ends with a code.
+fn waiting(attempt: i64) -> muster.wire.Login {
+    muster.wire.Login { stage: "waiting", who: "Ana Ortiz", attempt, link: "https://claude.ai/oauth/authorize?state=$attempt", asks: true, ..login("claude", "out") }
+}
+
+/// What the app asks of the server about logins.
+fn door_moves(mut s: muster.app.State) -> Vec<muster.app.DoorMove> {
+    let out: Vec<muster.app.DoorMove> = []
+    for j in s.jobs { if j is .Do { deed: .Door { what, .. } } { out.push(what.clone()) } }
+    s.jobs.clear()
+    out
+}
+
+/// Looking at a thread whose turn failed for want of a login.
+fn stopped_thread() -> muster.app.State {
+    let s: muster.app.State = inbox([3])
+    tell(mut s, .Open(3))
+    let d: muster.wire.Desk = desk([card(3, "failed", false)])
+    let e: muster.wire.Entry = muster.wire.Entry { id: 9, kind: "trouble", who: "", body: "Claude Code is not signed in on Muster's server.", detail: "sign-in claude", amount: 0, at_ms: 0 }
+    d.thread = [muster.wire.Thread { id: 3, turn: 30, steps: [], approvals: [], since_ms: 0, doing: "", entries: [e] }]
+    tell(mut s, .Heard(.Fresh { desk: d }))
+    s
+}
+
+test "logins are asked for only while they are on screen, and half a code does not stay" {
+    let s: muster.app.State = inbox([])
+    tell(mut s, .Go(.Agents))
+    assert s.jobs.any({ j => j is .Doors { watch: true } })
+    tell(mut s, .Heard(known(true, [waiting(5)])))
+    tell(mut s, .Fill(.LoginCode, "half"))
+    tell(mut s, .Door(.Doubt("claude")))
+    s.jobs.clear()
+    tell(mut s, .Go(.Inbox))
+    assert s.jobs.any({ j => j is .Doors { watch: false } })
+    assert s.doors.code == "" && s.doors.leaving == ""
+}
+
+test "the page opens by itself once, and only on the device where the sign-in began" {
+    let s: muster.app.State = inbox([])
+    tell(mut s, .Go(.Agents))
+    tell(mut s, .Heard(known(true, [login("claude", "out")])))
+    // Begun by the same person somewhere else.
+    tell(mut s, .Heard(known(true, [waiting(5)])))
+    assert s.wish is .Nothing
+    s.jobs.clear()
+    tell(mut s, .Door(.Begin("claude")))
+    assert door_moves(mut s) == [muster.app.DoorMove.Begin]
+    // What was on its way about the last attempt says nothing about this one.
+    tell(mut s, .Heard(known(true, [waiting(5)])))
+    assert s.wish is .Nothing
+    tell(mut s, .Heard(known(true, [muster.wire.Login { stage: "starting", who: "Ana Ortiz", attempt: 6, ..login("claude", "out") }])))
+    assert s.wish is .Nothing
+    tell(mut s, .Heard(known(true, [waiting(6)])))
+    assert s.wish == .Open { link: "https://claude.ai/oauth/authorize?state=6", copy: "" }
+    s.wish = .Nothing
+    tell(mut s, .Heard(known(true, [muster.wire.Login { sent: true, ..waiting(6) }])))
+    assert s.wish is .Nothing
+    tell(mut s, .Door(.Show("claude")))
+    assert s.wish == .Open { link: "https://claude.ai/oauth/authorize?state=6", copy: "" }
+}
+
+test "a code to type is shown first, and copied when the page is opened" {
+    let s: muster.app.State = inbox([])
+    tell(mut s, .Go(.Agents))
+    tell(mut s, .Heard(known(true, [login("codex", "out")])))
+    tell(mut s, .Door(.Begin("codex")))
+    let d: muster.wire.Login = muster.wire.Login { stage: "waiting", who: "Ana Ortiz", attempt: 6, link: "https://auth.openai.com/codex/device", code: "ABCD-12345", ..login("codex", "out") }
+    tell(mut s, .Heard(known(true, [d])))
+    assert s.wish is .Nothing && s.asking() == ""
+    tell(mut s, .Door(.Show("codex")))
+    assert s.wish == .Open { link: "https://auth.openai.com/codex/device", copy: "ABCD-12345" }
+}
+
+test "nothing but a web page is opened, whatever the server says" {
+    assert muster.app.is_page("https://claude.ai/oauth?a=b")
+    for bad in ["", "http://claude.ai/", "file:///etc/passwd", "javascript:alert(1)", "https://", "https://a.b/ c", "https://a.b/\nx", "https://a.b/\"x", "HTTPS://a.example/"] { assert !muster.app.is_page(bad) }
+    let s: muster.app.State = inbox([])
+    tell(mut s, .Go(.Agents))
+    tell(mut s, .Heard(known(true, [muster.wire.Login { link: "file:///Applications/Calculator.app", ..waiting(6) }])))
+    tell(mut s, .Door(.Show("claude")))
+    assert s.wish is .Nothing && s.notice.len() > 0
+}
+
+test "a pasted code goes to the attempt on screen, and never to a later one" {
+    let s: muster.app.State = inbox([])
+    tell(mut s, .Go(.Agents))
+    tell(mut s, .Heard(known(true, [waiting(6)])))
+    s.jobs.clear()
+    tell(mut s, .Door(.HandIn("claude")))
+    assert door_moves(mut s).len() == 0
+    tell(mut s, .Fill(.LoginCode, " the-code \n"))
+    tell(mut s, .Door(.HandIn("claude")))
+    assert door_moves(mut s) == [muster.app.DoorMove.HandIn { attempt: 6, code: "the-code" }]
+    assert s.doors.code == ""
+    tell(mut s, .Fill(.LoginCode, "old"))
+    tell(mut s, .Heard(known(true, [waiting(7)])))
+    assert s.doors.code == ""
+    // With two programs waiting, only the later one can take a code.
+    tell(mut s, .Heard(known(true, [waiting(7), muster.wire.Login { agent: "antigravity", ..waiting(8) }])))
+    assert s.asking() == "antigravity"
+    tell(mut s, .Fill(.LoginCode, "new"))
+    tell(mut s, .Door(.HandIn("claude")))
+    assert door_moves(mut s).len() == 0
+    tell(mut s, .Door(.Cancel("claude")))
+    assert door_moves(mut s) == [muster.app.DoorMove.Cancel { attempt: 7 }]
+}
+
+test "signing out asks first" {
+    let s: muster.app.State = inbox([])
+    tell(mut s, .Go(.Agents))
+    tell(mut s, .Heard(known(true, [login("claude", "in")])))
+    s.jobs.clear()
+    tell(mut s, .Door(.Doubt("claude")))
+    assert s.doors.leaving == "claude" && door_moves(mut s).len() == 0
+    tell(mut s, .Door(.Doubt("")))
+    assert s.doors.leaving == ""
+    tell(mut s, .Door(.Doubt("claude")))
+    tell(mut s, .Door(.End("claude")))
+    assert s.doors.leaving == "" && door_moves(mut s) == [muster.app.DoorMove.End]
+}
+
+test "a thread that stopped for want of a login offers it, until something else happens in it" {
+    let s: muster.app.State = stopped_thread()
+    assert s.stuck() == .Some(muster.app.Stuck { entry: 9, agent: "claude" })
+    assert s.jobs.any({ j => j is .Doors { watch: true } })
+    tell(mut s, .Heard(known(true, [waiting(6)])))
+    // What is typed into the box for the code is not a shortcut.
+    assert s.asking() == "claude" && !s.keys_are_free()
+    s.jobs.clear()
+    tell(mut s, .Mark(3, "retry"))
+    let d: muster.wire.Desk = desk([card(3, "queued", false)])
+    tell(mut s, .Heard(.Fresh { desk: d }))
+    assert s.stuck() is .None && s.asking() == ""
+    assert s.jobs.any({ j => j is .Doors { watch: false } })
+}
+
+test "an ordinary failure offers no sign-in" {
+    let s: muster.app.State = stopped_thread()
+    let .Some(t) = s.thread else { assert false; return }
+    t.entries[0].detail = ""
+    s.thread = .Some(t)
+    assert s.stuck() is .None
+}
+
+test "logins, codes and links are gone once the member signs out" {
+    let s: muster.app.State = inbox([])
+    tell(mut s, .Go(.Agents))
+    tell(mut s, .Heard(known(true, [waiting(6)])))
+    tell(mut s, .Fill(.LoginCode, "secret"))
+    tell(mut s, .SignOut)
+    assert s.doors.known is .None && s.doors.code == ""
+}
+
+test "what a login says is short and never empty" {
+    for state in ["in", "out", "missing", "unused", "unknown", "", "something newer"] { assert muster.app.login_line(login("claude", state)).len() > 0 }
+    assert muster.app.login_line(muster.wire.Login { kind: "Claude Max", ..login("claude", "in") }) == "Signed in with Claude Max"
+    assert !muster.app.has_login(login("codex", "missing")) && muster.app.has_login(login("codex", "unknown"))
+    assert muster.app.login_trouble(muster.wire.Login { stage: "failed", ..login("codex", "out") }).len() > 0
+    assert muster.app.login_trouble(muster.wire.Login { stage: "cancelled", ..login("codex", "out") }) == ""
+}
+
+// ---- the network thread ----
+
+/// A server that answers the beat, and either knows about logins or is from before them.
+layer PlayedServer(old: bool, asked: std.sync.Mutex<Vec<str>>): http.App {
+    fn routes(mut _b: http.RouterBuilder) {}
+    fn handle(mut req: http.Request) -> http.Response {
+        let path: str = std.bytes.to_str(req.path()) ?? ""
+        asked.with({ mut list => list.push(path.clone()) })
+        if path.ends_with("/beat") { return http.Response.json(200, muster.wire.Beat { beat: 1 }) }
+        if path.ends_with("/desk") { return http.Response.json(200, desk([])) }
+        if old { return http.Response.status(404) }
+        if path == "/v1/logins" { return http.Response.json(200, muster.wire.Logins { logins: [login("claude", "out")], may: true, keeper: "Ana Ortiz" }) }
+        if path == "/v1/logins/claude/begin" { return http.Response.no_content() }
+        http.Response.problem_json(403, http.ProblemDetails { status: .Some(403), detail: "Only Ana Ortiz can do that." })
+    }
+}
+
+fn about_doors(news: [muster.app.News]) -> Vec<Option<muster.wire.Logins>> {
+    let out: Vec<Option<muster.wire.Logins>> = []
+    for n in news { if n is .Doors { logins } { out.push(logins.clone()) } }
+    out
+}
+
+fn watch_story(asked: std.sync.Mutex<Vec<str>>) needs { http.Call } {
+    let l: muster.app.Line = muster.app.Line.new("http://muster.example")
+    let _ = muster.app.resume(mut l, .Some(("http://muster.example", "t")), "")
+    let _ = muster.app.refresh(mut l, false)
+    assert !heard_of_logins(asked)
+    let first: Vec<Option<muster.wire.Logins>> = about_doors(muster.app.handle(mut l, .Doors { watch: true }))
+    assert first.len() == 1 && first[0] is .Some(k) && k.may && k.logins.len() == 1
+    assert about_doors(muster.app.refresh(mut l, false)).len() == 0
+    assert !muster.app.handle(mut l, .Do { deed: .Door { agent: "claude", what: .Begin } }).any({ n => n is .Refused { .. } })
+    assert muster.app.handle(mut l, .Do { deed: .Door { agent: "claude", what: .End } }).any({ n => n is .Refused { why: "Only Ana Ortiz can do that.", .. } })
+    let _ = muster.app.handle(mut l, .Doors { watch: false })
+    asked.with({ mut list => list.clear() })
+    let _ = muster.app.refresh(mut l, false)
+    assert !heard_of_logins(asked)
+}
+
+fn heard_of_logins(asked: std.sync.Mutex<Vec<str>>) -> bool { asked.with({ mut list => list.any({ p => p.contains("logins") }) }) }
+
+fn old_server_story() needs { http.Call } {
+    let l: muster.app.Line = muster.app.Line.new("http://muster.example")
+    let _ = muster.app.resume(mut l, .Some(("http://muster.example", "t")), "")
+    let said: Vec<Option<muster.wire.Logins>> = about_doors(muster.app.handle(mut l, .Doors { watch: true }))
+    assert said.len() == 1 && said[0] is .None && !l.offline
+    let s: muster.app.State = inbox([])
+    tell(mut s, .Go(.Agents))
+    tell(mut s, .Heard(.Doors { logins: .None }))
+    assert s.doors.old && !s.may_sign_in()
+}
+
+fn played(old: bool, asked: std.sync.Mutex<Vec<str>>) {
+    provide { PlayedServer(old, asked), http.Call.Loopback } { if old { old_server_story() } else { watch_story(asked) } }
+}
+
+test "the network thread asks about logins while told to, and passes on only what changed" {
+    let asked: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move asked) }
+    played(false, asked)
+}
+
+test "a server from before this is told apart from one that cannot be reached" {
+    let asked: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move asked) }
+    played(true, asked)
+}

@@ -1,0 +1,726 @@
+/// Notifications: who hears of what, what is said, and how the server gets on with Apple. Apple is
+/// played by a server of our own that speaks HTTP/2 over TLS and checks what a real one would.
+namespace muster.tests
+
+const STAMP: str = "5b8e-stamp"
+const TOKEN: str = "a1b2c3d4e5f60718a1b2c3d4e5f60718a1b2c3d4e5f60718a1b2c3d4e5f60718"
+
+fn made_key(tag: u8) -> [u8; 32] {
+    let key: [u8; 32] = [0; 32]
+    key[0] = tag
+    key[31] = tag
+    key
+}
+
+fn apns(port: u16) -> muster.Apns {
+    muster.Apns { url: "https://127.0.0.1:$port", app: "com.example.muster", team: "TEAM123456", key_id: "KEY1234567", key: made_key(7), private_network: true, settle_ms: 0 }
+}
+
+/// A key file laid out the way Apple's are: they name the curve twice, which others do not.
+fn key_file(key: [u8; 32]) -> str fails { std.Malformed } {
+    let der: std.bytes.Bytes = std.bytes.Bytes.new()
+    der.push_bytes(std.enc.hex_decode_vec("308193020100301306072a8648ce3d020106082a8648ce3d030107047930770201010420")?)
+    der.push_bytes(key)
+    der.push_bytes(std.enc.hex_decode_vec("a00a06082a8648ce3d030107a144034200")?)
+    tls.p256_public(key, mut der)
+    let kind: str = "PRIVATE KEY"
+    "-----BEGIN $kind-----\n${std.enc.base64_str(der.view_of(), .Standard)}\n-----END $kind-----"
+}
+
+fn raw_signature(der: [u8]) -> Vec<u8> { muster.bare_signature(der) }
+
+/// Whether the token is one Apple would take: its claims, and a signature that belongs to the key.
+fn token_holds(token: str, key: [u8; 32], now_s: i64) -> bool {
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3 { return false }
+    try {
+        let head: str = std.bytes.to_str(std.enc.base64_decode_vec(parts[0], .UrlNoPad)?)?
+        let claims: str = std.bytes.to_str(std.enc.base64_decode_vec(parts[1], .UrlNoPad)?)?
+        if head != "{\"alg\":\"ES256\",\"kid\":\"KEY1234567\"}" { return false }
+        let c: std.json.Cursor = std.json.Cursor.new(claims)
+        let made: i64 = c.field("iat")?.as_i64()?
+        if c.field("iss")?.as_str()? != "TEAM123456" || made > now_s || now_s - made >= 3_600 { return false }
+        let sig: Vec<u8> = std.enc.base64_decode_vec(parts[2], .UrlNoPad)?
+        if sig.len() != 64 { return false }
+        // Back into the form that `tls` checks.
+        let der: std.bytes.Bytes = std.bytes.Bytes.new()
+        for half in 0..2 {
+            let from: u64 = half * 32
+            while from < half * 32 + 31 && sig[from] == 0 { from += 1 }
+            let front: bool = sig[from] >= 0x80
+            der.push_byte(2)
+            der.push_byte((half * 32 + 32 - from + (if front { 1u64 } else { 0u64 })).to_u8())
+            if front { der.push_byte(0) }
+            for i in from..half * 32 + 32 { der.push_byte(sig[i]) }
+        }
+        let all: std.bytes.Bytes = std.bytes.Bytes.new()
+        all.push_byte(0x30)
+        all.push_byte(der.len().to_u8())
+        all.push_bytes(der.view_of())
+        let point: std.bytes.Bytes = std.bytes.Bytes.new()
+        tls.p256_public(key, mut point)
+        tls.ecdsa_verify(.P256, point.view_of(), std.crypto.sha256("${parts[0]}.${parts[1]}"), all.view_of())?
+        true
+    } catch { _ => false }
+}
+
+// ---- a stand-in for Apple ----
+
+/// Everything in `got`.
+fn all_of(got: std.sync.Channel<Got>) -> Vec<Got> {
+    let out: Vec<Got> = []
+    let _ = got.drain(mut out)
+    out
+}
+
+/// One request as the stand-in got it.
+struct Got { path: str, head: str, payload: str, line: i64 }
+
+fn Got.header(g: Got, name: str) -> str {
+    for l in g.head.lines() { if l.starts_with("$name: ") { return l[name.len() + 2..].clone() } }
+    ""
+}
+
+fn made_serial(tag: u8) -> [u8; 16] {
+    let serial: [u8; 16] = [0; 16]
+    serial[0] = 0x80
+    serial[15] = tag
+    serial
+}
+
+fn made_validity() -> tls.CertValidity {
+    tls.CertValidity { not_before: std.time.Timestamp { ns: 1_600_000_000_000_000_000 }, not_after: std.time.Timestamp { ns: 2_000_000_000_000_000_000 } }
+}
+
+fn made_root() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "Muster test root", key: made_key(1), serial: made_serial(0), validity: made_validity() })?
+}
+
+fn trusted() -> tls.TrustStore {
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    try { roots.insert_der(made_root()?.view_of())? } catch { _ => {} }
+    roots
+}
+
+fn made_server() -> tls.TlsServer fails { tls.CertWriteError, tls.ServerConfigError } {
+    let root: Vec<u8> = made_root()?
+    let leaf: Vec<u8> = tls.cert_leaf_p256("127.0.0.1", made_validity(), root.view_of(), made_key(1), made_key(2), made_serial(1))?
+    let chain = tls.cert_pem(leaf.view_of())
+    chain.push_bytes(tls.cert_pem(root.view_of()).view_of())
+    let key: Vec<u8> = tls.p256_pkcs8_pem(made_key(2))?
+    let identity: tls.ServerIdentity = tls.ServerIdentity.from_pem(chain.view_of(), key.view_of(), ["localhost"])?
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["h2"] })?
+}
+
+/// Answers every request with the next of `answers`, a status and a reason, until `over` is closed.
+/// Status 0 hangs up without a word. After the last answer it is always 200. It says through `port` where
+/// it listens.
+fn play_apple(port: std.sync.Channel<u16>, over: std.sync.Channel<bool>, got: std.sync.Channel<Got>, move answers: Vec<(u16, str)>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let next: u64 = 0
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 }) catch { _ => { port.close(); return } }
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let _ = port.send(std.sys.Net.local_port(listener) ?? 0)
+    let number: i64 = -1
+    loop {
+        let fd: std.os.Fd = std.sys.Net.accept_nonblocking(listener) catch { _ => {
+            if over.is_closed() { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        } }
+        number += 1
+        let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 15_000)
+        let server: tls.TlsServer = made_server() catch { _ => { std.sys.Net.close(move fd) ?? (); break } }
+        let spoken: Result<http.Negotiated, http.FetchError> = try http.accept_tls(move fd, server, http.H2Config {}, deadline)
+        server.close()
+        match spoken {
+            .Err(_) => {},
+            .Ok(.Http1 { peer }) => http.H1Server.close(move peer),
+            .Ok(.Http2 { peer }) => {
+                try {
+                    loop {
+                        let .Some(event) = peer.next(deadline)? else { break }
+                        let .Message { stream, message } = event else { continue }
+                        let head: str = ""
+                        let path: str = ""
+                        for f in message.headers {
+                            let name: str = std.bytes.to_str(f.name.view_of()) ?? ""
+                            let value: str = std.bytes.to_str(f.value.view_of()) ?? ""
+                            if name == ":path" { path = value.clone() }
+                            head.push("$name: $value\n")
+                        }
+                        let _ = got.send(Got { path, head, payload: std.bytes.to_str(message.body.view_of()) ?? "", line: number })
+                        let (status, why): (u16, str) = if next < answers.len() { answers[next].clone() } else { (200, "") }
+                        next += 1
+                        if status == 0 { break }
+                        peer.respond(stream, http.H2Message.response(status, if why.len() > 0 { "{\"reason\":\"$why\"}" } else { "" }))?
+                        peer.flush(deadline)?
+                    }
+                } catch { _ => {} }
+                http.H2Socket.close(move peer)
+            },
+        }
+    }
+}
+
+// ---- a phone and something to tell it ----
+
+/// Signs `handle` in, on a phone. Returns the session.
+fn phone_of(handle: str, token: str, dev: bool = false) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, muster.Refused, std.os.Errno } {
+    let .Some(session) = muster.sign_in(muster.rekey_member(handle)?)? else { fail .Missing }
+    let .Some(who) = muster.session_member(session)? else { fail .Missing }
+    muster.add_device(session, who.id, token, STAMP, dev)?
+    // The desk that follows is what makes the phone rely on the server.
+    let _ = muster.greet_device(session, true, muster.log_ends()?)?
+    session
+}
+
+fn report(thread: i64, kind: str, body: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"UPDATE threads SET status = 'resting' WHERE id = $thread")?
+        let _ = muster.record_loud(tx, muster.Note { thread, kind: kind.clone(), body: body.clone() })?
+    })?
+}
+
+/// Puts a question in front of people, as [[muster.Shift]] does.
+fn ask_leave(thread: i64, title: str, detail: str, choices: str = "", tool: str = "permission") -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let turn: i64 = tx.scalar<i64>(sql"SELECT max(id) FROM turns WHERE thread_id = $thread")?
+        let n: i64 = tx.scalar<i64>(sql"SELECT count(*) FROM calls")?
+        let call: i64 = tx.scalar<i64>(sql"INSERT INTO calls(turn_id, thread_id, call_key, tool, input, state) VALUES($turn, $thread, ${"k$n"}, $tool, '{}', 'held') RETURNING id")?
+        let id: i64 = tx.scalar<i64>(sql"INSERT INTO approvals(call_id, thread_id, title, detail, choices) VALUES($call, $thread, $title, $detail, $choices) RETURNING id")?
+        let _ = tx.exec(sql"UPDATE threads SET status = 'waiting' WHERE id = $thread")?
+        let _ = muster.record_loud(tx, muster.Note { thread, kind: "request", body: title.clone(), detail: detail.clone() })?
+        id
+    })?
+}
+
+/// What would leave now, on a fresh look.
+fn due(a: muster.Apns) -> Vec<muster.Letter> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let m: muster.Mood = muster.Mood {}
+    muster.letters_due(a, mut m)?
+}
+
+fn links(list: [muster.Letter]) -> str { std.text.join([l.link.clone() for l in list], " ") }
+
+test "a key from Apple is read, and its tokens are good for half an hour, also after a restart" {
+    let key: [u8; 32] = muster.push_key(key_file(made_key(7))?)?
+    assert key == made_key(7)
+    let a: muster.Apns = apns(1)
+    let now: i64 = 1_766_000_000 - 1_766_000_000 % 1_800
+    assert token_holds(a.token(now), key, now) && token_holds(a.token(now + 1_799), key, now + 1_799)
+    assert a.token(now) == a.token(now + 1_799) && a.token(now) != a.token(now + 1_800)
+    assert !token_holds(a.token(now), made_key(8), now)
+    for bad in ["", "hello", "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----"] {
+        let read: Option<[u8; 32]> = try { .Some(muster.push_key(bad)?) } catch { muster.Refused.Invalid { why } => { assert why.contains("MUSTER_APNS_KEY"); .None }, _ => .None }
+        assert read is .None
+    }
+}
+
+test "both halves of a signature are 32 bytes, whatever their numbers look like" {
+    let der: Vec<u8> = [0x30, 0x25, 0x02, 0x01, 0x05, 0x02, 0x20]
+    for i in 0..32 { der.push(i.to_u8()) }
+    let raw: Vec<u8> = raw_signature(der)
+    assert raw.len() == 64 && raw[30] == 0 && raw[31] == 5 && raw[32] == 0 && raw[63] == 31
+}
+
+test "what each of Apple's answers means" {
+    assert muster.judge(200, "") == .Taken
+    for why in ["BadDeviceToken", "DeviceTokenNotForTopic"] { assert muster.judge(400, "{\"reason\":\"$why\"}") == .Gone { why: why.clone() } }
+    assert muster.judge(410, "{\"reason\":\"Unregistered\",\"timestamp\":1766000000000}") == .Gone { why: "Unregistered" }
+    assert muster.judge(429, "{\"reason\":\"TooManyRequests\"}") == .Later
+    for (status, why) in [(403i64, "ExpiredProviderToken"), (403, "InvalidProviderToken"), (429, "TooManyProviderTokenUpdates"), (400, "TopicDisallowed"), (500, "InternalServerError"), (503, "Shutdown")] { assert muster.judge(status, "{\"reason\":\"$why\"}") == .Down { why: why.clone() } }
+    assert muster.judge(413, "{\"reason\":\"PayloadTooLarge\"}") == .Dropped { why: "PayloadTooLarge" }
+    assert muster.judge(502, "<html>") == .Down { why: "status 502" }
+}
+
+test "the same people hear of the same things as in the app, once" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let a: muster.Apns = apns(1)
+        let before: i64 = opened(c, "Old news", false)?
+        report(before, "finish", "Done long ago.")?
+        let _ = phone_of("ana", TOKEN)?
+        let _ = phone_of("ben", "b0b0")?
+        // What was there when the phone came is not news.
+        assert due(a)?.len() == 0
+        let t: i64 = opened(c, "Slow checkout", false)?
+        assert due(a)?.len() == 0
+        report(t, "finish", "## Result\n\nThe **query** was missing an index, see [the plan](https://x.y/z).")?
+        // Ben does not follow it, so only Ana's phone hears of it.
+        let l: Vec<muster.Letter> = due(a)?
+        assert l.len() == 1 && l[0].token == TOKEN && l[0].link == "thread-$t" && l[0].badge == 2
+        assert l[0].payload == "{\"aps\":{\"alert\":{\"title\":\"Slow checkout\",\"body\":\"Result\"},\"badge\":2,\"sound\":\"default\",\"thread-id\":\"thread-$t\"},\"link\":\"thread-$t\",\"stamp\":\"$STAMP\"}"
+        // Whoever has it open reads it before it settles.
+        let slow: muster.Apns = apns(1)
+        slow.settle_ms = 60_000
+        assert due(slow)?.len() == 0
+        muster.mark_read(c.ana, t)?
+        assert due(a)?.len() == 0
+        // Marking it unread is for oneself.
+        muster.mark_unread(c.ana, t)?
+        assert due(a)?.len() == 0
+        report(t, "finish", "It is live.")?
+        assert due(a)?[0].payload.contains("\"body\":\"It is live.\"")
+        // Snoozed, it waits, and is told once it is back.
+        muster.snooze(c.ana, t, 30)?
+        assert due(a)?.len() == 0
+        let at: i64 = muster.now_ms()
+        let _ = sql"UPDATE participants SET snooze_until_ms = $at + 1 WHERE thread_id = $t".exec()?
+        std.sys.Clock.sleep(std.time.millis(5))
+        assert links(due(a)?) == "thread-$t"
+        // An agent that is at work has nothing to say yet.
+        muster.say(c.ana, t, "And the other page?", true)?
+        assert due(a)?.len() == 0
+    }
+}
+
+test "a private thread is only for its owner, and Apple does not learn what it says" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let _ = phone_of("ana", TOKEN)?
+        let _ = phone_of("ben", "b0b0")?
+        let t: i64 = opened(c, "Salary review", true)?
+        let _ = ask_leave(t, "Run a command", "cat salaries.csv")?
+        // Someone who followed it once and may not see it any more.
+        let _ = sql"INSERT INTO participants(thread_id, member_id) VALUES($t, ${c.ben})".exec()?
+        let l: Vec<muster.Letter> = due(apns(1))?
+        assert l.len() == 1 && l[0].token == TOKEN
+        assert l[0].payload.contains("\"title\":\"Muster\",\"body\":\"Something needs you\"")
+        assert !l[0].payload.contains("alar") && !l[0].payload.contains("approval") && !l[0].payload.contains("category")
+        // With text turned off, nothing is quoted from any thread.
+        let open: i64 = opened(c, "Zebra crossing", false)?
+        report(open, "finish", "The zebra is painted.")?
+        let quiet: muster.Apns = apns(1)
+        quiet.words = false
+        for x in due(quiet)? { assert x.payload.contains("Something needs you") && !x.payload.contains("ebra") }
+        assert due(quiet)?.len() == 2
+    }
+}
+
+test "a question can be answered on the notification only when all of it fits" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let _ = phone_of("ana", TOKEN)?
+        let long: str = "npm test -- ${"--grep checkout ".replace(" ", " --bail ")}"
+        for _ in 0..4 { long.push(" --reporter dot --retries 2") }
+        let cases: Vec<(str, str, str, str, bool)> = [
+            ("Run a command", "npm test", "", "permission", true),
+            ("Run a command outside its sandbox", "npm test\n\nNeeds the network", "", "permission", true),
+            ("Run a command", long, "", "permission", false),
+            ("Run a command", "a\nb\nc\nd", "", "permission", false),
+            ("Run a command", "echo \u{202e}txt.exe", "", "permission", false),
+            ("Run a command", "Run a command", "", "permission", false),
+            // Its detail is the agent's reason, not what it would get.
+            ("Reach more than its folder", "To read the logs", "", "permission", false),
+            ("Which one?", "Pick", "[\"A\",\"B\"]", "permission", false),
+            ("Send to Slack", "Hello", "", "use_connector", false),
+        ]
+        for (title, detail, choices, tool, fits) in cases {
+            let t: i64 = opened(c, "Checkout", false)?
+            let id: i64 = ask_leave(t, title, detail, choices, tool)?
+            let .Some(l) = due(apns(1))?.find({ x => x.link == "thread-$t" }) else { assert false; return }
+            assert l.payload.contains("\"category\":\"permission\"") == fits
+            assert l.payload.contains(",\"approval\":$id}") == fits
+            if fits { assert l.payload.contains(std.json.encode("$title:\n$detail")) }
+        }
+        // Two questions at once are for the thread.
+        let t: i64 = opened(c, "Both", false)?
+        let _ = ask_leave(t, "Run a command", "ls")?
+        let _ = ask_leave(t, "Run a command", "rm -rf build")?
+        let .Some(l) = due(apns(1))?.find({ x => x.link == "thread-$t" }) else { assert false; return }
+        assert !l.payload.contains("approval")
+    }
+}
+
+test "topics on the board are told to those who follow them, and not to whoever wrote" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let _ = phone_of("ana", TOKEN)?
+        let _ = phone_of("ben", "b0b0")?
+        let id: i64 = muster.post_topic(muster.Voice { member: c.ana }, muster.NewTopic { channel: "web", body: "Who knows the footer?", project: c.project })?
+        assert due(apns(1))?.len() == 0
+        let _ = muster.reply_topic(muster.Voice { member: c.ben }, id, "I **do**.")?
+        let l: Vec<muster.Letter> = due(apns(1))?
+        assert l.len() == 1 && l[0].token == TOKEN && l[0].link == "topic-$id"
+        assert l[0].payload.contains("\"title\":\"#web\",\"body\":\"I do.\"")
+        muster.mark_topic(c.ana, id, "read")?
+        assert due(apns(1))?.len() == 0
+        muster.mark_topic(c.ana, id, "unread")?
+        assert due(apns(1))?.len() == 0
+        // A task given to someone is for them.
+        let task: i64 = muster.add_tasks(muster.Voice { member: c.ana }, "web", [muster.NewTask { body: "Fix the footer", whose: "ben" }], c.project)?[0]
+        let given: Vec<muster.Letter> = due(apns(1))?
+        assert given.len() == 1 && given[0].token == "b0b0" && given[0].link == "topic-$task"
+    }
+}
+
+test "a phone belongs to its session: signing out, a new key and an ended session all remove it" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let count = "SELECT count(*) FROM devices"
+        let one: str = phone_of("ana", TOKEN)?
+        muster.sign_out(one)?
+        assert sql.scalar<i64>(count, [])? == 0
+        let _ = phone_of("ana", TOKEN)?
+        let _ = muster.rekey_member("ana")?
+        assert sql.scalar<i64>(count, [])? == 0
+        let two: str = phone_of("ana", TOKEN)?
+        let t: i64 = opened(c, "Late", false)?
+        report(t, "finish", "Done.")?
+        assert due(apns(1))?.len() == 1
+        let _ = sql"UPDATE sessions SET expires_ms = 1".exec()?
+        assert due(apns(1))?.len() == 0
+        assert muster.greet_device(two, true, muster.log_ends()?)?.0 == "wanted"
+        // The next person on the same phone takes its token over.
+        let _ = phone_of("ben", TOKEN)?
+        assert sql.scalar<i64>("SELECT member_id FROM devices", [])? == c.ben && sql.scalar<i64>(count, [])? == 1
+        for bad in ["", "../3", "a b"] {
+            let took: Option<()> = try { .Some(muster.add_device(two, c.ana, bad, STAMP, false)?) } catch { muster.Refused.Invalid { .. } => .None, _ => ? }
+            assert took is .None
+        }
+    }
+}
+
+test "a notification arrives over HTTP/2 and TLS the way Apple wants it, and only once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, http.LiteralLookup } {
+        let c: Crew = crew()?
+        let _ = phone_of("ana", TOKEN)?
+        let t: i64 = opened(c, "Checkout", false)?
+        let id: i64 = ask_leave(t, "Run a command", "npm test")?
+        let port: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release(move port)
+        let over: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move over)
+        let line: std.sync.Channel<Got> = std.sync.Channel.unbounded<Got>()
+        defer std.sync.Channel.release(move line)
+        scope {
+            let apple: std.tasks.Task<(), std.tasks.NoError> = fork { play_apple(port, over, line, []) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move apple) }
+            defer { over.close() }
+            let a: muster.Apns = apns(port.recv()?)
+            let m: muster.Mood = muster.Mood {}
+            muster.push_news(a, trusted(), mut m, 0)?
+            muster.push_news(a, trusted(), mut m, 0)?
+            // A server that starts again has forgotten everything but what is on disk.
+            let fresh: muster.Mood = muster.Mood {}
+            muster.push_news(a, trusted(), mut fresh, 0)?
+        }
+        let got: Vec<Got> = all_of(line)
+        assert got.len() == 1
+        let g: Got = got[0]
+        assert g.header(":method") == "POST" && g.path == "/3/device/$TOKEN" && g.header(":scheme") == "https"
+        assert g.header("apns-topic") == "com.example.muster" && g.header("apns-push-type") == "alert" && g.header("apns-priority") == "10"
+        assert g.header("apns-collapse-id") == "thread-$t"
+        let now_s: i64 = muster.now_ms() / 1_000
+        let until: i64 = std.text.parse_i64(g.header("apns-expiration"))?
+        assert until > now_s + 80_000 && until <= now_s + 86_400
+        assert g.header("authorization").starts_with("bearer ") && token_holds(g.header("authorization")[7..].clone(), made_key(7), now_s)
+        assert g.payload.len() <= 4_096
+        let p: std.json.Cursor = std.json.Cursor.new(g.payload)
+        assert p.field("aps")?.field("alert")?.field("body")?.as_str()? == "Run a command:\nnpm test"
+        assert p.field("aps")?.field("badge")?.as_i64()? == 1 && p.field("approval")?.as_i64()? == id && p.field("stamp")?.as_str()? == STAMP
+    }
+}
+
+test "news about several threads goes over one line, and newer news replaces older" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, http.LiteralLookup } {
+        let c: Crew = crew()?
+        let _ = phone_of("ana", TOKEN)?
+        let t: i64 = opened(c, "One", false)?
+        let u: i64 = opened(c, "Two", false)?
+        report(t, "finish", "First.")?
+        report(u, "trouble", "Second.")?
+        let port: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release(move port)
+        let over: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move over)
+        let line: std.sync.Channel<Got> = std.sync.Channel.unbounded<Got>()
+        defer std.sync.Channel.release(move line)
+        scope {
+            let apple: std.tasks.Task<(), std.tasks.NoError> = fork { play_apple(port, over, line, []) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move apple) }
+            defer { over.close() }
+            let a: muster.Apns = apns(port.recv()?)
+            let m: muster.Mood = muster.Mood {}
+            muster.push_news(a, trusted(), mut m, 0)?
+            report(t, "finish", "Third.")?
+            muster.push_news(a, trusted(), mut m, 0)?
+        }
+        let got: Vec<Got> = all_of(line)
+        assert got.len() == 3 && got[0].line == 0 && got[1].line == 0 && got[2].line == 1
+        assert got[0].header("apns-collapse-id") == "thread-$t" && got[1].header("apns-collapse-id") == "thread-$u"
+        assert got[2].header("apns-collapse-id") == "thread-$t" && got[2].payload.contains("Third.") && got[2].payload.contains("\"badge\":2")
+    }
+}
+
+test "a token that Apple no longer knows is forgotten, and nothing secret is logged" {
+    for why in [(410u16, "Unregistered"), (400, "BadDeviceToken")] {
+        provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, http.LiteralLookup } {
+            provide { std.sys.Stdio.Capture } {
+                let c: Crew = crew()?
+                let session: str = phone_of("ana", TOKEN)?
+                let t: i64 = opened(c, "Gone", false)?
+                report(t, "finish", "Zebra.")?
+                let port: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1)
+                defer std.sync.Channel.release(move port)
+                let over: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+                defer std.sync.Channel.release(move over)
+                let line: std.sync.Channel<Got> = std.sync.Channel.unbounded<Got>()
+                defer std.sync.Channel.release(move line)
+                scope {
+                    let apple: std.tasks.Task<(), std.tasks.NoError> = fork { play_apple(port, over, line, [why.clone()]) }
+                    defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move apple) }
+                    defer { over.close() }
+                    let a: muster.Apns = apns(port.recv()?)
+                    let m: muster.Mood = muster.Mood {}
+                    muster.push_news(a, trusted(), mut m, 0)?
+                    muster.push_news(a, trusted(), mut m, 0)?
+                }
+                let got: Vec<Got> = all_of(line)
+                assert got.len() == 1 && sql.scalar<i64>("SELECT count(*) FROM devices", [])? == 0
+                assert muster.greet_device(session, true, muster.log_ends()?)?.0 == "wanted"
+                let log: str = std.sys.Stdio.Capture.stderr_text()?
+                assert log.contains(why.1) && !log.contains(TOKEN) && !log.contains("bearer") && !log.contains("Zebra")
+            }
+        }
+    }
+}
+
+test "when Apple says no or nothing, it is tried again later, and the log says so once" {
+    for bad in [(403u16, "InvalidProviderToken"), (503, "ServiceUnavailable"), (0, "")] {
+        provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, http.LiteralLookup } {
+            provide { std.sys.Stdio.Capture } {
+                let c: Crew = crew()?
+                let _ = phone_of("ana", TOKEN)?
+                let t: i64 = opened(c, "Try", false)?
+                report(t, "finish", "Done.")?
+                let u: i64 = opened(c, "Next", false)?
+                report(u, "finish", "Done too.")?
+                let port: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1)
+                defer std.sync.Channel.release(move port)
+                let over: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+                defer std.sync.Channel.release(move over)
+                let line: std.sync.Channel<Got> = std.sync.Channel.unbounded<Got>()
+                defer std.sync.Channel.release(move line)
+                scope {
+                    let apple: std.tasks.Task<(), std.tasks.NoError> = fork { play_apple(port, over, line, [bad.clone(), bad.clone()]) }
+                    defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move apple) }
+                    defer { over.close() }
+                    let a: muster.Apns = apns(port.recv()?)
+                    let m: muster.Mood = muster.Mood {}
+                    muster.push_news(a, trusted(), mut m, 0)?
+                    assert m.tries == 1 && m.wait_ms > muster.now_ms() + 3_000
+                    // Not yet.
+                    muster.push_news(a, trusted(), mut m, 0)?
+                    m.wait_ms = 0
+                    muster.push_news(a, trusted(), mut m, 0)?
+                    assert m.tries == 2 && m.wait_ms > muster.now_ms() + 8_000
+                    m.wait_ms = 0
+                    muster.push_news(a, trusted(), mut m, 0)?
+                    assert m.tries == 0
+                }
+                let got: Vec<Got> = all_of(line)
+                assert std.text.join([g.header("apns-collapse-id") for g in got], " ") == "thread-$t thread-$t thread-$t thread-$u"
+                let log: str = std.sys.Stdio.Capture.stderr_text()?
+                let said: str = if bad.0 == 403 { "because of this server's settings" } else { "not getting through" }
+                assert log.split(said).len() == 2 && log.contains("get through again") && log.contains("MUSTER_APNS_KEY_ID") == (bad.0 == 403)
+                assert !log.contains(TOKEN) && !log.contains("bearer") && sql.scalar<i64>("SELECT count(*) FROM devices", [])? == 1
+                assert due(apns(1))?.len() == 0
+            }
+        }
+    }
+}
+
+test "a phone that got too much waits by itself, and a letter Apple will not have is let go" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.PoolTasks, sql.sqlite.Memory, http.LiteralLookup } {
+        let c: Crew = crew()?
+        let _ = phone_of("ana", TOKEN)?
+        let _ = phone_of("ben", "b0b0")?
+        let t: i64 = opened(c, "Both", false)?
+        muster.say(c.ben, t, "Me too", false)?
+        report(t, "finish", "Done.")?
+        let port: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release(move port)
+        let over: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move over)
+        let line: std.sync.Channel<Got> = std.sync.Channel.unbounded<Got>()
+        defer std.sync.Channel.release(move line)
+        scope {
+            let apple: std.tasks.Task<(), std.tasks.NoError> = fork { play_apple(port, over, line, [(429, "TooManyRequests"), (413, "PayloadTooLarge")]) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move apple) }
+            defer { over.close() }
+            let a: muster.Apns = apns(port.recv()?)
+            let m: muster.Mood = muster.Mood {}
+            muster.push_news(a, trusted(), mut m, 0)?
+            muster.push_news(a, trusted(), mut m, 0)?
+        }
+        let got: Vec<Got> = all_of(line)
+        assert got.len() == 2
+        // Ana's still waits. Ben's does not come again.
+        let left: Vec<muster.Letter> = due(apns(1))?
+        assert left.len() == 1 && left[0].token == TOKEN
+    }
+}
+
+test "with nobody at the other end the phones look for themselves again, and hear nothing twice" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.PoolTasks, sql.sqlite.Memory, http.LiteralLookup } {
+        let c: Crew = crew()?
+        let session: str = phone_of("ana", TOKEN)?
+        let t: i64 = opened(c, "Told", false)?
+        report(t, "finish", "Done.")?
+        let port: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release(move port)
+        let over: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move over)
+        let line: std.sync.Channel<Got> = std.sync.Channel.unbounded<Got>()
+        defer std.sync.Channel.release(move line)
+        scope {
+            let apple: std.tasks.Task<(), std.tasks.NoError> = fork { play_apple(port, over, line, []) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move apple) }
+            defer { over.close() }
+            let a: muster.Apns = apns(port.recv()?)
+            let m: muster.Mood = muster.Mood {}
+            muster.push_news(a, trusted(), mut m, 0)?
+        }
+        assert all_of(line).len() == 1
+        assert muster.greet_device(session, true, muster.log_ends()?)? == ("on", [])
+        let u: i64 = opened(c, "Untold", false)?
+        report(u, "finish", "Done too.")?
+        let m: muster.Mood = muster.Mood {}
+        let started: i64 = muster.now_ms()
+        // Nothing listens on this port.
+        muster.push_news(apns(1), trusted(), mut m, 0)?
+        assert m.tries == 1 && muster.now_ms() - started < 5_000
+        assert muster.greet_device(session, true, muster.log_ends()?)?.0 == "on"
+        m.failing_ms -= 60_000
+        m.wait_ms = 0
+        muster.push_news(apns(1), trusted(), mut m, 0)?
+        let (push, known): (str, Vec<str>) = muster.greet_device(session, true, muster.log_ends()?)?
+        assert push == "" && known.len() == 1 && known[0] == "thread-$t"
+        // The phone has it now, so the server does not send it later.
+        assert due(apns(1))?.len() == 0
+        // Once something gets through, the phone relies on the server again.
+        report(u, "finish", "Even more.")?
+        let port2: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release(move port2)
+        let over2: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move over2)
+        let line2: std.sync.Channel<Got> = std.sync.Channel.unbounded<Got>()
+        defer std.sync.Channel.release(move line2)
+        scope {
+            let apple: std.tasks.Task<(), std.tasks.NoError> = fork { play_apple(port2, over2, line2, []) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move apple) }
+            defer { over2.close() }
+            let a: muster.Apns = apns(port2.recv()?)
+            let fresh: muster.Mood = muster.Mood {}
+            muster.push_news(a, trusted(), mut fresh, 0)?
+        }
+        let got: Vec<Got> = all_of(line2)
+        assert got.len() == 1 && got[0].payload.contains("Even more.")
+        assert muster.greet_device(session, true, muster.log_ends()?)?.0 == "on"
+    }
+}
+
+test "a server that nobody vouches for is not told anything" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.PoolTasks, sql.sqlite.Memory, http.LiteralLookup } {
+        let c: Crew = crew()?
+        let _ = phone_of("ana", TOKEN)?
+        let t: i64 = opened(c, "Secret", false)?
+        report(t, "finish", "Done.")?
+        let port: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release(move port)
+        let over: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move over)
+        let line: std.sync.Channel<Got> = std.sync.Channel.unbounded<Got>()
+        defer std.sync.Channel.release(move line)
+        scope {
+            let apple: std.tasks.Task<(), std.tasks.NoError> = fork { play_apple(port, over, line, []) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move apple) }
+            defer { over.close() }
+            let a: muster.Apns = apns(port.recv()?)
+            let m: muster.Mood = muster.Mood {}
+            muster.push_news(a, tls.TrustStore.new(), mut m, 0)?
+            assert m.tries == 1
+        }
+        let got: Vec<Got> = all_of(line)
+        assert got.len() == 0 && due(apns(1))?.len() == 1
+    }
+}
+
+test "the number on the icon follows what was read elsewhere" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let session: str = phone_of("ana", TOKEN)?
+        let t: i64 = opened(c, "Read on the Mac", false)?
+        report(t, "finish", "Done.")?
+        let _ = muster.greet_device(session, true, muster.log_ends()?)?
+        muster.mark_read(c.ana, t)?
+        let m: muster.Mood = muster.Mood {}
+        assert muster.letters_due(apns(1), mut m)?.len() == 0
+        m.paces[0].badge_ms -= 10_000
+        let l: Vec<muster.Letter> = muster.letters_due(apns(1), mut m)?
+        assert l.len() == 1 && l[0].link == "" && l[0].payload == "{\"aps\":{\"badge\":0}}"
+        // Opening the app settles it as well.
+        let _ = muster.greet_device(session, true, muster.log_ends()?)?
+        m.beat = -1
+        assert muster.letters_due(apns(1), mut m)?.len() == 0
+    }
+}
+
+test "the desk says whether notifications come from the server, to the phone they come to" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")], push: true }), muster.wire.Api.App, http.Call.Loopback } {
+        let c: Crew = crew()?
+        let ana: str = pass_for("ana")?
+        assert api().desk(ana, 0)?.push == "wanted"
+        api().add_device(ana, muster.wire.Device { token: TOKEN, stamp: STAMP, dev: true })?
+        assert sql.scalar<i64>("SELECT dev FROM devices", [])? == 1
+        // The first look afterwards is still the phone's own, so that nothing falls in between.
+        assert api().desk(ana, 0)?.push == "" && api().desk(ana, 0)?.push == "on"
+        // The same person's Mac is another session.
+        let .Some(mac) = muster.sign_in(muster.add_member("cat", "Cat")?)? else { assert false; return }
+        assert api().desk("Bearer $mac", 0)?.push == "wanted"
+        let odd: u16 = try { api().add_device(ana, muster.wire.Device { token: "../x", stamp: STAMP })?; 200 } catch { e => refusal(e).0 }
+        let nobody: u16 = try { api().add_device("Bearer x", muster.wire.Device { token: TOKEN, stamp: STAMP })?; 200 } catch { e => refusal(e).0 }
+        assert odd == 400 && nobody == 401
+        api().sign_out(ana)?
+        assert sql.scalar<i64>("SELECT count(*) FROM devices", [])? == 0
+        let _ = c
+    }
+}
+
+test "without a key nothing changes, and phones look for themselves" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.App, http.Call.Loopback } {
+        let _ = crew()?
+        let ana: str = pass_for("ana")?
+        assert api().desk(ana, 0)?.push == ""
+        let said: u16 = try { api().add_device(ana, muster.wire.Device { token: TOKEN, stamp: STAMP })?; 200 } catch { e => refusal(e).0 }
+        assert said == 400
+    }
+}
+
+test "an app from Xcode is reached at Apple's sandbox, others are not, and trouble at one is not the other's" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.tasks.PoolTasks, sql.sqlite.Memory, http.LiteralLookup } {
+        let c: Crew = crew()?
+        let store: str = phone_of("ana", TOKEN)?
+        let xcode: str = phone_of("ben", "b0b0", true)?
+        let t: i64 = opened(c, "Both", false)?
+        muster.say(c.ben, t, "Me too", false)?
+        report(t, "finish", "Done.")?
+        let live: muster.Apns = apns(1)
+        let dev: muster.Apns = apns(1)
+        dev.dev = true
+        assert [l.token.clone() for l in due(live)?] == [TOKEN.clone()] && [l.token.clone() for l in due(dev)?] == ["b0b0"]
+        let m: muster.Mood = muster.Mood {}
+        // Nothing listens on this port, and has not for a while.
+        muster.push_news(dev, trusted(), mut m, 0)?
+        m.failing_ms -= 60_000
+        m.wait_ms = 0
+        muster.push_news(dev, trusted(), mut m, 0)?
+        assert muster.greet_device(store, true, muster.log_ends()?)?.0 == "on" && muster.greet_device(xcode, true, muster.log_ends()?)?.0 == ""
+        // The same phone with an app from elsewhere.
+        let .Some(ben) = muster.session_member(xcode)? else { assert false; return }
+        muster.add_device(xcode, ben.id, "b1b1", STAMP, false)?
+        assert sql.scalar<i64>("SELECT count(*) FROM devices WHERE dev = 1", [])? == 0
+    }
+}

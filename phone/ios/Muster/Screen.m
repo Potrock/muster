@@ -1,5 +1,6 @@
 #import "Screen.h"
 #import "BloodApp.h"
+#import "Glass.h"
 #import "ui_abi.h"
 #import <QuartzCore/CAMetalLayer.h>
 
@@ -8,7 +9,7 @@ enum { Tick = 1, Resize, Move, Down, Up, Scroll };
 // What it answers.
 enum { WantsFrame = 1, WantsJobs = 2, WantsTend = 4, WantsClock = 8 };
 // The text fields, in the order Blood has them.
-enum { Composer, Address, Key, Find, Title, ProjectName, ChannelName, LabelText, WatchPrompt, FieldCount };
+enum { Composer, Address, Key, Find, Title, ProjectName, ChannelName, LabelText, WatchPrompt, LoginCode, FieldCount };
 
 static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
 
@@ -26,6 +27,9 @@ static __unsafe_unretained Screen *drawing;
 @property(nonatomic) BOOL retry;
 /// Whether a text field of iOS is on the page.
 @property(nonatomic, readonly) BOOL typing;
+/// Whether something iOS draws moves with the page, and whether a picture has to appear together with one of those.
+@property(nonatomic, readonly) BOOL shifting;
+@property(nonatomic, readonly) BOOL joined;
 /// The page has `count` things on it now, at least one of them new or changed.
 - (void)changed:(uint64_t)count;
 - (void)pressNode:(uint64_t)node;
@@ -44,13 +48,21 @@ static __unsafe_unretained Screen *drawing;
     NSTimer *_clock;
     CGSize _size;
     CGFloat _scale;
-    BOOL _sending, _back;
+    BOOL _sending;
+    Glass *_glass;
+    Above *_above;
+    // Whether glass moved with the last picture, so that the next one has to keep step with it.
+    BOOL _shifting;
+    // Whether only what scrolls or spins can be different in the next picture.
+    BOOL _steady;
+    // Where a finger that goes back starts, from the left, or -1.
+    CGFloat _back;
     uint32_t _wants;
     // Each field sits in a window of its own that cuts it off where the page is covered.
     UIView *_windows[FieldCount];
     UIView *_fields[FieldCount];
     BOOL _shown[FieldCount];
-    // The keyboard's edge, followed while it moves.
+    // The keyboard's edge, followed while it moves, as the hinge is.
     UIView *_edge;
     NSTimeInterval _followUntil;
     // What is on the page, for VoiceOver and Voice Control.
@@ -74,6 +86,10 @@ static __unsafe_unretained Screen *drawing;
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.multipleTouchEnabled = NO;
+    _glass = [Glass new];
+    _above = [Above new];
+    [self addSubview:_glass];
+    [self addSubview:_above];
     _edge = [UIView new];
     _edge.userInteractionEnabled = NO;
     _edge.translatesAutoresizingMaskIntoConstraints = NO;
@@ -86,6 +102,13 @@ static __unsafe_unretained Screen *drawing;
     ]];
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     [center addObserver:self selector:@selector(keyboardMoves:) name:UIKeyboardWillChangeFrameNotification object:nil];
+    for (NSNotificationName name in @[UIAccessibilityReduceTransparencyStatusDidChangeNotification, UIAccessibilityReduceMotionStatusDidChangeNotification, UIAccessibilityDarkerSystemColorsStatusDidChangeNotification])
+        [center addObserver:self selector:@selector(heed) name:name object:nil];
+    if (@available(iOS 27.1, *)) {
+        __weak Screen *weak = self;
+        [self addInteraction:[[UIHingeInteraction alloc] initWithUpdateHandler:^(UIHingeInteraction *hinge, UIHingeInteractionUpdate *update) { [weak follow:0.5]; }]];
+        [self registerForTraitChanges:UITraitCollection.systemTraitsAffectingVerticalBarEdge withTarget:self action:@selector(fitAndDraw)];
+    }
     [self registerForTraitChanges:@[UITraitUserInterfaceStyle.class, UITraitPreferredContentSizeCategory.class] withTarget:self action:@selector(fitAndDraw)];
     return self;
 }
@@ -128,6 +151,8 @@ static __unsafe_unretained Screen *drawing;
     [super layoutSubviews];
     [self fit];
     CGSize size = CGSizeMake(floor(self.bounds.size.width), floor(self.bounds.size.height));
+    // iOS says where the hinge and the clock are a moment after the size.
+    if (!CGSizeEqualToSize(size, _size)) [self follow:0.5];
     CGFloat scale = self.window.screen.scale;
     if (_asleep || !self.window || size.width < 1 || size.height < 1 || scale <= 0) return;
     if (!_metal) {
@@ -138,6 +163,8 @@ static __unsafe_unretained Screen *drawing;
     }
     _size = size;
     _scale = scale;
+    [UIView performWithoutAnimation:^{ self->_glass.frame = self->_above.frame = self.bounds; }];
+    [self glaze];
     [self send:Resize a:fixed(size.width) b:fixed(size.height)];
 }
 
@@ -151,20 +178,72 @@ static __unsafe_unretained Screen *drawing;
     [self refresh];
 }
 
-- (void)fit {
+- (BOOL)fit {
+    CGFloat w = floor(self.bounds.size.width), h = floor(self.bounds.size.height);
+    if (w < 1 || h < 1) return NO;
     CALayer *edge = _edge.layer.presentationLayer ?: _edge.layer;
-    CGFloat keyboard = self.bounds.size.height - CGRectGetMaxY(edge.frame);
     CGFloat scale = [UIFontMetrics.defaultMetrics scaledValueForValue:17 compatibleWithTraitCollection:self.traitCollection] / 17;
-    [Core.shared fitTop:self.safeAreaInsets.top bottom:self.safeAreaInsets.bottom keyboard:MAX(0, keyboard)
-                  scale:MIN(MAX(scale, 0.85), 1.6) dark:self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark];
+    UIEdgeInsets safe = self.safeAreaInsets;
+    Room room = {{fixed(w), fixed(h), fixed(safe.top), fixed(safe.bottom), fixed(safe.left), fixed(safe.right), fixed(MAX(0, h - CGRectGetMaxY(edge.frame)))},
+                 (uint32_t)lrint(MIN(MAX(scale, 0.85), 1.6) * 1000), self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark};
+    if (@available(iOS 27.1, *)) {
+        BOOL rail = self.traitCollection.verticalBarEdge == UIVerticalBarEdgeTrailing;
+        CGFloat clock = w, reach = 0;
+        for (UIViewReservedRegion *r in [self reservedRegionsOfKind:UIViewReservedRegionKind.occlusionRegionKind options:0]) {
+            if (!r.active || CGRectGetMinY(r.frame) > 100) continue;
+            clock = MIN(clock, CGRectGetMinX(r.frame));
+            if (CGRectGetMaxX(r.frame) > w - safe.right) reach = MAX(reach, CGRectGetMaxY(r.frame));
+        }
+        if (clock < w) room.at[RoomClock] = fixed(clock);
+        if (rail) room.at[RoomRail] = fixed(MAX(reach, 1));
+        // A hinge has room to spare even when the phone lies flat, so it is where pages part.
+        UIViewReservedRegion *fold = [self reservedRegionsOfKind:UIViewReservedRegionKind.divisionRegionKind options:UIViewReservedRegionQueryOptionsIncludeInactive].firstObject;
+        if (fold) {
+            BOOL upright = fold.frame.size.height > fold.frame.size.width;
+            room.at[RoomFold] = 1;
+            room.at[RoomUpright] = upright;
+            room.at[RoomFrom] = fixed(upright ? CGRectGetMinX(fold.frame) : CGRectGetMinY(fold.frame));
+            room.at[RoomTo] = fixed(upright ? CGRectGetMaxX(fold.frame) : CGRectGetMaxY(fold.frame));
+            room.at[RoomBent] = fold.active;
+        }
+    }
+    return [Core.shared fit:room];
 }
 
-- (void)keyboardMoves:(NSNotification *)note {
-    _followUntil = CACurrentMediaTime() + [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue] + 0.35;
+- (void)keyboardMoves:(NSNotification *)note { [self follow:[note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue] + 0.35]; }
+
+/// Looks at every frame for a while, because something moves that iOS does not report as it goes.
+- (void)follow:(NSTimeInterval)time {
+    _followUntil = MAX(_followUntil, CACurrentMediaTime() + time);
     if (!_asleep) _link.paused = NO;
 }
 
 // ---- drawing ----
+
+/// Gives what floats a layer of its own above the glass, or puts everything back into one.
+- (void)glaze {
+    if (!_metal) return;
+    BOOL glass = Glass.wanted;
+    _glass.hidden = _above.hidden = !glass;
+    ui_metal_set_overlay_layer(_metal, glass ? (__bridge void *)_above.layer : NULL);
+    // With two, a finger that moves the page waits for the picture before.
+    if (glass) ((CAMetalLayer *)_above.layer).maximumDrawableCount = 3;
+}
+
+- (void)heed {
+    [Core.shared heed];
+    [self glaze];
+    [self refresh];
+}
+
+/// Moves the glass to where the picture that was just drawn has it.
+- (void)settle {
+    float at[16 * 5];
+    _shifting = !_glass.hidden && [_glass lay:at count:muster_glass(Core.shared.app, at, 16 * 5)];
+}
+
+- (BOOL)shifting { return _shifting || _followUntil; }
+- (BOOL)joined { return !_steady || self.shifting || self.typing; }
 
 - (BOOL)typing {
     for (int i = 0; i < FieldCount; i++) if (_shown[i]) return YES;
@@ -178,6 +257,12 @@ static __unsafe_unretained Screen *drawing;
 }
 
 - (void)tick:(CADisplayLink *)link {
+    _steady = YES;
+    [self step:link];
+    _steady = NO;
+}
+
+- (void)step:(CADisplayLink *)link {
     if (_followUntil) {
         if (link.timestamp > _followUntil) _followUntil = 0;
         [self fit];
@@ -192,6 +277,7 @@ static __unsafe_unretained Screen *drawing;
         [self send:Scroll a:0 b:fixed(way)];
         // At its end there is nowhere to run on to.
         if (fabs(way) > 0.5 && muster_moved(Core.shared.app, _list) == before) _speed = 0;
+        if (!_speed) [self leave];
         return;
     }
     [self send:_retry ? Resize : Tick a:fixed(_size.width) b:fixed(_size.height)];
@@ -205,6 +291,7 @@ static __unsafe_unretained Screen *drawing;
     drawing = nil;
     _sending = NO;
     if ([Core.shared recover]) { [self setNeedsLayout]; return NO; }
+    [self settle];
     _wants = wants;
     if (wants & (WantsJobs | WantsTend)) [Core.shared tend];
     _link.paused = !(_retry || _speed || _followUntil || wants & WantsFrame);
@@ -231,6 +318,12 @@ static __unsafe_unretained Screen *drawing;
     NSMutableArray *list = [NSMutableArray array];
     NSMutableDictionary *next = [NSMutableDictionary dictionary];
     for (NSDictionary *sight in sights) {
+        int field = [sight[@"field"] intValue];
+        if (field >= 0) {
+            // The real field is read where the page has a place for it.
+            if (field < FieldCount && _shown[field] && _fields[field]) [list addObject:_fields[field]];
+            continue;
+        }
         NSString *key = sight[@"node"];
         Node *e = _nodes[key] ?: [[Node alloc] initWithAccessibilityContainer:self];
         UIAccessibilityTraits traits = [sight[@"button"] boolValue] ? UIAccessibilityTraitButton : UIAccessibilityTraitStaticText;
@@ -242,15 +335,6 @@ static __unsafe_unretained Screen *drawing;
         e.accessibilityFrameInContainerSpace = CGRectMake([sight[@"x"] doubleValue], [sight[@"y"] doubleValue], [sight[@"w"] doubleValue], [sight[@"h"] doubleValue]);
         next[key] = e;
         [list addObject:e];
-    }
-    // The real fields are read where they are on the page.
-    for (int i = 0; i < FieldCount; i++) {
-        if (!_shown[i]) continue;
-        CGFloat y = CGRectGetMinY(_windows[i].frame);
-        NSUInteger at = [list indexOfObjectPassingTest:^BOOL(id e, NSUInteger at, BOOL *stop) {
-            return [e isKindOfClass:Node.class] && CGRectGetMinY([e accessibilityFrameInContainerSpace]) > y;
-        }];
-        [list insertObject:_fields[i] atIndex:at == NSNotFound ? list.count : at];
     }
     _nodes = next;
     _elements = list;
@@ -272,7 +356,14 @@ static __unsafe_unretained Screen *drawing;
 
 - (BOOL)accessibilityScroll:(UIAccessibilityScrollDirection)way {
     if (way != UIAccessibilityScrollDirectionDown && way != UIAccessibilityScrollDirectionUp) return NO;
-    [self point:Move at:CGPointMake(_size.width / 2, _size.height / 2)];
+    // With two pages, the one that is being read moves.
+    CGPoint at = CGPointMake(_size.width / 2, _size.height / 2);
+    id read = UIAccessibilityFocusedElement(UIAccessibilityNotificationVoiceOverIdentifier);
+    if ([read isKindOfClass:Node.class] && [_elements containsObject:read]) {
+        CGRect r = [read accessibilityFrameInContainerSpace];
+        at = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
+    }
+    [self point:Move at:at];
     [self send:Scroll a:0 b:fixed(_size.height * 0.6 * (way == UIAccessibilityScrollDirectionDown ? 1 : -1))];
     UIAccessibilityPostNotification(UIAccessibilityPageScrolledNotification, nil);
     return YES;
@@ -306,7 +397,7 @@ static __unsafe_unretained Screen *drawing;
 - (void)drag:(CGPoint)at time:(NSTimeInterval)time {
     CGFloat dx = at.x - _origin.x, dy = at.y - _origin.y;
     if (!_dragging && !_sideways && hypot(dx, dy) > 8) {
-        _sideways = _back && _origin.x < 32 && dx > fabs(dy);
+        _sideways = _back >= 0 && _origin.x > _back - 8 && _origin.x < _back + 32 && dx > fabs(dy);
         _dragging = !_sideways;
         [self point:UI_EV_BLUR at:_origin];
         if (_dragging) {
@@ -327,7 +418,9 @@ static __unsafe_unretained Screen *drawing;
     _last = at;
     _at = time;
     CGFloat speed = _speed;
+    _steady = YES;
     [self send:Scroll a:0 b:fixed(way)];
+    _steady = NO;
     _speed = speed;
     _link.paused = NO;
 }
@@ -338,16 +431,21 @@ static __unsafe_unretained Screen *drawing;
     } else if (!_dragging) {
         if (!_caught) [self point:Up at:at];
         else _speed = 0;
+        [self leave];
     } else {
         // A finger that rested before it left throws nothing.
         if (time - _at > 0.08 || fabs(_speed) < 0.08) _speed = 0;
         _speed = MIN(MAX(_speed, -9), 9);
         _dragging = NO;
+        if (!_speed) [self leave];
         _link.paused = NO;
         return;
     }
     _dragging = _sideways = NO;
 }
+
+/// A finger that is gone rests nowhere, as a mouse would, so nothing under it stays darker.
+- (void)leave { [self point:Move at:CGPointMake(-1, -1)]; }
 
 - (void)let {
     _finger = nil;
@@ -386,14 +484,14 @@ static __unsafe_unretained Screen *drawing;
         field = text;
     } else {
         UITextField *line = [UITextField new];
-        NSString *labels[] = {@"", @"Server", @"Access key", @"Search", @"Name", @"Project name", @"Channel name", @"Label", @"What the agent should do"};
+        NSString *labels[] = {@"", @"Server", @"Access key", @"Search", @"Name", @"Project name", @"Channel name", @"Label", @"What the agent should do", @"Code from the page"};
         line.accessibilityLabel = labels[i];
         line.delegate = self;
         [line addTarget:self action:@selector(edited:) forControlEvents:UIControlEventEditingChanged];
         line.returnKeyType = i == Address ? UIReturnKeyNext : i == Key ? UIReturnKeyGo : i == Find ? UIReturnKeySearch : UIReturnKeyDone;
         if (i == Address) line.keyboardType = UIKeyboardTypeURL;
         if (i == Key) line.secureTextEntry = YES, line.textContentType = UITextContentTypePassword;
-        if (i == Address || i == Key || i == ChannelName || i == LabelText) {
+        if (i == Address || i == Key || i == ChannelName || i == LabelText || i == LoginCode) {
             line.autocapitalizationType = UITextAutocapitalizationTypeNone;
             line.autocorrectionType = UITextAutocorrectionTypeNo;
             line.spellCheckingType = UITextSpellCheckingTypeNo;
@@ -417,7 +515,7 @@ static __unsafe_unretained Screen *drawing;
 }
 
 - (void)take:(NSDictionary *)wants {
-    _back = [wants[@"back"] boolValue];
+    _back = [wants[@"back"] doubleValue];
     BOOL shown[FieldCount] = {NO};
     [CATransaction begin];
     CATransaction.disableActions = YES;
@@ -445,6 +543,7 @@ static __unsafe_unretained Screen *drawing;
     CGFloat top = MAX(y, [f[@"from"] doubleValue]), end = MIN(y + h, [f[@"to"] doubleValue]);
     CGRect window = CGRectMake(x, top, w, MAX(0, end - top)), inside = CGRectMake(0, y - top, w, h);
     if (!CGRectEqualToRect(_windows[i].frame, window)) _windows[i].frame = window;
+    BOOL wider = field.frame.size.width != w;
     if (!CGRectEqualToRect(field.frame, inside)) field.frame = inside;
     // Hiding a field would take the keyboard from it, so one that is written in is only cut off.
     _windows[i].hidden = window.size.height < 1 && !field.isFirstResponder;
@@ -464,8 +563,10 @@ static __unsafe_unretained Screen *drawing;
             view.attributedText = [[NSAttributedString alloc] initWithString:text attributes:look];
             view.typingAttributes = look;
             // Text that was put here has a height too, and nobody typed it.
-            if (text.length) dispatch_async(dispatch_get_main_queue(), ^{ [self textViewDidChange:view]; });
+            if (text.length) wider = YES;
         }
+        // In another width it has another height.
+        if (wider && view.text.length) dispatch_async(dispatch_get_main_queue(), ^{ [self textViewDidChange:view]; });
         BOOL scrolls = [self tall:view] > h + 1;
         if (view.scrollEnabled != scrolls) view.scrollEnabled = scrolls;
     } else {
@@ -538,12 +639,16 @@ uint64_t blood_ui_present_frame(uint64_t h, const QuadInst *q, uint64_t nq, cons
                                 const ImageInst *images, uint64_t nm, const ClipRect *clips, uint64_t nc, uint64_t flags, uint64_t sidebar) {
     Screen *s = drawing;
     if (!s.metal || (nq | nt | ni | nr | nl | nm | nc) > UINT32_MAX) return 0;
-    // With a text field on the page, both have to move in the same frame.
+    // With glass or a text field on the page, both have to move in the same frame.
     uint64_t dropped = ui_metal_dropped_frames(s.metal);
     uint64_t us = ui_metal_render_frame(s.metal, q, (uint32_t)nq, tri, (uint32_t)nt, icons, (uint32_t)ni, runs, (uint32_t)nr, bytes, nb, lines, (uint32_t)nl,
                                         images, (uint32_t)nm, clips, (uint32_t)nc, 0,
-                                        (s.typing ? UI_METAL_FRAME_SYNC : 0u) | (flags & UI_PRESENT_OFFSCREEN ? UI_METAL_FRAME_OFFSCREEN : 0u));
+                                        (s.joined ? UI_METAL_FRAME_SYNC : 0u) | (flags & UI_PRESENT_OFFSCREEN ? UI_METAL_FRAME_OFFSCREEN : 0u));
     s.retry = ui_metal_dropped_frames(s.metal) != dropped;
+#if TARGET_OS_SIMULATOR
+    // A picture there only appears once the Mac has drawn it, which is a frame after the glass has moved.
+    if (s.shifting) usleep(5000);
+#endif
     return us;
 }
 

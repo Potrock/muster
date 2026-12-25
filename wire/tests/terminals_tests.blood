@@ -1,0 +1,28 @@
+/// What goes over a line comes out as it went in, and rubbish comes out as nothing.
+namespace muster.wire.tests
+
+fn back_up(u: muster.wire.Up) -> bool { let b: std.bytes.Bytes = std.bytes.Bytes.new(); u.write(mut b); muster.wire.Up.read(b.view_of()) == .Some(u.clone()) }
+fn back_down(d: muster.wire.Down) -> bool { let b: std.bytes.Bytes = std.bytes.Bytes.new(); d.write(mut b); muster.wire.Down.read(b.view_of()) == .Some(d.clone()) }
+
+test "every message comes back as it was" {
+    let shape: muster.wire.Shape = muster.wire.Shape { rows: 40, cols: 300, dark: true }
+    for u in [muster.wire.Up.Attach { id: 1_766_000_000_000_001, shape }, .Type { bytes: [0u8, 255, 27] }, .Size { shape }, .Heard { total: 5_000_000_000 }, .End { id: 7 }, .Look, .Reach { tube: 4_000_000_000, port: 65_535 }, .Tube(.Bytes { tube: 1, bytes: [1u8] }), .Tube(.Room { tube: 1, more: 262_144 }), .Tube(.Done { tube: 1 }), .Tube(.Gone { tube: 1, why: "größe" })] { assert back_up(u) }
+    for d in [muster.wire.Down.Terminals(muster.wire.Terminals { terminals: [muster.wire.Terminal { id: 7 }] }), .Screen { id: 7, shape, bytes: [] }, .Output { bytes: [10u8] }, .Ended { id: 7, why: "Over." }, .Ports(muster.wire.Ports { ports: [muster.wire.Port { port: 8000, program: "python3" }] }), .No { why: "" }, .Tube(.Done { tube: 9 })] { assert back_down(d) }
+}
+
+test "what is cut short, unknown or too large is nothing" {
+    let shape: muster.wire.Shape = muster.wire.Shape { rows: 1, cols: 1 }
+    let whole: std.bytes.Bytes = std.bytes.Bytes.new()
+    muster.wire.Up.Attach { id: 1, shape }.write(mut whole)
+    for n in 0..whole.len() { assert muster.wire.Up.read(whole.view_of()[0..n]) is .None }
+    assert muster.wire.Up.read([7u8, 0, 0, 0, 1, 9]) is .None && muster.wire.Up.read([16u8, 0]) is .None
+    for kind in [0u8, 8, 15, 20, 33, 200, 255] { assert muster.wire.Up.read([kind, 1, 2, 3, 4, 5, 6, 7, 8]) is .None }
+    assert muster.wire.Up.read([5u8, 255, 255, 255, 255, 255, 255, 255, 255]) is .None
+    assert muster.wire.Down.read([33u8, 123]) is .None && muster.wire.Down.read([34u8, 0]) is .None && muster.wire.Down.read([]) is .None
+}
+
+test "a newer server may say more about a terminal or a port than this app knows" {
+    let more: Vec<u8> = [37u8]
+    for b in std.bytes.of_str("{\"ports\":[{\"port\":8000,\"colour\":\"red\"}],\"later\":1}") { more.push(b) }
+    assert muster.wire.Down.read(more) == .Some(.Ports(muster.wire.Ports { ports: [muster.wire.Port { port: 8000 }] }))
+}

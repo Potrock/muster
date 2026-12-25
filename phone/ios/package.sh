@@ -7,6 +7,7 @@
 #
 # MUSTER_TEAM        your Apple team ID, needed for a real iPhone. Xcode has to be signed in to that account
 # MUSTER_BUNDLE_ID   the app's identifier (default app.muster.phone). Apple lets one team use each
+# MUSTER_PUSH        1 for notifications from the server, which needs a paid Apple account
 # MUSTER_VERSION     version shown in Settings (default 0.1.0)
 set -euo pipefail
 
@@ -53,6 +54,7 @@ PY
 )"
 [[ -n "$PHONE" ]] || die "no iPhone found; connect it, unlock it and trust this Mac"
 SET+=(DEVELOPMENT_TEAM="$MUSTER_TEAM")
+if [[ "${MUSTER_PUSH:-0}" == 1 ]]; then SET+=(CODE_SIGN_ENTITLEMENTS=Muster/Push.entitlements); fi
 build -sdk iphoneos -allowProvisioningUpdates
 APP="$ROOT/build/ios/Release-iphoneos/Muster.app"
 xcrun devicectl device install app --device "$PHONE" "$APP"

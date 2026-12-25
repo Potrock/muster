@@ -1,0 +1,675 @@
+/// A terminal in the folder of the open thread: what the window knows of it, what keys and the mouse do
+/// in it, and its page. [[Cable]] carries it.
+///
+/// The server keeps the terminal, and this shows a copy that is made anew whenever the line comes up. What
+/// a program writes is not to be trusted. It can draw and it can name itself, and that is all: it is never
+/// let near the clipboard, a link opens only for a press with ⌘, and what the terminal is asked by a
+/// program the server answers, not this.
+namespace muster.app
+
+/// What is written in a terminal is this large.
+const CELL: f32 = 13.0
+const CELL_H: f32 = 17.0
+/// The heads of the page, and the row of terminals under it.
+const PLACE_HEAD: f32 = 61.0
+const TABS_H: f32 = 41.0
+/// How many lines that scrolled off are kept, as on the server.
+const PAST: u64 = 5_000
+/// What is typed while the line comes up is kept for so long, and so much of it.
+const UNSENT_NS: u64 = 4_000_000_000
+const UNSENT: u64 = 4_096
+/// How long a terminal is quiet before the ports are looked at.
+const QUIET_MS: i64 = 1_200
+
+/// What should be on screen: whichever terminal there is, a new one, a certain one, or none until somebody says so.
+@derive(Copy, Eq, Show)
+pub enum Want { Any, New, One(i64), None }
+
+/// How the line is.
+@derive(Copy, Eq, Show)
+pub enum Link { Joining, Up, Lost, Refused }
+
+/// A port of a thread that is open on this Mac, as `here`.
+@derive(Eq, Show)
+pub struct Served { pub thread: i64, pub port: i64, pub here: i64 }
+
+/// Something about terminals and ports.
+pub enum PlaceMsg {
+    /// The terminal page, and the page of ports.
+    Terminal,
+    Ports,
+    /// From the network thread, with the window's clock.
+    Heard(Word, u64),
+    /// How much room there is, and how wide a letter is.
+    Room { w: f32, h: f32, cell: f32, now_ns: u64 },
+    Press(ui.terminal.PaneInput, u64),
+    Wheel { lines: f32, x: f32, y: f32, mods: vt.KeyMods, now_ns: u64 },
+    /// What was on the clipboard when the person asked for it.
+    Pasted(str),
+    /// The terminal wanted to be reminded.
+    Wake,
+    Focus,
+    New,
+    Take(i64),
+    /// Asks whether to really end one, or takes the question back when it is 0.
+    Doubt(i64),
+    End(i64),
+    Again,
+    /// The terminal may have gone quiet.
+    Stir,
+    Look,
+    Reach(i64),
+    Unreach { thread: i64, port: i64 },
+}
+
+/// What is known of the place where the open thread works.
+pub struct Place {
+    /// The thread it is about, and the one a line is held to.
+    pub thread: i64 = 0,
+    pub held: i64 = 0,
+    pub link: Link = .Joining,
+    pub list: Vec<muster.wire.Terminal> = [],
+    pub listed: bool = false,
+    pub want: Want = .Any,
+    pub asked: bool = false,
+    /// The terminal on screen, whether it is there still, and what it shows: one, or none yet.
+    pub shown: i64 = 0,
+    pub live: bool = false,
+    pub pane: Vec<ui.terminal.PaneState> = [],
+    /// Why there is no terminal, or why the one on screen is over.
+    pub why: str = "",
+    /// The server would not open one, which another try may or may not change.
+    pub refused: bool = false,
+    /// The one that is about to be ended, once that is confirmed.
+    pub doubt: i64 = 0,
+    pub w: f32 = 0.0,
+    pub h: f32 = 0.0,
+    pub cell: f32 = 0.0,
+    pub dark: bool = false,
+    pub focused: bool = false,
+    /// Where the Mac was told that text goes in, while it goes to the terminal.
+    pub caret: Option<ui.Rect> = Option.None,
+    marked: bool = false,
+    wheel: f32 = 0.0,
+    clock_ns: u64 = 0,
+    wake_ns: u64 = 0,
+    /// Output that came over this line, and how much of it the server knows about.
+    pub got: u64 = 0,
+    said: u64 = 0,
+    unsent: Vec<u8> = [],
+    unsent_ns: u64 = 0,
+    stirred: bool = false,
+    waiting: bool = false,
+    pub ports: Vec<muster.wire.Port> = [],
+    pub ports_known: bool = false,
+    pub ports_why: str = "",
+    pub looking: bool = false,
+    pub served: Vec<Served> = [],
+    /// The port that was pressed last, whose page opens in the browser by itself.
+    pub opening: Option<Served> = Option.None,
+    /// For the network thread, once the state has settled.
+    pub orders: Vec<Order> = [],
+}
+
+pub fn is_place(page: Page) -> bool { page == .Terminal || page == .Ports }
+
+/// Everything there is to do in this terminal is said by its keys, so this is where they go.
+pub fn pane_id() -> ui.Id { ui.key("window").child("body").child("main").child("place").child("pane") }
+
+/// How many rows and columns fit.
+fn Place.shape(p: Place) -> muster.wire.Shape {
+    let g: vt.GridSize = p.metrics().grid_for(p.w, p.h)
+    muster.wire.Shape { rows: std.num.clamp(g.rows, 2, 500).to_u16(), cols: std.num.clamp(g.cols, 2, 1000).to_u16(), dark: p.dark }
+}
+
+fn Place.metrics(p: Place) -> ui.terminal.CellMetrics {
+    ui.terminal.CellMetrics { cell_w: if p.cell > 1.0 { p.cell } else { 7.8 }, cell_h: CELL_H, ascent: 12.5, descent: 4.5, pad_x: 16.0, pad_y: 10.0 }
+}
+
+/// Black on white and white on black as everywhere else, and colours that can be read on both.
+pub fn pane_theme(dark: bool) -> ui.terminal.Theme {
+    if dark {
+        let ansi: [ui.terminal.Srgb; 16] = ui.terminal.Theme.dark().ansi
+        // What comments are drawn in, which was too dark to read.
+        ansi[8] = ui.terminal.Srgb { r: 0x84, g: 0x92, b: 0x98 }
+        return ui.terminal.Theme {
+        fg: ui.terminal.Srgb { r: 0xE9, g: 0xEE, b: 0xEF }, bg: ui.terminal.Srgb { r: 0x15, g: 0x19, b: 0x1B }, cursor: ui.terminal.Srgb { r: 0x4F, g: 0xCA, b: 0xD6 }, cursor_text: ui.terminal.Srgb { r: 0x04, g: 0x26, b: 0x2C },
+        selection_bg: ui.terminal.Srgb { r: 0x2F, g: 0xB6, b: 0xC4 }, selection_alpha: 0.34, link_color: ui.terminal.Srgb { r: 0x4F, g: 0xCA, b: 0xD6 }, ansi, ..ui.terminal.Theme.dark()
+        }
+    }
+    ui.terminal.Theme {
+        fg: ui.terminal.Srgb { r: 0x12, g: 0x20, b: 0x23 }, bg: ui.terminal.Srgb { r: 0xFF, g: 0xFF, b: 0xFF }, cursor: ui.terminal.Srgb { r: 0x00, g: 0x6E, b: 0x83 }, cursor_text: ui.terminal.Srgb { r: 0xFF, g: 0xFF, b: 0xFF },
+        selection_bg: ui.terminal.Srgb { r: 0x12, g: 0xA3, b: 0xB4 }, selection_alpha: 0.26, link_color: ui.terminal.Srgb { r: 0x00, g: 0x6E, b: 0x83 }, ..ui.terminal.Theme.light()
+    }
+}
+
+/// A terminal as the server has it.
+priv fn Place.show(mut p: Place, id: i64, shape: muster.wire.Shape, bytes: Vec<u8>, now_ns: u64) {
+    let kind: ui.terminal.ThemeKind = if p.dark { .Dark } else { .Light }
+    // The server never makes one larger than this, and a mistake there should not take the app's memory.
+    let (rows, cols): (u64, u64) = (std.num.clamp(shape.rows.to_u64(), 1, 500), std.num.clamp(shape.cols.to_u64(), 1, 1_000))
+    let pane: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(rows, cols, kind, PAST, .MacOs)
+    pane.set_custom_theme(pane_theme(p.dark), kind)
+    pane.set_metrics(p.metrics(), CELL)
+    // A cursor that blinks draws the window anew twice a second for nothing.
+    pane.cursor_blink_enabled = false
+    pane.copy_on_select = false
+    let told: Vec<ui.terminal.PaneAction> = []
+    if bytes.len() > 0 { pane.feed_deferred(bytes, now_ns, mut told) }
+    pane.flush_snapshot()
+    told.clear()
+    pane.handle_input(.Focus(p.focused), now_ns, mut told)
+    p.pane = []
+    p.pane.push(move pane)
+    p.shown = id
+    p.live = true
+    p.asked = false
+    p.want = .One(id)
+    p.why = ""
+    // The window may have changed while this was on its way.
+    if p.shape() != shape { p.fit(now_ns) }
+}
+
+priv fn Place.fit(mut p: Place, now_ns: u64) {
+    if p.pane.len() > 0 {
+        let told: Vec<ui.terminal.PaneAction> = []
+        p.pane[0].handle_input(.Resize { width_pt: p.w, height_pt: p.h }, now_ns, mut told)
+    }
+}
+
+priv fn Place.say(mut p: Place, move up: muster.wire.Up) { p.orders.push(.Say { thread: p.thread, up: move up }) }
+
+/// Sends what is typed, in pieces that are not too large.
+priv fn Place.send(mut p: Place, bytes: [u8], now_ns: u64) {
+    if !p.live {
+        // Somebody who comes back types right away. After a longer while nobody knows what it would meet.
+        if p.link == .Joining || (p.link == .Up && p.asked) {
+            if p.unsent.len() == 0 { p.unsent_ns = now_ns }
+            if p.unsent.len() + bytes.len <= UNSENT { for b in bytes { p.unsent.push(b) } }
+        }
+        return
+    }
+    let at: u64 = 0
+    while at < bytes.len {
+        let to: u64 = std.num.min(at + muster.wire.PIECE, bytes.len)
+        p.say(.Type { bytes: bytes[at..to].to_vec() })
+        at = to
+    }
+}
+
+/// Asks for the terminal that should be on screen, once there is a line and it is known how large it should be.
+priv fn Place.go(mut p: Place) {
+    if p.link != .Up || !p.listed || p.asked || p.live || p.w <= 0.0 { return }
+    let id: i64 = match p.want {
+        .None => return,
+        .New => 0,
+        .One(n) => n,
+        .Any => if p.list.len() > 0 { p.list[p.list.len() - 1].id } else { 0 },
+    }
+    p.asked = true
+    p.refused = false
+    p.why = ""
+    p.say(.Attach { id, shape: p.shape() })
+}
+
+/// Goes to a page about where the open thread works.
+priv fn State.enter_place(mut s: State, page: Page) {
+    if s.open == 0 || !s.desk.terminals { return }
+    if s.place.thread != s.open {
+        s.place = Place { thread: s.open, held: s.place.held, w: s.place.w, h: s.place.h, cell: s.place.cell, dark: s.dark, caret: s.place.caret, served: s.place.served.clone(), orders: std.mem.take(mut s.place.orders) }
+    }
+    s.snoozing = 0
+    s.notice = ""
+    s.turn_to(page)
+    s.place.doubt = 0
+    s.place.focused = false
+}
+
+/// Keeps a line to the thread's place for as long as one of its pages is on screen. What runs there goes on without one.
+fn State.mind_place(mut s: State) {
+    let hold: i64 = if is_place(s.page) && s.open > 0 && s.open == s.place.thread { s.open } else { 0 }
+    if hold == s.place.held { return }
+    s.place.held = hold
+    s.place.link = .Joining
+    s.place.live = false
+    s.place.asked = false
+    s.place.listed = false
+    s.place.got = 0
+    s.place.said = 0
+    s.place.unsent = []
+    s.place.orders.push(.Hold { thread: hold })
+}
+
+/// Nobody is signed in any more, or somebody is.
+fn State.move_place(mut s: State, address: str, token: str) {
+    s.place = Place { caret: s.place.caret, orders: [.Who { address: address.clone(), token: token.clone() }] }
+}
+
+fn State.about_place(mut s: State, move what: PlaceMsg, mut cmds: ui.Cmds<Msg>) {
+    match move what {
+        .Terminal => { s.enter_place(.Terminal); s.place.go(); cmds.after(std.time.millis(20), .Place(.Focus)) },
+        .Ports => { s.enter_place(.Ports); s.look_for_ports(); cmds.focus(ui.Id.none()) },
+        .Heard(word, now_ns) => { s.place.clock_ns = now_ns; s.hear_place(move word, mut cmds) },
+        .Room { w, h, cell, now_ns } => {
+            s.place.clock_ns = now_ns
+            s.place.w = w
+            s.place.h = h
+            s.place.cell = cell
+            let turned: bool = s.place.dark != s.dark
+            s.place.dark = s.dark
+            let metrics: ui.terminal.CellMetrics = s.place.metrics()
+            if s.place.pane.len() > 0 {
+                s.place.pane[0].set_metrics(metrics, CELL)
+                if turned { s.place.pane[0].set_custom_theme(pane_theme(s.dark), if s.dark { .Dark } else { .Light }) }
+            }
+            if turned && s.place.live { s.place.say(.Size { shape: s.place.shape() }) }
+            s.place.fit(now_ns)
+            s.place.go()
+        },
+        .Press(input, now_ns) => s.press(input, now_ns),
+        .Wheel { lines, x, y, mods, now_ns } => {
+            s.place.wheel += lines
+            let whole: i64 = s.place.wheel.to_i64()
+            if whole == 0 { return }
+            s.place.wheel -= whole.to_f32()
+            let (col, row): (u64, u64) = s.place.cell_at(x, y)
+            s.press(.Scroll { delta_lines: whole, mods, col, row, x_pt: x, y_pt: y }, now_ns)
+        },
+        .Pasted(text) => if text.len() > 0 { s.paste(text) },
+        .Wake => {
+            s.place.clock_ns = std.num.max(s.place.clock_ns, s.place.wake_ns)
+            s.place.wake_ns = 0
+            s.press_after()
+        },
+        .Focus => if s.page == .Terminal { cmds.focus(pane_id()) },
+        .New => { s.place.leave(.New); s.place.go(); cmds.after(std.time.millis(20), .Place(.Focus)) },
+        .Take(id) => { if id != s.place.shown || !s.place.live { s.place.leave(.One(id)); s.place.go() }; cmds.after(std.time.millis(20), .Place(.Focus)) },
+        .Doubt(id) => { s.place.doubt = id; if id == 0 { cmds.after(std.time.millis(20), .Place(.Focus)) } },
+        .End(id) => { s.place.doubt = 0; s.place.say(.End { id }); cmds.after(std.time.millis(20), .Place(.Focus)) },
+        .Again => {
+            s.place.why = ""
+            if s.place.want == .None { s.place.want = .Any }
+            // The line itself is fine when it was the terminal that was refused.
+            if s.place.link == .Up { s.place.go(); s.plan_wake(mut cmds); return }
+            s.place.link = .Joining
+            s.place.orders.push(.Hold { thread: s.place.thread })
+        },
+        .Stir => {
+            s.place.waiting = false
+            if !is_place(s.page) { return }
+            // Something may have begun to listen, or stopped, so look once it is quiet.
+            if !s.place.stirred { s.look_for_ports(); return }
+            s.place.waiting = true
+            s.place.stirred = false
+            cmds.after(std.time.millis(QUIET_MS), .Place(.Stir))
+            return
+        },
+        .Look => s.look_for_ports(),
+        .Reach(port) => {
+            s.place.opening = .Some(Served { thread: s.place.thread, port, here: 0 })
+            s.place.orders.push(.Serve { thread: s.place.thread, port })
+        },
+        .Unreach { thread, port } => s.place.orders.push(.Unserve { thread, port }),
+    }
+    s.plan_wake(mut cmds)
+}
+
+/// Has the window take another turn when the terminal has something to do by then. With nothing to do there is none.
+priv fn State.plan_wake(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.page != .Terminal { return }
+    let now: u64 = s.place.clock_ns
+    let due: Option<u64> = if s.place.pane.len() > 0 { s.place.pane[0].next_tick_deadline_ns(now) } else { .None }
+    let .Some(at) = due else { return }
+    if s.place.wake_ns > 0 && s.place.wake_ns <= at { return }
+    s.place.wake_ns = std.num.max(at, now + 1_000_000)
+    cmds.after(std.time.nanos(s.place.wake_ns - now), .Place(.Wake))
+}
+
+/// Lets go of the terminal on screen, for another.
+priv fn Place.leave(mut p: Place, want: Want) {
+    p.want = want
+    p.live = false
+    p.asked = false
+    p.why = ""
+    p.doubt = 0
+}
+
+priv fn Place.cell_at(p: Place, x: f32, y: f32) -> (u64, u64) {
+    if p.pane.len() == 0 { return (0, 0) }
+    p.metrics().hit_cell(x, y, p.pane[0].snap.size)
+}
+
+/// What a key or the mouse does in the terminal.
+priv fn State.press(mut s: State, input: ui.terminal.PaneInput, now_ns: u64) {
+    s.place.clock_ns = std.num.max(s.place.clock_ns, now_ns)
+    match input {
+        .Focus(on) => s.place.focused = on,
+        .Preedit { text, .. } => s.place.marked = text.len() > 0,
+        .Commit { .. } => s.place.marked = false,
+        _ => {},
+    }
+    let told: Vec<ui.terminal.PaneAction> = []
+    if s.place.pane.len() == 0 {
+        // The first one is on its way, and a person who opens it types right away.
+        match input {
+            .Commit { text, .. } => s.place.send(std.bytes.of_str(text), s.place.clock_ns),
+            .Key(k) => if k.action is .Press { if k.key is .Enter { s.place.send([13], s.place.clock_ns) } else if k.text == " " { s.place.send([32], s.place.clock_ns) } },
+            _ => {},
+        }
+        return
+    }
+    s.place.pane[0].handle_input(input, s.place.clock_ns, mut told)
+    for a in told {
+        match a {
+            .SendBytes(bytes) => s.place.send(bytes.view_of(), s.place.clock_ns),
+            .CopyText(text) => s.wish = .Copy { text: text.clone() },
+            .RequestPaste => s.wish = .Paste,
+            // Only what a browser is for. Another program could do anything with its kind of address.
+            .OpenLink(.Url(link)) => if is_page(link) { s.wish = .Open { link: link.clone(), copy: "" } },
+            .ResizePty { .. } => if s.place.live { s.place.say(.Size { shape: s.place.shape() }) },
+            _ => {},
+        }
+    }
+}
+
+/// Several lines may each run as they arrive, so the terminal asks first. It need not when the program there
+/// says that it can tell what is pasted from what is typed, as shells and editors do today.
+priv fn State.paste(mut s: State, text: str) {
+    let whole: bool = s.place.pane.len() > 0 && s.place.pane[0].term.modes().bracketed_paste && s.place.pane[0].overlay is .None
+    if whole && vt.check_paste(text) is .Unsafe { has_control: false, has_bracket_end: false, .. } {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        vt.encode_paste_into(text, true, mut out)
+        s.place.send(out.view_of(), s.place.clock_ns)
+        return
+    }
+    s.press(.Paste(text.clone()), s.place.clock_ns)
+}
+
+/// Lets the terminal do what it put off. Whatever else it wants, it wants on behalf of a program.
+priv fn State.press_after(mut s: State) {
+    let told: Vec<ui.terminal.PaneAction> = []
+    if s.place.pane.len() > 0 { s.place.pane[0].tick(s.place.clock_ns, mut told) }
+    if s.place.live && told.any({ a => a is .ResizePty { .. } }) { s.place.say(.Size { shape: s.place.shape() }) }
+}
+
+priv fn State.hear_place(mut s: State, move word: Word, mut cmds: ui.Cmds<Msg>) {
+    match move word {
+        .Joined { thread } => if thread == s.place.held { s.place.link = .Up; s.place.listed = false; s.place.asked = false; s.place.live = false; s.place.got = 0; s.place.said = 0; if s.page == .Ports { s.place.looking = false; s.look_for_ports() } },
+        .Parted { thread, why, again } => if thread == s.place.held { s.place.link = if again { .Lost } else { .Refused }; s.place.why = why; s.place.live = false; s.place.asked = false; s.place.looking = false; s.place.unsent = [] },
+        .Said { thread, down } => if thread == s.place.held { s.hear_down(move down, mut cmds) },
+        .Served { thread, port, here, link } => {
+            s.place.served.retain { x => x.thread != thread || x.port != port }
+            s.place.served.push(Served { thread, port, here })
+            let mine: bool = s.place.opening is .Some(o) && o.thread == thread && o.port == port
+            if mine { s.place.opening = .None; s.wish = .Open { link, copy: "" } }
+        },
+        .Unserved { thread, port, why } => {
+            s.place.served.retain { x => x.thread != thread || x.port != port }
+            if s.place.opening is .Some(o) && o.thread == thread && o.port == port { s.place.opening = .None }
+            if why.len() > 0 { s.notice = why }
+        },
+    }
+}
+
+priv fn State.hear_down(mut s: State, move down: muster.wire.Down, mut cmds: ui.Cmds<Msg>) {
+    let now: u64 = s.place.clock_ns
+    match move down {
+        .Terminals(t) => { s.place.list = t.terminals.clone(); s.place.listed = true; if s.page == .Terminal { s.place.go() } },
+        .Screen { id, shape, bytes } => {
+            s.place.show(id, shape, bytes, now)
+            if s.place.unsent.len() > 0 {
+                let kept: Vec<u8> = std.mem.take(mut s.place.unsent)
+                if now < s.place.unsent_ns + UNSENT_NS { s.place.send(kept, now) }
+            }
+        },
+        .Output { bytes } => {
+            s.place.got += bytes.len()
+            let told: Vec<ui.terminal.PaneAction> = []
+            // What this brings on is dropped. The server answers what a program asks, and nothing else is a program's to ask for.
+            if s.place.pane.len() > 0 { s.place.pane[0].feed_deferred(bytes, now, mut told) }
+            s.place.stirred = true
+            if !s.place.waiting { s.place.waiting = true; cmds.after(std.time.millis(QUIET_MS), .Place(.Stir)) }
+        },
+        .Ended { id, why } => {
+            if id != s.place.shown && s.place.want != .One(id) { return }
+            s.place.live = false
+            s.place.asked = false
+            s.place.want = .None
+            s.place.why = why
+        },
+        .Ports(p) => {
+            s.place.looking = false
+            s.place.ports_known = true
+            s.place.ports = p.ports.clone()
+            s.place.ports_why = p.why.clone()
+        },
+        .No { why } => {
+            s.place.asked = false
+            if s.place.live { s.notice = why; return }
+            s.place.want = .None
+            s.place.why = why
+            s.place.refused = true
+        },
+        .Tube(_) => {},
+    }
+}
+
+/// Asks what takes connections.
+fn State.look_for_ports(mut s: State) {
+    if s.place.link != .Up || s.place.looking { return }
+    s.place.looking = true
+    s.place.say(.Look)
+}
+
+/// Shows what came since the last turn, all at once, and tells the server how far this got. So however
+/// much a program writes, the window draws it no more often than it can.
+pub fn State.refresh_pane(mut s: State) {
+    if s.place.pane.len() > 0 {
+        // It was on screen by now, so a press of Enter means it.
+        s.place.pane[0].mark_presented()
+        if s.place.pane[0].has_pending_snapshot() { s.place.pane[0].flush_snapshot() }
+    }
+    if s.place.got > s.place.said { s.place.said = s.place.got; s.place.say(.Heard { total: s.place.got }) }
+}
+
+// ---- the page ----
+
+/// What a program calls itself, without anything that would change how the text around it reads.
+pub fn harmless(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        if c < 32 || (c >= 0x7F && c < 0xA0) || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) || c == 0xFEFF { continue }
+        out.push(std.text.from_scalar(c))
+    }
+    out.trim().clone()
+}
+
+/// The name on a terminal's tab. The one on screen may have changed it since the list came.
+priv fn Place.name(p: Place, i: u64) -> str {
+    if p.pane.len() > 0 && p.live && p.list[i].id == p.shown {
+        let now: str = harmless(p.pane[0].published_title())
+        if now.len() > 0 { return now }
+    }
+    let t: str = harmless(p.list[i].title)
+    if t.len() > 0 { t } else { "Terminal ${i + 1}" }
+}
+
+/// What to say when there is no terminal to type in, and what can be done about it.
+pub fn Place.says(p: Place) -> (str, Option<(str, PlaceMsg)>) {
+    if p.live { return ("", .None) }
+    if p.link == .Refused { return (p.why.clone(), .Some(("Try again", .Again))) }
+    if p.link == .Lost { return ("${p.why} Trying again.", .None) }
+    if p.want != .None { return ("", .None) }
+    if p.refused { return (p.why.clone(), .Some(("Try again", .Again))) }
+    // Another window has it, and it can come back.
+    if p.list.any({ t => t.id == p.shown }) { return (p.why.clone(), .Some(("Show it here", .Take(p.shown)))) }
+    (if p.why.len() > 0 { p.why.clone() } else { "This terminal has ended." }, .Some(("New terminal", .New)))
+}
+
+/// How much of a window of this size the terminal gets.
+pub fn pane_room(size: ui.Size) -> (f32, f32) { (size.w - SIDE_W - INSET, size.h - 2.0 * INSET - PLACE_HEAD - TABS_H) }
+
+/// Where in the window the terminal's cursor is, while what is typed goes to it.
+pub fn State.caret(s: State) -> Option<ui.Rect> {
+    if s.page != .Terminal || !s.place.focused || s.place.pane.len() == 0 { return .None }
+    let m: ui.terminal.CellMetrics = s.place.metrics()
+    let (row, col): (u64, u64) = if s.place.pane[0].snap.cursor is .Visible { row, col, .. } { (row, col) } else { (0, 0) }
+    .Some(ui.Rect.new(SIDE_W + m.pad_x + col.to_f32() * m.cell_w, INSET + PLACE_HEAD + TABS_H + m.pad_y + row.to_f32() * m.cell_h, m.cell_w, m.cell_h))
+}
+
+fn place_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32, h: f32) {
+    v.col("place", ui.Box { w: pt(w), h: .Fill, style: panel }) { mut v =>
+        place_head(mut v, l, s, w)
+        if s.page == .Ports { ports_list(mut v, l, s, w); return }
+        if !s.place.refused || s.place.list.len() > 0 { tabs(mut v, l, s, w) }
+        let tall: f32 = h - PLACE_HEAD - TABS_H
+        v.stack("pane", ui.Box { w: pt(w), h: pt(tall) }) { mut v =>
+            if s.place.pane.len() > 0 { ui.terminal.view_pane(s.place.pane[0], mut v) }
+            let (why, way): (str, Option<(str, PlaceMsg)>) = s.place.says()
+            if why.len() > 0 { over(mut v, l, why, way, w, s.place.pane.len() > 0) }
+            else if s.place.pane.len() == 0 { v.row("wait", ui.Box { w: pt(w), h: pt(tall), align: .Center, justify: .Center }) { mut v => spinner(mut v, "spin", 20.0, l.faint) } }
+        }
+        v.describe(0, "Terminal")
+        v.on_input { move e => pressed(s.place, e) }
+    }
+}
+
+fn place_head(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    v.row("head", ui.Box { w: pt(w), h: pt(PLACE_HEAD - 1.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 14.0, right: 14.0 } }) { mut v =>
+        icon_button(mut v, l, "back", "Back to the thread", .Back, false, .Escape)
+        v.col("what", ui.Box { w: .Hug, gap: 2.0, pad: ui.Insets { left: 6.0 } }) { mut v =>
+            line(mut v, "t", if s.card(s.open) is .Some(c) { c.title } else { "" }, READ, SEMIBOLD, l.text, w - 290.0)
+            words(mut v, "sub", if s.page == .Ports { "What this thread’s folder serves" } else { "In this thread’s folder" }, LABEL, REGULAR, l.faint)
+        }
+        v.space()
+        pill(mut v, l, "terminal", "Terminal", .Terminal, s.page == .Terminal, .Place(.Terminal))
+        let n: u64 = s.place.ports.len()
+        pill(mut v, l, "ports", if n > 0 { "Ports ($n)" } else { "Ports" }, .Globe, s.page == .Ports, .Place(.Ports))
+    }
+    v.rect("rule", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
+}
+
+/// The terminals of this thread, side by side.
+priv fn tabs(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    v.row("tabs", ui.Box { w: pt(w), h: pt(TABS_H - 1.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 14.0, right: 14.0 } }) { mut v =>
+        if s.place.doubt != 0 {
+            words(mut v, "sure", "End this terminal and everything that runs in it?", ROW, REGULAR, l.text)
+            v.spacer("gap", pt(8.0), pt(1.0))
+            push_button(mut v, l, "yes", "End it", "", .Primary, .Place(.End(s.place.doubt)))
+            push_button(mut v, l, "no", "Keep it", "", .Quiet, .Place(.Doubt(0)))
+            return
+        }
+        let most: f32 = std.num.min((w - 90.0) / std.num.max(s.place.list.len(), 1).to_f32() - 48.0, 190.0)
+        for i in 0..s.place.list.len() {
+            let id: i64 = s.place.list[i].id
+            let on: bool = id == s.place.shown && s.place.want != .New
+            let name: str = s.place.name(i)
+            v.row("t$id", ui.Box { w: .Hug, h: pt(28.0), align: .Center, gap: 2.0, style: v.style(ui.Style { corners: .Capsule, pad: ui.Insets { left: 11.0, right: 4.0 }, bg: if on { .Some(l.tint(0.08)) } else { .None }, hover_bg: .Some(l.tint(if on { 0.08 } else { 0.045 })) }) }) { mut v =>
+                v.on_click(.Place(.Take(id)))
+                let wide: f32 = std.num.min(std.f32.ceil(v.measure_text(name, ui.Font.sized(LABEL, if on { MEDIUM } else { REGULAR }))) + 1.0, most)
+                line(mut v, "t", name, LABEL, if on { MEDIUM } else { REGULAR }, if on { l.text } else { l.soft }, wide)
+                v.row("x", ui.Box { w: pt(22.0), h: pt(22.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, hover_bg: .Some(l.tint(0.1)) }) }) { mut v =>
+                    v.on_click(.Place(.Doubt(id)))
+                    icon(mut v, "g", .Close, 11.0, l.soft)
+                }
+                v.describe(0, "End $name")
+            }
+            v.describe(if on { ui.SELECTED } else { 0 }, "")
+        }
+        icon_button(mut v, l, "new", "New terminal", .Plus, false, .Place(.New))
+    }
+    v.rect("under", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
+}
+
+/// Said where the terminal is, or over what is left of it.
+priv fn over(mut v: ui.View<Msg>, l: Look, why: str, way: Option<(str, PlaceMsg)>, w: f32, left: bool) {
+    let room: f32 = std.num.min(w - 220.0, 460.0)
+    v.col("over", ui.Box { w: .Fill, h: .Fill, justify: if left { .End } else { .Center }, pad: ui.Insets { bottom: 18.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.row("line", ui.Box { justify: .Center }) { mut v =>
+            let card: ui.Style = if left { ui.Style { pad: ui.Insets { left: 16.0, top: 9.0, right: if way is .Some(_) { 9.0 } else { 16.0 }, bottom: 9.0 }, ..l.sheet(14.0) } } else { ui.Style {} }
+            v.row("card", ui.Box { w: .Hug, align: .Center, gap: 14.0, style: v.style(card) }) { mut v =>
+                let wide: f32 = std.num.min(v.measure_text(why, ui.Font.sized(ROW, REGULAR)) + 2.0, room)
+                plain(mut v, l, "t", why, ROW, 19.0, if left { l.text } else { l.soft }, wide)
+                if way is .Some((label, msg)) { push_button(mut v, l, "do", label, "", .Plain, .Place(msg.clone())) }
+            }
+        }
+    }
+}
+
+// ---- keys and the mouse ----
+
+priv fn key_mods(m: ui.Mods) -> vt.KeyMods { vt.KeyMods { shift: m.shift, alt: m.opt, ctrl: m.ctrl, super_key: m.cmd } }
+
+priv fn key_named(k: ui.KeyIn) -> Option<vt.Key> {
+    match k {
+        .Tab => .Some(.Tab), .Enter => .Some(.Enter), .Escape => .Some(.Escape), .Backspace => .Some(.Backspace), .Delete => .Some(.Delete), .Space => .Some(.Char(32)),
+        .Home => .Some(.Home), .End => .Some(.End), .PageUp => .Some(.PageUp), .PageDown => .Some(.PageDown),
+        .Left => .Some(.Left), .Right => .Some(.Right), .Up => .Some(.Up), .Down => .Some(.Down),
+        .F { n } => .Some(.F(n)),
+        .Char { ch } => .Some(.Char(ch)),
+        _ => .None,
+    }
+}
+
+/// What the shell's line editor does for a key that other places on the Mac know.
+priv fn as_on_mac(k: ui.KeyIn, m: ui.Mods) -> str {
+    if m.ctrl || m.shift { return "" }
+    match k {
+        .Left => if m.opt && !m.cmd { "\x1bb" } else if m.cmd && !m.opt { "\x01" } else { "" },
+        .Right => if m.opt && !m.cmd { "\x1bf" } else if m.cmd && !m.opt { "\x05" } else { "" },
+        .Backspace => if m.cmd && !m.opt { "\x15" } else { "" },
+        _ => "",
+    }
+}
+
+/// Turns what the window noticed into what a terminal understands. What is left to the window is what has
+/// ⌘ in it and no meaning here.
+priv fn pressed(p: Place, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let at: u64 = e.time_ns
+    let mods: vt.KeyMods = key_mods(e.mods)
+    let (col, row): (u64, u64) = p.cell_at(e.x, e.y)
+    let input: ui.terminal.PaneInput = match e.kind {
+        .Focus => .Focus(true),
+        .Blur => .Focus(false),
+        .Text { text } => .Commit { text: text.clone(), composed: false },
+        .Composing { text, caret } => .Preedit { text: text.clone(), cursor: caret },
+        .Down { button, clicks } => .PointerDown { button: button_of(button), col, row, x_pt: e.x, y_pt: e.y, clicks: if clicks == 1 { .Single } else if clicks == 2 { .Double } else { .Triple }, mods },
+        .Up { button } => .PointerUp { button: button_of(button), col, row, x_pt: e.x, y_pt: e.y, mods },
+        .Cancel => .PointerUp { button: .Left, col, row, x_pt: e.x, y_pt: e.y, mods },
+        .Move => { if !p.wants_moves(e.mods.cmd) { return .Pass }; .PointerMove { col, row, x_pt: e.x, y_pt: e.y, mods } },
+        .Wheel { dy, precise, .. } => {
+            // A wheel that clicks moves three lines at a time.
+            let lines: f32 = if precise { -dy / CELL_H } else if dy > 0.0 { -3.0 } else if dy < 0.0 { 3.0 } else { 0.0 }
+            return .Send(.Place(.Wheel { lines, x: e.x, y: e.y, mods, now_ns: at }))
+        },
+        .Key { key, repeat } => {
+            // The keys belong to what is being composed until that is done.
+            if p.marked { return .Pass }
+            if e.mods.cmd && !e.mods.ctrl && !e.mods.opt && key is .Char { ch } {
+                if ch == 'c' { return .Send(.Place(.Press(.Copy, at))) }
+                if ch == 'v' { return .Send(.Place(.Press(.Paste(""), at))) }
+                if ch == 'f' { return .Send(.Place(.Press(.OpenFind, at))) }
+            }
+            let known: str = as_on_mac(key, e.mods)
+            if known.len() > 0 && !p.full_screen() { return .Send(.Place(.Press(.Commit { text: known, composed: true }, at))) }
+            if e.mods.cmd { return .Pass }
+            // Letters come as text, with what Option makes of them.
+            if key is .Char { .. } && !e.mods.ctrl { return .Pass }
+            let .Some(k) = key_named(key) else { return .Pass }
+            .Key(vt.KeyEvent { key: k, mods, action: if repeat { .Repeat } else { .Press }, text: if key is .Space && !e.mods.ctrl && !e.mods.opt { " " } else { "" } })
+        },
+        _ => return .Pass,
+    }
+    .Send(.Place(.Press(input, at)))
+}
+
+priv fn button_of(b: ui.Button) -> vt.MouseButton { match b { .Left => .Left, .Right => .Right, .Middle => .Middle } }
+
+/// Whether it matters where the mouse is. Otherwise moving it would draw the window for nothing.
+priv fn Place.wants_moves(p: Place, cmd: bool) -> bool {
+    if p.pane.len() == 0 { return false }
+    cmd || p.pane[0].hover is .Some(_) || !(p.pane[0].drag is .None) || !(p.pane[0].term.modes().mouse_tracking is .None)
+}
+
+/// Whether a program has the whole screen, and with it all the keys.
+priv fn Place.full_screen(p: Place) -> bool { p.pane.len() > 0 && p.pane[0].term.modes().screen is .Alternate }

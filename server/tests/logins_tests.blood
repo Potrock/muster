@@ -1,0 +1,421 @@
+/// Signing agents in and out from the app, with scripts played as the programs. No real login is
+/// touched here: the scripts keep theirs as a file in a folder of the test's own.
+namespace muster.tests
+
+/// Claude Code's `auth` commands. `mode` says how it behaves this time.
+const PLAYED_CLAUDE: str = r#"#!/bin/sh
+mode=$(cat "$HOME/mode" 2>/dev/null)
+case "$1 $2" in
+"auth status")
+  if [ -f "$HOME/in" ]; then echo '{'; echo '  "loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max", "email": "ana@secret.example", "orgName": "Hidden"'; echo '}'; exit 0; fi
+  echo '{ "loggedIn": false, "authMethod": "none" }'; exit 1;;
+"auth logout")
+  [ "$mode" = clings ] || rm -f "$HOME/in"; exit 0;;
+"auth login")
+  echo "$BROWSER" > "$HOME/browser"
+  if [ "$mode" = mute ]; then sleep 300; fi
+  if [ "$mode" = elsewhere ]; then echo "visit: http://claude.ai/x https://evil.example/claude.ai https://claude.ai.evil.example/ https://claude.ai@evil.example/ "; sleep 300; fi
+  if [ "$mode" = stubborn ]; then
+    trap '' TERM
+    perl -e 'setpgrp(0,0); $SIG{TERM}="IGNORE"; sleep 300' &
+    echo $! > "$HOME/helper"; echo $$ > "$HOME/leader"
+  fi
+  echo "Opening browser to sign in…"
+  printf "If the browser didn't open, visit: https://claude.com/cai/oauth/auth"; sleep 0.4; echo "orize?code=true&state=s1"
+  printf "Paste code here if prompted > "
+  while read -r code; do
+    printf '%s' "$code" > "$HOME/pasted"
+    if [ "$code" = 'good#s1' ]; then touch "$HOME/in"; echo "Login successful. $code"; exit 0; fi
+    if [ "$code" != 'short' ]; then echo "Login failed: $code is wrong" >&2; exit 1; fi
+    echo "That doesn't look like the full code"
+  done
+  exit 1;;
+esac
+"#
+
+/// The Codex app server, as far as accounts go.
+const PLAYED_CODEX: str = r#"#!/bin/sh
+mode=$(cat "$HOME/mode" 2>/dev/null)
+while read -r line; do
+  case "$line" in
+  *account/read*) if [ -f "$HOME/in" ]; then echo '{"id":2,"result":{"account":{"type":"chatgpt","email":"ana@secret.example","planType":"plus"},"requiresOpenaiAuth":true}}'; else echo '{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}'; fi;;
+  *account/logout*) rm -f "$HOME/in"; echo '{"id":2,"result":{}}';;
+  *account/login/start*)
+    if [ "$mode" = off ]; then echo '{"id":2,"error":{"code":-32600,"message":"device code login is not enabled, token sk-hidden"}}'; continue; fi
+    echo '{"id":2,"result":{"type":"chatgptDeviceCode","loginId":"l1","verificationUrl":"https://auth.openai.com/codex/device","userCode":"ABCD-12345"}}'
+    if [ "$mode" = refused ]; then echo '{"method":"account/login/completed","params":{"loginId":"l1","success":false,"error":"denied sk-hidden"}}'; continue; fi
+    echo '{"method":"account/login/completed","params":{"loginId":"another","success":true,"error":null}}'
+    while [ ! -f "$HOME/approved" ]; do sleep 0.1; done
+    touch "$HOME/in"; echo '{"method":"account/login/completed","params":{"loginId":"l1","success":true,"error":null}}';;
+  *initialize*) echo '{"id":1,"result":{}}';;
+  esac
+done
+"#
+
+/// Antigravity: the protocol for looking and leaving, and words for a person when it signs in.
+const PLAYED_AGY_LOGIN: str = r#"#!/bin/sh
+case "$*" in
+*--login)
+  echo "Open this URL in a browser to sign in with Google:"; echo; echo "  https://accounts.google.com/o/oauth2/auth?client_id=1&state=2"; echo
+  echo "Paste the authorization code (or full callback URL) and press Enter:"
+  read -r code
+  [ "$code" = "http://localhost:1/?code=4/abc&state=2" ] || exit 1
+  touch "$GEMINI_HOME/in"; exit 0;;
+esac
+while read -r line; do
+  case "$line" in
+  *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}';;
+  *'"authenticate"'*) if [ -f "$GEMINI_HOME/in" ]; then echo '{"jsonrpc":"2.0","id":2,"result":{}}'; else echo "Open the following link to authenticate" >&2; sleep 300; fi;;
+  *'"logout"'*) rm -f "$GEMINI_HOME/in"; echo '{"jsonrpc":"2.0","id":2,"result":{}}';;
+  esac
+done
+"#
+
+fn put_script(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let bytes: [u8] = text
+    std.sys.Fs.write(path, bytes.to_vec())?
+    let cmd: std.sys.Command = std.sys.command("/bin/chmod")
+    for a in ["755", path.clone()] { std.sys.arg(mut cmd, a) }
+    let _ = std.sys.run_bytes(cmd, 100)?
+}
+
+/// An office where all three programs are played from `root`.
+fn played_office(root: str) -> muster.Office needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    put_script("$root/claude", PLAYED_CLAUDE)?
+    put_script("$root/codex", PLAYED_CODEX)?
+    put_script("$root/agy", PLAYED_AGY_LOGIN)?
+    let agents: Vec<muster.Agent> = []
+    for a in muster.known_agents() { let b: muster.Agent = a.clone(); b.program = "$root/${a.program}"; agents.push(b) }
+    muster.Office { agents, work: "$root/work", env: ["PATH=/usr/bin:/bin", "HOME=$root", "BROWSER=/usr/bin/open"], tools_url: "http://127.0.0.1:1/mcp", profile: "$root/antigravity" }
+}
+
+fn doorman() -> muster.wire.Doors.Client { muster.wire.Doors.Client { base: "http://local" } }
+
+fn login_of(pass: str, agent: str) -> muster.wire.Login needs { http.Call } fails { http.ClientError } {
+    doorman().logins(pass)?.logins.find({ l => l.agent == agent }) ?? muster.wire.Login { agent: "nobody", name: "" }
+}
+
+/// Waits until the sign-in or sign-out of `agent` has come to `stage`, or to an end.
+fn until_stage(pass: str, agent: str, stage: str) -> muster.wire.Login needs { http.Call, std.sys.Clock } fails { http.ClientError } {
+    let l: muster.wire.Login = login_of(pass, agent)?
+    for _ in 0..150 {
+        if l.stage == stage || ["done", "failed", "late", "left", "stayed"].any({ s => s == l.stage }) { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+        l = login_of(pass, agent)?
+    }
+    l
+}
+
+/// Waits until the server knows whether `agent` is signed in.
+fn until_known(pass: str, agent: str) -> muster.wire.Login needs { http.Call, std.sys.Clock } fails { http.ClientError } {
+    let l: muster.wire.Login = login_of(pass, agent)?
+    for _ in 0..150 {
+        if l.state.len() > 0 { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+        l = login_of(pass, agent)?
+    }
+    l
+}
+
+fn set_mode(root: str, mode: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("$root/mode", mode)? }
+
+fn is_running(pid: str) -> bool needs { std.sys.Process } { muster.started(pid.trim()).len() > 0 }
+
+test "links are only passed on when they are https and lead to the program's own place" {
+    let places: Vec<str> = ["claude.ai", "claude.com"]
+    for good in ["https://claude.ai/oauth/authorize?a=b&c=d#e", "https://claude.ai", "https://www.claude.com/x", "https://claude.ai?x=@y"] { assert muster.safe_link(good, places) }
+    for bad in ["http://claude.ai/x", "HTTPS://claude.ai/x", "https://", "https://evil.example/claude.ai", "https://claude.ai.evil.example/", "https://notclaude.ai/", "https://claude.ai@evil.example/", "https://evil.example\\.claude.ai/", "https://claude.ai:8443/x", "https://claude.ai/a b", "https://claude.ai/\"x", "javascript:alert(1)//https://claude.ai/", "file:///etc/passwd", "https://CLAUDE.ai/", "https://claude.ai/\u{1b}[0m"] {
+        assert !muster.safe_link(bad, places)
+    }
+    let long: str = "https://claude.ai/"
+    for _ in 0..5_000 { long.push("a") }
+    assert !muster.safe_link(long, places)
+    assert muster.find_link("see https://docs.example/x or https://claude.ai/go?x=1\nPaste", places) == "https://claude.ai/go?x=1"
+    assert muster.find_link("\u{1b}]8;;https://claude.ai/go\u{7}here", places) == "https://claude.ai/go"
+    // It may go on in the next piece.
+    assert muster.find_link("visit https://claude.ai/g", places) == ""
+}
+
+test "a code is one line of plain characters and not endless" {
+    for good in ["abc#def", "4/0AX-y_z", "http://localhost:1/?code=4/abc&state=2", "$$(reboot)"] { assert muster.is_code(good) }
+    for bad in ["", "a b", "a\nb", "a\u{3}", "a\u{1b}[A", "é"] { assert !muster.is_code(bad) }
+    let long: str = ""
+    for _ in 0..4_097 { long.push("a") }
+    assert !muster.is_code(long)
+}
+
+/// The server's output, kept in a file to look through afterwards.
+layer Overheard(root: str): std.sys.Stdio needs { std.sys.Fs } {
+    fn read_in(mut _b: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(b: [u8]) fails { std.sys.IoError } { note_down("$root/log", b)? }
+    fn write_err_bytes(b: [u8]) fails { std.sys.IoError } { note_down("$root/log", b)? }
+    fn eprintln(s: str) { note_down("$root/log", s) ?? () }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+fn note_down(path: str, b: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<u8> = std.sys.Fs.read(path) ?? []
+    for x in b { all.push(x) }
+    std.sys.Fs.write(path, all)?
+}
+
+/// Tells one of the stories below over the API, with a server of its own.
+fn on_stage(hall: std.sync.Mutex<Vec<muster.Door>>, o: muster.Office, root: str, story: str) needs { std.sys.Host } fails { http.ClientError, http.RouteConflict, sql.Error, muster.Refused, std.os.Errno, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: o.agents.clone() }), muster.wire.Api.App, muster.Porch(hall), muster.WithDoors, http.Call.Loopback } {
+        match story {
+            n if n == "claude" => claude_story(hall, root)?,
+            n if n == "failing" => failing_story(hall, root)?,
+            n if n == "codex" => codex_story(hall, root)?,
+            _ => antigravity_story(hall, root)?,
+        }
+    }
+}
+
+fn claude_story(hall: std.sync.Mutex<Vec<muster.Door>>, root: str) needs { http.Call, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { http.ClientError, sql.Error, muster.Refused, std.os.Errno, std.sys.IoError, std.Malformed } {
+    let _ = crew()?
+    let ana: str = pass_for("ana")?
+    let ben: str = pass_for("ben")?
+    assert until_known(ana, "claude")?.state == "out"
+    let seen: muster.wire.Logins = doorman().logins(ben)?
+    assert !seen.may && seen.keeper == "Ana Ortiz" && doorman().logins(ana)?.may
+
+    // Ben may look and nothing else.
+    let (code, why): (u16, str) = try { doorman().begin("claude", ben)?; (204, "") } catch { e => refusal(e) }
+    assert code == 403 && why.contains("Ana Ortiz")
+
+    doorman().begin("claude", ana)?
+    let twice: u16 = try { doorman().begin("claude", ana)?; 204 } catch { e => refusal(e).0 }
+    assert twice == 400
+    let l: muster.wire.Login = until_stage(ana, "claude", "waiting")?
+    assert l.link == "https://claude.com/cai/oauth/authorize?code=true&state=s1" && l.asks && !l.sent && l.code == ""
+    let other: muster.wire.Login = login_of(ben, "claude")?
+    assert other.stage == "waiting" && other.who == "Ana Ortiz" && other.link == "" && !other.asks && other.attempt == 0
+    let stolen: u16 = try { doorman().hand_in("claude", ben, muster.wire.LoginWord { attempt: l.attempt, code: "good#s1" })?; 204 } catch { e => refusal(e).0 }
+    let ended: u16 = try { doorman().cancel("claude", ben, muster.wire.LoginWord { attempt: l.attempt })?; 204 } catch { e => refusal(e).0 }
+    assert stolen == 403 && ended == 403
+
+    // What does not look like a code never reaches the program.
+    let odd: u16 = try { doorman().hand_in("claude", ana, muster.wire.LoginWord { attempt: l.attempt, code: "good\n#s1" })?; 204 } catch { e => refusal(e).0 }
+    let stale: u16 = try { doorman().hand_in("claude", ana, muster.wire.LoginWord { attempt: l.attempt - 1, code: "good#s1" })?; 204 } catch { e => refusal(e).0 }
+    assert odd == 400 && stale == 404 && !std.sys.Fs.exists("$root/pasted")?
+
+    // A code that was cut short can be pasted again.
+    doorman().hand_in("claude", ana, muster.wire.LoginWord { attempt: l.attempt, code: "short" })?
+    std.sys.Clock.sleep(std.time.millis(700))
+    assert login_of(ana, "claude")?.stage == "waiting" && login_of(ana, "claude")?.sent
+    doorman().hand_in("claude", ana, muster.wire.LoginWord { attempt: l.attempt, code: " good#s1 " })?
+    let done: muster.wire.Login = until_stage(ana, "claude", "done")?
+    assert done.stage == "done" && done.state == "in" && done.kind == "Claude Max" && done.link == ""
+    assert muster.newly_in(hall, "claude") && !muster.newly_in(hall, "claude")
+    assert std.sys.Fs.read_text("$root/browser")?.trim() == "/usr/bin/true"
+
+    doorman().end("claude", ana)?
+    let left: muster.wire.Login = until_stage(ana, "claude", "left")?
+    assert left.stage == "left" && left.state == "out"
+    assert !std.sys.Fs.exists("$root/logins/claude")?
+}
+
+fn failing_story(hall: std.sync.Mutex<Vec<muster.Door>>, root: str) needs { http.Call, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { http.ClientError, sql.Error, muster.Refused, std.os.Errno, std.sys.IoError, std.Malformed } {
+    let _ = crew()?
+    let ana: str = pass_for("ana")?
+    doorman().begin("claude", ana)?
+    let l: muster.wire.Login = until_stage(ana, "claude", "waiting")?
+    doorman().hand_in("claude", ana, muster.wire.LoginWord { attempt: l.attempt, code: "wrong#s1" })?
+    let failed: muster.wire.Login = until_stage(ana, "claude", "failed")?
+    assert failed.stage == "failed" && failed.why.contains("did not accept") && !failed.why.contains("wrong#s1")
+    let over: u16 = try { doorman().hand_in("claude", ana, muster.wire.LoginWord { attempt: l.attempt, code: "good#s1" })?; 204 } catch { e => refusal(e).0 }
+    assert over == 409
+
+    for mode in ["mute", "elsewhere"] {
+        set_mode(root, mode)?
+        doorman().begin("claude", ana)?
+        let none: muster.wire.Login = until_stage(ana, "claude", "failed")?
+        assert none.stage == "failed" && none.link == "" && none.why.contains("did not say where")
+    }
+
+    // It and a helper that left its group ignore being asked to stop.
+    set_mode(root, "stubborn")?
+    doorman().begin("claude", ana)?
+    let slow: muster.wire.Login = until_stage(ana, "claude", "late")?
+    assert slow.stage == "late" && slow.why.contains("in time")
+    assert !is_running(std.sys.Fs.read_text("$root/leader")?) && !is_running(std.sys.Fs.read_text("$root/helper")?)
+
+    doorman().begin("claude", ana)?
+    let again: muster.wire.Login = until_stage(ana, "claude", "waiting")?
+    assert again.stage == "waiting" && again.attempt > slow.attempt
+    let helper: str = std.sys.Fs.read_text("$root/helper")?
+    assert is_running(helper)
+    doorman().cancel("claude", ana, muster.wire.LoginWord { attempt: again.attempt })?
+    assert login_of(ana, "claude")?.stage == "cancelled" && login_of(ana, "claude")?.link == ""
+    for _ in 0..60 { if !is_running(helper) { break }; std.sys.Clock.sleep(std.time.millis(100)) }
+    assert !is_running(helper)
+
+    set_mode(root, "clings")?
+    std.sys.write_text("$root/in", "")?
+    doorman().end("claude", ana)?
+    let stayed: muster.wire.Login = until_stage(ana, "claude", "stayed")?
+    assert stayed.stage == "stayed" && stayed.state == "in" && stayed.why.contains("still signed in")
+}
+
+fn codex_story(hall: std.sync.Mutex<Vec<muster.Door>>, root: str) needs { http.Call, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { http.ClientError, sql.Error, muster.Refused, std.os.Errno, std.sys.IoError } {
+    let _ = crew()?
+    let ana: str = pass_for("ana")?
+    for (mode, words) in [("off", "security settings"), ("refused", "did not accept")] {
+        set_mode(root, mode)?
+        doorman().begin("codex", ana)?
+        let no: muster.wire.Login = until_stage(ana, "codex", "failed")?
+        assert no.stage == "failed" && no.why.contains(words) && !no.why.contains("sk-hidden")
+    }
+    set_mode(root, "")?
+    doorman().begin("codex", ana)?
+    let l: muster.wire.Login = until_stage(ana, "codex", "waiting")?
+    assert l.link == "https://auth.openai.com/codex/device" && l.code == "ABCD-12345" && !l.asks
+    let unasked: u16 = try { doorman().hand_in("codex", ana, muster.wire.LoginWord { attempt: l.attempt, code: "x" })?; 204 } catch { e => refusal(e).0 }
+    assert unasked == 409
+    std.sys.write_text("$root/approved", "")?
+    let done: muster.wire.Login = until_stage(ana, "codex", "done")?
+    assert done.stage == "done" && done.state == "in" && done.kind == "ChatGPT Plus" && done.code == ""
+    doorman().end("codex", ana)?
+    assert until_stage(ana, "codex", "left")?.state == "out"
+}
+
+fn antigravity_story(hall: std.sync.Mutex<Vec<muster.Door>>, root: str) needs { http.Call, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { http.ClientError, sql.Error, muster.Refused, std.os.Errno, std.sys.IoError } {
+    let _ = crew()?
+    let ana: str = pass_for("ana")?
+    assert until_known(ana, "antigravity")?.state == "out"
+    doorman().begin("antigravity", ana)?
+    let l: muster.wire.Login = until_stage(ana, "antigravity", "waiting")?
+    assert l.link.starts_with("https://accounts.google.com/") && l.asks
+    doorman().hand_in("antigravity", ana, muster.wire.LoginWord { attempt: l.attempt, code: "http://localhost:1/?code=4/abc&state=2" })?
+    let done: muster.wire.Login = until_stage(ana, "antigravity", "done")?
+    assert done.stage == "done" && done.state == "in" && done.kind == "Google account"
+    assert std.sys.Fs.exists("$root/antigravity/in")?
+    doorman().end("antigravity", ana)?
+    assert until_stage(ana, "antigravity", "left")?.state == "out"
+}
+
+test "someone signs Claude Code in and out from far away, and nobody else sees the link or can touch it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("muster-logins") { root =>
+            let o: muster.Office = played_office(root)?
+            let hall: std.sync.Mutex<Vec<muster.Door>> = std.sync.Mutex.new(muster.doors(o))
+            defer { let _ = std.sync.Mutex.into_inner(move hall) }
+            scope {
+                let keeping = fork { provide { std.sys.Host } { provide { Overheard(root) } { muster.keep_door(hall, 0, o, "$root/logins", muster.Patience {}) } } }
+                try { on_stage(hall, o, root, "claude")? } catch { e => { std.tasks.Task.cancel(move keeping); fail e } }
+                std.tasks.Task.cancel(move keeping)
+            }
+            let log: str = std.sys.Fs.read_text("$root/log")?
+            assert log.contains("an agent was signed in") && log.contains("an agent was signed out")
+            for secret in ["good", "short", "https", "state", "secret.example", "Hidden"] { assert !log.contains(secret) }
+        }?
+    }
+}
+
+test "sign-ins fail, run late and are cancelled, and say so without repeating the program" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("muster-logins") { root =>
+            let o: muster.Office = played_office(root)?
+            let hall: std.sync.Mutex<Vec<muster.Door>> = std.sync.Mutex.new(muster.doors(o))
+            defer { let _ = std.sync.Mutex.into_inner(move hall) }
+            scope {
+                let keeping = fork { provide { std.sys.Host } { muster.keep_door(hall, 0, o, "$root/logins", muster.Patience { link_ms: 1_500, login_ms: 3_000 }) } }
+                try { on_stage(hall, o, root, "failing")? } catch { e => { std.tasks.Task.cancel(move keeping); fail e } }
+                std.tasks.Task.cancel(move keeping)
+            }
+        }?
+    }
+}
+
+test "Codex signs in with a code to type there, and only its own word counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("muster-logins") { root =>
+            let o: muster.Office = played_office(root)?
+            let hall: std.sync.Mutex<Vec<muster.Door>> = std.sync.Mutex.new(muster.doors(o))
+            defer { let _ = std.sync.Mutex.into_inner(move hall) }
+            scope {
+                let keeping = fork { provide { std.sys.Host } { muster.keep_door(hall, 1, o, "$root/logins", muster.Patience {}) } }
+                try { on_stage(hall, o, root, "codex")? } catch { e => { std.tasks.Task.cancel(move keeping); fail e } }
+                std.tasks.Task.cancel(move keeping)
+            }
+        }?
+    }
+}
+
+test "Antigravity signs in and out in the folder that is Muster's own" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("muster-logins") { root =>
+            let o: muster.Office = played_office(root)?
+            let hall: std.sync.Mutex<Vec<muster.Door>> = std.sync.Mutex.new(muster.doors(o))
+            defer { let _ = std.sync.Mutex.into_inner(move hall) }
+            scope {
+                let keeping = fork { provide { std.sys.Host } { muster.keep_door(hall, 2, o, "$root/logins", muster.Patience {}) } }
+                try { on_stage(hall, o, root, "antigravity")? } catch { e => { std.tasks.Task.cancel(move keeping); fail e } }
+                std.tasks.Task.cancel(move keeping)
+            }
+        }?
+    }
+}
+
+test "a sign-in ends with the server, and what a server that was cut off left behind ends with the next" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("muster-logins")?
+        defer { dir.close() ?? () }
+        let root: str = "${dir.path()}"
+        let o: muster.Office = played_office(root)?
+        set_mode(root, "stubborn")?
+        let hall: std.sync.Mutex<Vec<muster.Door>> = std.sync.Mutex.new(muster.doors(o))
+        defer { let _ = std.sync.Mutex.into_inner(move hall) }
+        let ana: muster.Member = muster.Member { id: 1, handle: "ana", name: "Ana Ortiz" }
+        hall.with({ mut list => muster.begin_login(mut list, "claude", ana, 5)? })
+        race {
+            provide { std.sys.Host } { muster.keep_door(hall, 0, o, "$root/logins", muster.Patience {}) },
+            provide { std.sys.Host } {
+                for _ in 0..100 { if std.sys.Fs.exists("$root/leader") ?? false { break }; std.sys.Clock.sleep(std.time.millis(100)) }
+                std.sys.Clock.sleep(std.time.millis(200))
+            },
+        }
+        assert !is_running(std.sys.Fs.read_text("$root/leader")?) && !is_running(std.sys.Fs.read_text("$root/helper")?)
+
+        // A program nobody is minding any more, with the note that was left about it.
+        let cmd: std.sys.Command = std.sys.command("/bin/sh")
+        for a in ["-c", "nohup perl -e 'setpgrp(0,0); sleep 300' > /dev/null 2>&1 & echo $$!"] { std.sys.arg(mut cmd, a) }
+        let pid: str = std.sys.decode_utf8_lossy(std.sys.run_bytes(cmd, 100)?.stdout).trim().clone()
+        std.sys.Fs.make_dir_all("$root/logins")?
+        std.sys.write_text("$root/logins/codex", "$pid ${muster.started(pid)}")?
+        // The number of a process that is somebody else's by now does it no harm.
+        std.sys.write_text("$root/logins/claude", "$pid Mon Jan  1 00:00:00 2001")?
+        assert is_running(pid)
+        muster.end_logins("$root/logins")
+        assert !is_running(pid) && !std.sys.Fs.exists("$root/logins/codex")?
+    }
+}
+
+test "agents that are not installed, left out or using a key have nothing to sign in to" {
+    provide { std.sys.Host } {
+        let o: muster.Office = muster.Office { agents: [known("antigravity")], work: "/nowhere", env: ["PATH=/nowhere"], tools_url: "", login: muster.GEMINI_KEY }
+        let list: Vec<muster.Door> = muster.doors(o)
+        let ana: muster.Member = muster.Member { id: 1, handle: "ana", name: "Ana Ortiz" }
+        assert [d.wire(1, 0).state.clone() for d in list] == ["missing", "missing", "in"] && list[2].wire(1, 0).fixed && list[2].wire(1, 0).kind == "Gemini API key"
+        for (agent, words) in [("claude", "not installed"), ("antigravity", "uses a key"), ("nobody", "missing")] {
+            let why: str = try { muster.begin_login(mut list, agent, ana, 1)?; "" } catch { muster.Refused.Invalid { why } => why, _ => "missing" }
+            assert why.contains(words)
+        }
+        list[0].presence = .Unused
+        assert list[0].wire(1, 0).state == "unused"
+    }
+}
+
+test "a turn that failed for want of a sign-in says which agent, for the app to offer it" {
+    provide { std.sys.Host, sql.sqlite.Memory, muster.Hands.Off, muster.Catalogue([]) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("muster-logins")?
+        defer { dir.close() ?? () }
+        let root: str = "${dir.path()}"
+        set_stage(root)?
+        let c: Crew = crew()?
+        let id: i64 = asked_of_claude(c, "*SIGNEDOUT*")?
+        assert attend_next(office(root, 5_000))?
+        let e: muster.Event = last_event(id)?
+        assert e.kind == "trouble" && e.detail == "sign-in claude"
+    }
+}
