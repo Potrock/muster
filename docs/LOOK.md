@@ -51,6 +51,9 @@ behind what you said yourself, amber for what needs you, red and green for what 
 | `amber` | 8A5200 | F0B95A | What needs you, and nothing else |
 | `red`, `green` | C02439, 086E4D | FF8A90, 58D3A2 | Failed or removed, passed or added |
 
+A project has a colour of its own, one of eight, and it only ever fills a small square: the project's mark. A
+round dot says how a thread stands. That way an orange project is never taken for something that needs you.
+
 All text is at least 4.5 to 1 on what it is written on, `faint` too. Over the window's glass that is
 worked out with a middle grey behind it, which is about what the system's blur makes of a black or a white desktop. The place you are in is marked in ink, not in teal.
 
@@ -86,6 +89,17 @@ worked out with a middle grey behind it, which is about what the system's blur m
   leave the box they are in.
 - **An empty page** says what would be there: an icon in a quiet circle, a few words, one sentence.
 - A window too narrow for the list and the text of a file shows one of them at a time.
+
+## Settings
+
+- **One sentence each.** A name, and under it what it does, where the name does not say so already. Rows that
+  belong together share one card with hairlines between them.
+- **The control says how it is now.** A switch for on or off, a row of words for two to four choices, a button
+  with an arrow for more. What is chosen counts at once.
+- **A project is the exception.** What runs on the server is saved with **Save**, which shows up with **Undo**
+  once something changed. Nothing half-typed ever runs.
+- **What someone may not change** is still shown, as words without a control, with who can change it.
+- What cannot be undone is asked about once, in a panel over the page.
 
 ## The iPhone Duo
 

@@ -130,6 +130,8 @@ fn furnished(page: muster.app.Page, dark: bool, tail: str) -> muster.app.State {
     if page == .Tasks { s.channel = "web/errors" }
     let login: muster.wire.Login = muster.wire.Login { agent: "claude", name: "Claude Code", state: "in", kind: "Max$tail" }
     s.doors = muster.app.DoorState { watching: true, leaving: "claude", known: .Some(muster.wire.Logins { may: true, logins: [login, muster.wire.Login { agent: "codex", name: "Codex", state: "out", stage: "late" }, muster.wire.Login { agent: "agy", name: "Antigravity", state: "missing" }] }) }
+    s.set = settled(tail)
+    if page == .Project { s.desk.keeper = true }
     s.found_for = "it"
     s.find = "it"
     s.found = [muster.wire.Found { thread: 1, title: "Thread 1$tail", who: "Ana Ortiz$tail", kind: "message", text: "Do it", at_ms: 0 }]
@@ -140,7 +142,66 @@ fn furnished(page: muster.app.Page, dark: bool, tail: str) -> muster.app.State {
     s
 }
 
-const PAGES: [muster.app.Page; 11] = [.Inbox, .Thread, .New, .Search, .Schedules, .Board, .Topic, .Tasks, .Agents, .Changes, .Files]
+const PAGES: [muster.app.Page; 12] = [.Inbox, .Thread, .New, .Search, .Schedules, .Board, .Topic, .Tasks, .Agents, .Changes, .Files, .Project]
+
+/// Every setting filled in, with project 1 on its own page and something typed there.
+fn settled(tail: str) -> muster.app.SetState {
+    let folder: str = "/Users/ana/code/web${tail.replace(" ", "-")}"
+    let code: muster.wire.ProjectCode = muster.wire.ProjectCode { folder: folder.clone(), base: "main", fresh: true, setup: "npm install", actions: [muster.wire.Action { name: "Dev server$tail", command: "npm run dev$tail" }] }
+    let look: muster.wire.ProjectLook = muster.wire.ProjectLook { name: "Web$tail", color: 3, mark: "WE", run: muster.wire.Run { model: "claude/opus", access: "ask" } }
+    let device: muster.wire.SignedIn = muster.wire.SignedIn { id: 1, name: "Mac$tail", here: true }
+    let known: muster.wire.Setup = muster.wire.Setup {
+        may: true, keeper: "Ana Ortiz$tail", server: muster.wire.ServerLook { name: "Studio$tail", access: "ask" }, limit: "full", terminals: "first",
+        people: [muster.wire.Teammate { id: 1, handle: "ana", name: "Ana Ortiz$tail", keeper: true }, muster.wire.Teammate { id: 2, handle: "tom${tail.replace(" ", "")}", name: "Tom" }],
+        devices: [device.clone(), muster.wire.SignedIn { id: 2, name: "iPhone$tail", push: true, ..device.clone() }],
+    }
+    let places: muster.wire.Places = muster.wire.Places { path: folder.clone(), up: "/Users/ana/code", repo: true, branches: ["main", "next$tail"], items: [muster.wire.Spot { name: "api$tail", repo: true }, muster.wire.Spot { name: "docs" }], note: "Some are left out." }
+    muster.app.SetState {
+        known: .Some(known), project: 1, look, code, places: .Some(places), server_name: "Studio", path: folder.clone(), new_name: "Web$tail", new_folder: folder, for_new: true,
+        person_name: "Tom$tail", person_handle: "tom", key: "mk_0123456789abcdef0123456789abcdef0123456789abcdef", key_for: "Tom$tail", renaming: 1, title: "Thread$tail", doubt: .Some(.MarkProject { project: 1, mark: "archive" }),
+    }
+}
+
+const SECTIONS: [muster.app.Section; 9] = [.General, .Look, .Alerts, .Projects, .Devices, .People, .Server, .Archive, .Keys]
+const PANELS: [muster.app.Panel; 7] = [.NewProject, .Folder, .NewPerson, .Key, .Doubt, .Rename, .More]
+
+/// The settings on each of their pages, for the keeper and for somebody else, and what floats over them.
+fn all_settings(dark: bool, tail: str) -> Vec<(str, muster.app.State)> {
+    let out: Vec<(str, muster.app.State)> = []
+    for keeper in [true, false] {
+        for section in SECTIONS {
+            let s: muster.app.State = furnished(.Settings, dark, tail)
+            s.desk.keeper = keeper
+            s.set.section = section
+            if s.set.known is .Some(k) { let mine: muster.wire.Setup = k.clone(); mine.may = keeper; s.set.known = .Some(mine) }
+            let gone: muster.wire.Project = s.desk.projects[0].clone()
+            gone.id = 9
+            gone.archived = true
+            s.desk.projects.push(gone)
+            if section == .Archive { for i in 0..s.desk.cards.len() { s.desk.cards[i].archived = true } }
+            out.push(("$section $keeper", s))
+        }
+        let s: muster.app.State = furnished(.Project, dark, tail)
+        s.desk.keeper = keeper
+        out.push(("project $keeper", s))
+        for panel in PANELS {
+            let s: muster.app.State = furnished(.Thread, dark, tail)
+            s.desk.keeper = keeper
+            s.desk.terminals = true
+            s.desk.projects[0].actions = [muster.wire.Action { name: "Dev server$tail", command: "npm run dev" }]
+            s.set.panel = panel
+            out.push(("$panel $keeper", s))
+        }
+    }
+    let by: muster.app.State = furnished(.Inbox, dark, tail)
+    by.desk.prefs.by_project = true
+    out.push(("by project", by))
+    let none: muster.app.State = furnished(.Settings, dark, tail)
+    none.set.old = true
+    none.set.section = .People
+    out.push(("old server", none))
+    out
+}
 
 fn draw(s: muster.app.State, mut v: ui.View<muster.app.Msg>) { muster.app.draw(s, mut v) }
 
@@ -155,6 +216,20 @@ test "no word on a page is fainter than it may be, as the page is really drawn" 
             ui.lint_contrast(w, ui.ContrastConfig { theme: if dark { .Dark } else { .Light } }, mut found)
             let said: Vec<str> = ["${f.detail} ${f.measured}" for f in found]
             assert std.text.join(said, "\n") == ""
+        }
+    }
+}
+
+test "no word in the settings is fainter than it may be either" {
+    for dark in [false, true] {
+        for (name, s) in all_settings(dark, "") {
+            let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, 1240.0, 820.0)
+            let shell: ui.FakeShell = ui.FakeShell {}
+            let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+            let found: Vec<ui.LayoutFinding> = []
+            ui.lint_contrast(w, ui.ContrastConfig { theme: if dark { .Dark } else { .Light } }, mut found)
+            let said: Vec<str> = ["${f.detail} ${f.measured}" for f in found]
+            assert ("$name $dark", std.text.join(said, "\n")) == ("$name $dark", "")
         }
     }
 }
@@ -207,6 +282,17 @@ test "a line is shared so that a long name leaves room for the short ones" {
     assert muster.app.in_rows([900.0, 100.0], 10.0, 215.0) == [(0, 1), (1, 2)]
 }
 
+test "no words run out of the settings either" {
+    for tail in ["", LONG] {
+        for (name, s) in all_settings(false, tail) {
+            let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, 880.0, 560.0)
+            let shell: ui.FakeShell = ui.FakeShell {}
+            for _ in 0..2 { let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw) }
+            assert ("$name", std.text.join(spilled(w), "\n")) == ("$name", "")
+        }
+    }
+}
+
 /// Whether each of `ids` is on the screen that `s` gives.
 fn holds(s: muster.app.State, ids: Vec<ui.Id>) -> Vec<bool> {
     let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, 1240.0, 820.0)
@@ -231,4 +317,10 @@ test "every field the keyboard is moved to is where it is looked for" {
     s = furnished(.New, false, "")
     s.choosing = .Model
     assert holds(s, [muster.app.model_find_id()]) == [true]
+    for panel in [muster.app.Panel.NewProject, .NewPerson, .Rename] {
+        s = furnished(.Settings, false, "")
+        s.set.panel = panel
+        let .Some(at) = muster.app.panel_field(panel) else { assert false; return }
+        assert (panel, holds(s, [at])) == (panel, [true])
+    }
 }

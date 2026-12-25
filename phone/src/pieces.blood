@@ -149,7 +149,7 @@ pub fn chips(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, list: [Chip], wid
     let lines: Vec<Vec<u64>> = [[]]
     let x: f32 = 0.0
     for i in 0..list.len() {
-        let extra: f32 = 30.0 + (if list[i].glyph is .Some(_) || list[i].project > 0 { 23.0 } else { 0.0 }) + (if list[i].dot { 15.0 } else { 0.0 })
+        let extra: f32 = 30.0 + (if list[i].glyph is .Some(_) || list[i].project != 0 { 23.0 } else { 0.0 }) + (if list[i].dot { 15.0 } else { 0.0 })
         let w: f32 = std.f32.ceil(v.measure_text(list[i].label, font)) + extra
         if x > 0.0 && x + w > width { lines.push([]); x = 0.0 }
         lines[lines.len() - 1].push(i)
@@ -169,7 +169,7 @@ priv fn chip(mut v: ui.View<muster.app.Msg>, p: Pen, c: Chip, font: ui.Font, wid
         v.on_click(c.msg.clone())
         v.describe(if c.on { ui.SELECTED } else { 0 }, "")
         if c.glyph is .Some(g) { muster.app.icon(mut v, "g", g, 15.0, if c.on { l.accent } else { l.soft }) }
-        if c.project > 0 { muster.app.chip(mut v, l, "p", c.project, 10.0) }
+        if c.project != 0 { muster.app.chip(mut v, l, "p", c.project, 10.0) }
         muster.app.words(mut v, "t", muster.app.elide(mut v, c.label, font, width - 60.0), p.z(14.5), if c.on { muster.app.MEDIUM } else { muster.app.REGULAR }, if c.on { l.accent } else { l.text })
         if c.dot { muster.app.dot(mut v, "d", 7.0, l.accent) }
     }
@@ -222,7 +222,7 @@ pub fn entry(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, key: str, field:
 }
 
 /// Where text goes: the hint while there is none, and the text itself only where iOS does not draw it.
-priv fn typed(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, field: Field, hint: str, width: f32, height: f32) {
+fn typed(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, field: Field, hint: str, width: f32, height: f32) {
     let text: str = ph.text(field)
     v.col(INK, ui.Box { w: muster.app.pt(width), h: muster.app.pt(height), justify: if field == .Composer { .Start } else { .Center }, style: v.style(ui.Style { clip_children: !p.live }) }) { mut v =>
         // What passes under glass takes a little from the words on it.

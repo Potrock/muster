@@ -131,7 +131,7 @@ fn board_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32)
                         if !s.as_task { callers(mut v, l, s) }
                     }
                     if s.as_task { givers(mut v, l, s, s.whose, col) { who => .Whose(who.clone()) } }
-                    if here is .None && s.desk.projects.len() > 0 { choices(mut v, l, "into", "Agents here work in", project_choices(s), col) }
+                    if here is .None && s.projects().len() > 0 { choices(mut v, l, "into", "Agents here work in", project_choices(s), col) }
                     v.spacer("under-form", pt(1.0), pt(4.0))
                 }
                 let .Some(b) = s.board else { waiting_for(mut v, l, col); return }

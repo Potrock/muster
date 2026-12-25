@@ -3,6 +3,9 @@ namespace muster.app
 
 fn column_width(w: f32) -> f32 { if w - 64.0 > COLUMN { COLUMN } else { w - 64.0 } }
 
+/// How wide a conversation is on a page of `w`.
+fn State.reading_width(s: State, w: f32) -> f32 { if s.desk.prefs.wide { std.num.min(w - 64.0, WIDE) } else { column_width(w) } }
+
 // ---- the inbox ----
 
 fn inbox(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32, h: f32) {
@@ -41,7 +44,7 @@ pub fn underway_line(s: State) -> str {
 
 fn waiting_row(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, w: f32) {
     let word: str = if s.item(c.id) is .Some(i) { first_line(i.word) } else { "" }
-    call_row(mut v, l, "w${c.id}", w, .Pick(c.id), c.title, word, ago(s.now_ms, c.updated_ms)) { mut v => status_mark(mut v, l, c) }
+    call_row(mut v, l, "w${c.id}", w, .Pick(c.id), c.title, word, ago(s.now_ms, c.updated_ms)) { mut v => status_mark(mut v, l, c, s.hue(c.project)) }
 }
 
 /// One line for something that waits: a mark, what it is, the last word on it and when that was.
@@ -78,7 +81,7 @@ fn picked_card(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, w: f
     let card: ui.StyleId = v.style(ui.Style { bg: .Some(l.raised), radius: 20.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), pad: ui.Insets { left: 20.0, right: 20.0, top: 14.0, bottom: 20.0 }, shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: if l.dark { 0.25 } else { 0.06 } })
     v.col("picked", ui.Box { w: pt(w), gap: 14.0, style: card }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            chip(mut v, l, "chip", c.project, 9.0)
+            chip(mut v, l, "chip", s.hue(c.project), 9.0)
             let _ = facts(mut v, [Fact { key: "where", text: project_name(s, c.project), face: REGULAR, color: l.soft }, Fact { key: "at", text: "${c.owner}, ${ago(s.now_ms, c.updated_ms)}", face: REGULAR, color: l.faint }], 8.0, inner - 139.0)
             v.space()
             icon_button(mut v, l, "pin", if c.pinned { "Unpin" } else { "Pin" }, .Pin, c.pinned, .Mark(c.id, if c.pinned { "unpin" } else { "pin" }))
@@ -132,7 +135,7 @@ fn key_bar(mut v: ui.View<Msg>, l: Look, w: f32) {
 // ---- a thread ----
 
 fn thread_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32, h: f32) {
-    let col: f32 = column_width(w)
+    let col: f32 = s.reading_width(w)
     v.col("thread", ui.Box { w: pt(w), h: .Fill, style: panel }) { mut v =>
         let .Some(c) = s.card(s.open) else {
             v.row("wait", ui.Box { w: pt(w), h: .Fill, align: .Center, justify: .Center }) { mut v => spinner(mut v, "spin", 20.0, l.faint) }
@@ -165,12 +168,12 @@ fn thread_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32
 
 fn thread_head(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, w: f32) {
     let tally: muster.wire.Tally = s.tally()
-    let taken: f32 = (if s.desk.terminals { 190.0 } else { 156.0 }) + tally_width(mut v, tally)
+    let taken: f32 = (if s.desk.terminals { 156.0 } else { 122.0 }) + tally_width(mut v, tally)
     v.row("head", ui.Box { w: pt(w), h: pt(58.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 24.0, right: 14.0 } }) { mut v =>
         v.col("what", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
             line(mut v, "t", c.title, READ, SEMIBOLD, l.text, w - taken)
             v.row("sub", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-                chip(mut v, l, "chip", c.project, 8.0)
+                chip(mut v, l, "chip", s.hue(c.project), 8.0)
                 // What does not fit is left out from the end, so that nobody can see it comes early.
                 let said: Vec<Fact> = [Fact { key: "p", text: project_name(s, c.project), face: REGULAR, color: l.soft }]
                 let by: str = s.model_name(c.run, c.agent)
@@ -185,8 +188,7 @@ fn thread_head(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, w: f
         tally_button(mut v, l, tally)
         if s.desk.terminals { icon_button(mut v, l, "terminal", "Terminal", .Terminal, false, .Place(.Terminal)) }
         icon_button(mut v, l, "pin", if c.pinned { "Unpin" } else { "Pin" }, .Pin, c.pinned, .Mark(c.id, if c.pinned { "unpin" } else { "pin" }))
-        icon_button(mut v, l, "snooze", "Snooze", .Snooze, s.snoozing == c.id, .SnoozeMenu(c.id))
-        icon_button(mut v, l, "unread", "Mark as unread", .Inbox, false, .Mark(c.id, "unread"))
+        icon_button(mut v, l, "more", "More", .More, s.set.panel == .More, .Set(.More(c.id)))
     }
 }
 
@@ -298,25 +300,40 @@ fn new_thread(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32)
                 pill(mut v, l, "private", "Only you", .Lock, s.private, .Private(true))
             }
             picker(mut v, l, s, col)
+            starts_from(mut v, l, s, col)
         }
+    }
+}
+
+/// Where the work about to start is done, and the way to change that.
+fn starts_from(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let .Some(p) = s.project_of(s.into) else { return }
+    let base: str = if p.base.len() > 0 { "from ${p.base}" } else { "from the branch that is checked out" }
+    let words_: str = if !p.code { "Starts in an empty folder" } else if p.folder.len() > 0 { "Works in its own copy of ${folder_name(p.folder)}, $base" } else { "Works in its own copy of the code, $base" }
+    v.row("from", ui.Box { w: pt(w), h: pt(30.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 12.0 } }) { mut v =>
+        icon(mut v, "g", if p.code { .Branch } else { .Folder }, 14.0, l.faint)
+        let button: str = "Project settings"
+        let _ = facts(mut v, [Fact { key: "t", text: words_, face: REGULAR, color: l.faint }], 0.0, w - 42.0 - button_width(mut v, button, .Quiet))
+        v.space()
+        push_button(mut v, l, "set", button, "", .Quiet, .Set(.OpenProject(p.id)))
     }
 }
 
 /// Where new work goes.
 fn picker(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
-    if s.desk.projects.len() == 0 { plain(mut v, l, "into", "Add a project in the sidebar first.", ROW, 20.0, l.faint, w) } else { choices(mut v, l, "into", "", project_choices(s), w) }
+    if s.projects().len() == 0 { v.row("into", ui.Box { w: pt(w), align: .Center, gap: 10.0 }) { mut v => push_button(mut v, l, "add", "Add a project first", "", .Plain, .Set(.NewProject)) } } else { choices(mut v, l, "into", "", project_choices(s), w) }
 }
 
-fn project_choices(s: State) -> Vec<Pick> { [Pick { key: "p${p.id}", name: p.name.clone(), on: s.into == p.id, msg: .ChooseProject(p.id), project: p.id } for p in s.desk.projects] }
+fn project_choices(s: State) -> Vec<Pick> { [Pick { key: "p${p.id}", name: p.name.clone(), on: s.into == p.id, msg: .ChooseProject(p.id), project: hue_of(p) } for p in s.projects()] }
 
 /// One choice in a row of them. `project` is 0 when it has no colour of its own.
 fn option(mut v: ui.View<Msg>, l: Look, key: str, name: str, project: i64, on: bool, w: f32, move msg: Msg) {
     let style: ui.Style = ui.Style { corners: .Capsule, bg: if on { .Some(l.tint(0.08)) } else { .None }, pad: ui.Insets.xy(12.0, 0.0), hover_bg: .Some(l.tint(if on { 0.08 } else { 0.045 })), pressed_bg: .Some(l.tint(0.12)) }
     v.row(key, ui.Box { w: pt(w), h: pt(30.0), align: .Center, justify: .Center, gap: 8.0, style: v.style(style) }) { mut v =>
         v.on_click(move msg)
-        if project > 0 { chip(mut v, l, "chip", project, 9.0) }
+        if project != 0 { chip(mut v, l, "chip", project, 9.0) }
         let face: u8 = if on { MEDIUM } else { REGULAR }
-        let most: f32 = w - (if project > 0 { 41.0 } else { 24.0 })
+        let most: f32 = w - (if project != 0 { 41.0 } else { 24.0 })
         let want: f32 = wide(mut v, name, ROW, face)
         line(mut v, "t", name, ROW, face, if on { l.text } else { l.soft }, if want < most { want } else { most })
     }
@@ -413,7 +430,7 @@ fn schedule_card(mut v: ui.View<Msg>, l: Look, s: State, a: muster.wire.Schedule
             line(mut v, "t", a.title, READ, MEDIUM, if a.enabled { l.text } else { l.soft }, room)
             line(mut v, "p", a.prompt, ROW, REGULAR, l.soft, room)
             v.row("sub", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-                chip(mut v, l, "chip", a.project, 8.0)
+                chip(mut v, l, "chip", s.hue(a.project), 8.0)
                 let agent: str = s.model_name(a.run, a.agent)
                 let _ = facts(mut v, [
                     Fact { key: "e", text: "${every(a.every_min)}, ${if a.enabled { until(s.now_ms, a.next_ms) } else { "paused" }}", face: REGULAR, color: l.soft },

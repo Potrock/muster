@@ -1,0 +1,316 @@
+/// Settings and projects on the phone: the way back, the boxes to type in, what floats over a page, and who may do what.
+namespace muster.phone.settings.tests
+
+fn tap(mut p: muster.phone.Phone, move msg: muster.app.Msg) {
+    let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+    p.on(move msg, mut cmds)
+}
+
+/// Opening a project asks for its page in a message of its own, which these tests hand on.
+fn open_project(mut p: muster.phone.Phone, id: i64) { tap(mut p, .Set(.OpenProject(id))); tap(mut p, .Go(.Project)) }
+
+const UNFOLDED: muster.phone.Room = muster.phone.Room { w: 951.0, h: 669.0, top: 0.0, right: 84.0, clock: 867.0, rail: 124.0, crease: .Some(muster.phone.Crease { upright: true, from: 455.5, to: 495.5, bent: false }) }
+const COVER: muster.phone.Room = muster.phone.Room { w: 466.0, h: 678.0, top: 0.0, right: 84.0, clock: 382.0, rail: 88.0 }
+const LONG: str = "Internationalisierungsdienstleistungsgesellschaft for the whole of the northern region and everything after it"
+
+fn settled(keeper: bool) -> muster.phone.Phone {
+    let p: muster.phone.Phone = muster.phone.Phone { live: true }
+    tap(mut p, .Heard(.SignedIn { address: "https://muster.example.com", token: "t" }))
+    let d: muster.wire.Desk = muster.app.nothing()
+    d.beat = 1
+    d.keeper = keeper
+    d.server = "Studio"
+    d.me.id = 1
+    d.me.name = "Ana Ortiz"
+    let acts: Vec<muster.wire.Action> = [muster.wire.Action { name: "Run $i", command: "make $i" } for i in 0..8]
+    d.projects = [muster.wire.Project { id: 1, slug: "web", name: "Web", folder: if keeper { "/code/web" } else { "" }, base: "main", setup: "npm install", actions: acts }, muster.wire.Project { id: 2, slug: "old", name: "Old", archived: true }]
+    d.cards = [muster.wire.Card { id: 7, title: "Put away", project: 1, owner: "Ana Ortiz", private: false, status: "resting", updated_ms: 0, unread: false, follows: true, pinned: false, snoozed: false, archived: true }]
+    tap(mut p, .Heard(.Fresh { desk: d }))
+    p.s.set.known = .Some(muster.wire.Setup {
+        may: keeper, keeper: if keeper { "Ana Ortiz" } else { "Tomas Rey" }, server: muster.wire.ServerLook { name: "Studio", access: "ask" }, limit: "full", terminals: "first",
+        people: [muster.wire.Teammate { id: 1, handle: "ana", name: "Ana Ortiz", keeper }, muster.wire.Teammate { id: 2, handle: "tomas", name: "Tomas Rey", keeper: !keeper }],
+        devices: [muster.wire.SignedIn { id: 1, name: "iPhone", since_ms: 1, here: true }, muster.wire.SignedIn { id: 2, name: "Mac", since_ms: 1 }],
+    })
+    p.s.set.server_name = "Studio"
+    p.s.jobs.clear()
+    p
+}
+
+fn paint(p: muster.phone.Phone, mut v: ui.View<muster.app.Msg>) { muster.phone.screen(p, mut v) }
+
+fn shown(p: muster.phone.Phone) -> ui.Scene<muster.app.Msg> {
+    let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(4096, p.room.w, p.room.h)
+    let shell: ui.FakeShell = ui.FakeShell {}
+    for _ in 0..3 { let _ = w.step_with(p, mut shell, ui.OutlineText {}, paint) }
+    w
+}
+
+/// Everything that can be read on the screen, or heard, with the lines of a sentence put together.
+fn heard(w: ui.Scene<muster.app.Msg>) -> str {
+    let d: ui.engine.Decl = w.slab.v.decl
+    let out: Vec<str> = []
+    for i in 0..d.len() { if d.text_len[i] > 0 { out.push(std.bytes.to_str(d.bytes.view_of()[d.text_at[i].to_u64()..(d.text_at[i] + d.text_len[i]).to_u64()]) ?? "") } }
+    for q in d.paint_texts { out.push((std.bytes.to_str(d.bytes.view_of()[q.byte_off.to_u64()..(q.byte_off + q.byte_len).to_u64()]) ?? "").trim().clone()) }
+    std.text.join(out, " ")
+}
+
+/// The boxes to type in that are on the screen, without those that wait for their page.
+fn boxes(p: muster.phone.Phone) -> Vec<muster.phone.Field> {
+    let w: ui.Scene<muster.app.Msg> = shown(p)
+    [f for f in muster.phone.FIELDS if f is .Of { slot: _ } && w.rect_of(muster.phone.field_id(p, f)) is .Some(_)]
+}
+
+test "the way back from a project leads through the list of them to the page about oneself" {
+    let p: muster.phone.Phone = settled(true)
+    tap(mut p, .Go(.You))
+    tap(mut p, .Set(.Show(.Projects)))
+    assert p.s.page == .Settings && p.s.set.section == .Projects && p.trail.len() == 1
+    open_project(mut p, 1)
+    assert p.s.page == .Project && p.s.set.project == 1 && p.trail.len() == 2
+    tap(mut p, .Go(.Search))
+    tap(mut p, .Escape)
+    assert p.s.page == .Project && p.s.set.project == 1
+    tap(mut p, .Escape)
+    assert p.s.page == .Settings && p.s.set.section == .Projects
+    tap(mut p, .Escape)
+    assert p.s.page == .You && p.trail.len() == 0
+}
+
+test "unfolded, a part of the settings is next to the list and only a project has a way back" {
+    let p: muster.phone.Phone = settled(true)
+    p.room = UNFOLDED
+    tap(mut p, .Go(.You))
+    tap(mut p, .Set(.Show(.Look)))
+    tap(mut p, .Set(.Show(.Projects)))
+    assert p.s.page == .Settings && p.s.set.section == .Projects && p.back_from() is .None
+    open_project(mut p, 1)
+    assert p.back_from() is .Some(_)
+    tap(mut p, .Escape)
+    assert p.s.page == .Settings && p.s.set.section == .Projects && p.back_from() is .None
+}
+
+test "back closes what floats over the settings first, and nothing under it can be typed in" {
+    let p: muster.phone.Phone = settled(true)
+    tap(mut p, .Go(.You))
+    tap(mut p, .Set(.Show(.Projects)))
+    tap(mut p, .Set(.NewProject))
+    assert p.s.set.panel == .NewProject && p.keys == .Take { field: .Of { slot: .NewName } }
+    tap(mut p, .Escape)
+    assert p.s.set.panel == .None && p.s.page == .Settings && p.keys == .Leave
+}
+
+test "every box has its place on the page or the panel that has it" {
+    let p: muster.phone.Phone = settled(true)
+    for room in [muster.phone.Room {}, COVER, UNFOLDED] {
+        p.room = room
+        tap(mut p, .Go(.You))
+        open_project(mut p, 1)
+        let on: Vec<muster.phone.Field> = boxes(p)
+        for slot in [muster.app.Slot.Name, .Mark, .Base, .Setup] { assert on.contains(muster.phone.Field.Of { slot }) }
+        // It has eight commands, of which the first few have boxes. The others stay as they are.
+        for i in 0..muster.phone.COMMANDS { assert on.contains(muster.phone.Field.Of { slot: .ActionName(i) }) && on.contains(muster.phone.Field.Of { slot: .ActionCommand(i) }) }
+        assert heard(shown(p)).contains("2 more commands can be changed on the Mac.")
+        tap(mut p, .Set(.Show(.Server)))
+        p.s.set.server_name = "Studio"
+        assert boxes(p) == [muster.phone.Field.Of { slot: .ServerName }]
+        tap(mut p, .Set(.Show(.Archive)))
+        assert boxes(p) == [muster.phone.Field.Of { slot: .FindArchive }]
+        let cases: [(muster.app.Panel, Vec<muster.phone.Field>); 6] = [
+            (.NewProject, [muster.phone.Field.Of { slot: .NewName }]), (.Folder, [muster.phone.Field.Of { slot: .FolderPath }]),
+            (.NewPerson, [muster.phone.Field.Of { slot: .PersonName }, .Of { slot: .PersonHandle }]), (.Rename, [muster.phone.Field.Of { slot: .Title }]), (.Key, []), (.Doubt, []),
+        ]
+        for i in 0..cases.len() {
+            p.s.set.panel = cases[i].0
+            let on: Vec<muster.phone.Field> = [f for f in boxes(p) if f.on_panel()]
+            assert "${room.w} $on" == "${room.w} ${cases[i].1}"
+        }
+        p.s.set.panel = .None
+    }
+}
+
+test "iOS has a field for every box, in the same order" {
+    let whole: str = ""
+    provide { std.sys.Host } { whole = std.sys.Fs.read_text("phone/ios/Muster/Screen.m") ?? "" }
+    assert whole.len() > 0
+    let list: str = whole.split("enum {\n    Composer")[1].split("};")[0].clone()
+    let names: Vec<str> = ["Composer${std.text.join([n.trim() for n in list.split(",")], " ")}"]
+    let want: Vec<str> = []
+    for f in muster.phone.FIELDS {
+        want.push(match f {
+            .Of { slot } => match slot {
+                .NewName => "NewName", .FolderPath => "FolderPath", .Name => "ProjectName", .Mark => "ProjectMark", .Base => "Base", .Setup => "Setup",
+                .PersonName => "PersonName", .PersonHandle => "PersonHandle", .ServerName => "ServerName", .Title => "ThreadTitle", .FindArchive => "FindArchive",
+                .ActionName(i) => "ActionName$i", .ActionCommand(i) => "ActionCommand$i",
+            },
+            other => "$other".replace("Field.", ""),
+        })
+    }
+    want.push("FieldCount")
+    assert std.text.join(names, " ") == std.text.join(want, " ")
+}
+
+test "what is typed is kept until it is saved, and Return leads on" {
+    let p: muster.phone.Phone = settled(true)
+    open_project(mut p, 1)
+    let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+    p.write(.Of { slot: .ActionName(1) }, "Tests", 0.0, mut cmds)
+    p.write(.Of { slot: .ActionCommand(1) }, "npm test", 0.0, mut cmds)
+    assert p.text(.Of { slot: .ActionName(1) }) == "Tests" && p.s.unsaved()
+    p.submit(.Of { slot: .ActionName(1) }, mut cmds)
+    assert p.keys == .Take { field: .Of { slot: .ActionCommand(1) } } && p.s.unsaved()
+    p.submit(.Of { slot: .ActionCommand(1) }, mut cmds)
+    assert !p.s.unsaved() && p.s.jobs.len() > 0
+}
+
+test "only who set the server up sees what runs on it, and everybody else sees whom to ask" {
+    for (keeper, room) in [(true, muster.phone.Room {}), (false, muster.phone.Room {}), (true, COVER), (false, COVER)] {
+        let p: muster.phone.Phone = settled(keeper)
+        p.room = room
+        open_project(mut p, 1)
+        let words: str = heard(shown(p))
+        assert words.contains("Branch") == keeper && words.contains("New threads start with") == (p.s.desk.models.len() > 0)
+        assert words.contains("Tomas Rey") != keeper
+        tap(mut p, .Set(.Show(.People)))
+        assert heard(shown(p)).contains("Add someone") == keeper && heard(shown(p)).contains("Only Tomas Rey can add someone.") != keeper
+        tap(mut p, .Set(.Show(.Server)))
+        p.s.set.server_name = "Studio"
+        assert (boxes(p).len() == 1) == keeper
+    }
+}
+
+test "an older server is met with a sentence, and the archive works without it" {
+    let p: muster.phone.Phone = settled(true)
+    p.s.set.old = true
+    for section in [muster.app.Section.Look, .Alerts, .General, .Projects, .Devices, .People, .Server] {
+        tap(mut p, .Set(.Show(section)))
+        p.s.set.old = true
+        assert heard(shown(p)).contains("Your server is older than this app")
+    }
+    tap(mut p, .Set(.Show(.Archive)))
+    p.s.set.old = true
+    assert heard(shown(p)).contains("Put away")
+}
+
+test "a project that is put away is left, and one that was added while starting a thread is for that" {
+    let p: muster.phone.Phone = settled(true)
+    tap(mut p, .Go(.You))
+    tap(mut p, .Set(.Show(.Projects)))
+    open_project(mut p, 1)
+    tap(mut p, .Set(.Doubt(.MarkProject { project: 1, mark: "archive" })))
+    assert p.s.set.panel == .Doubt
+    tap(mut p, .Set(.Sure))
+    assert p.s.set.panel == .None && p.s.page == .Settings && p.s.set.section == .Projects
+    tap(mut p, .Go(.New))
+    tap(mut p, .Heard(.Tuned { what: .Added { project: 12 } }))
+    assert p.s.page == .New && p.s.into == 12
+}
+
+/// Every word on the screen ends inside its own box and inside the window.
+fn fits(p: muster.phone.Phone) -> str {
+    let w: ui.Scene<muster.app.Msg> = shown(p)
+    for q in w.slab.v.decl.paint_texts {
+        let box: ui.Rect = w.slab.shown.presented[q.node.to_u64()]
+        if q.x + q.w > box.w + 5.0 || box.x + box.w > p.room.w + 0.5 || box.x < -0.5 { return "a text of ${q.w} in a box of ${box.w} at ${box.x}, in a window of ${p.room.w}" }
+    }
+    ""
+}
+
+test "long names stay in their boxes on every shape, also in large type" {
+    for keeper in [true, false] {
+        let p: muster.phone.Phone = settled(keeper)
+        p.live = false
+        let d: muster.wire.Desk = p.s.desk.clone()
+        d.server = LONG
+        d.me.name = LONG
+        d.projects[0].name = LONG
+        d.projects[0].mark = "WWWW"
+        if keeper { d.projects[0].folder = "/code/$LONG" }
+        d.projects[1].name = LONG
+        d.cards[0].title = LONG
+        p.s.desk = d
+        p.s.address = "https://${LONG.replace(" ", "-")}.example.com"
+        if p.s.set.known is .Some(k) {
+            let more: muster.wire.Setup = k.clone()
+            more.server.name = LONG
+            more.keeper = LONG
+            more.people[1].name = LONG
+            more.people[1].handle = LONG.replace(" ", "-")
+            more.devices[1].name = LONG
+            p.s.set.known = .Some(more)
+        }
+        p.s.set.places = .Some(muster.wire.Places { path: "/code/$LONG", up: "/code", repo: true, items: [muster.wire.Spot { name: LONG, repo: true }], note: LONG })
+        p.s.set.key = "k123456789".repeat(9)
+        p.s.set.key_for = LONG
+        for (room, scale) in [(muster.phone.Room {}, 1.0f32), (muster.phone.Room { w: 320.0, h: 568.0 }, 1.0), (COVER, 1.0), (COVER, 1.35), (UNFOLDED, 1.0), (UNFOLDED, 1.35)] {
+            p.room = room
+            p.scale = scale
+            tap(mut p, .Go(.You))
+            assert fits(p) == ""
+            for section in [muster.app.Section.Look, .Alerts, .General, .Projects, .Devices, .People, .Server, .Archive] {
+                tap(mut p, .Set(.Show(section)))
+                assert fits(p) == ""
+            }
+            open_project(mut p, 1)
+            assert fits(p) == ""
+            for panel in [muster.app.Panel.NewProject, .Folder, .NewPerson, .Key, .Doubt, .Rename] {
+                p.s.set.panel = panel
+                p.s.set.doubt = .Some(.NewKey { person: 2, name: LONG })
+                p.s.set.new_folder = "/code/$LONG"
+                assert fits(p) == ""
+            }
+            p.s.set.panel = .None
+        }
+    }
+}
+
+test "everything that can be pressed in the settings is large enough for a thumb" {
+    let p: muster.phone.Phone = settled(true)
+    for room in [muster.phone.Room {}, COVER, UNFOLDED] {
+        p.room = room
+        for section in [muster.app.Section.Look, .Alerts, .General, .Projects, .Devices, .People, .Server, .Archive, .Keys] {
+            // The last one stands for a project.
+            if section == .Keys { open_project(mut p, 1) } else { tap(mut p, .Set(.Show(section))) }
+            let said: Vec<str> = ["${section} ${room.w} ${f.rect.x} ${f.rect.y} ${f.rect.w} ${f.rect.h} ${f.rule} ${f.detail} ${f.measured}" for f in ui.lint_layout(shown(p), ui.LayoutLintConfig { min_hit_pt: 40.0 }) if f.rule == .TinyHitTarget || f.rule == .ZeroSizeInteractive || f.rule == .SiblingOverlap || f.rule == .ContentOverflow || f.rule == .DuplicateSiblingKey]
+            assert std.text.join(said, "\n") == ""
+        }
+    }
+}
+
+test "what new threads of a project start with is chosen in the sheets a thread has" {
+    let p: muster.phone.Phone = settled(false)
+    p.s.desk.models = [muster.wire.Model { id: "claude/opus", agent: "claude", name: "Opus" }]
+    open_project(mut p, 1)
+    assert heard(shown(p)).contains("The last one used")
+    tap(mut p, .Choosing(.Access))
+    assert heard(shown(p)).contains("Full access")
+    tap(mut p, .ChooseAccess("edits"))
+    assert p.s.set.look.run.access == "edits" && p.s.page == .Project
+    tap(mut p, .Choosing(.Nothing))
+    tap(mut p, .ChooseModel("claude/opus"))
+    assert p.s.set.look.run.model == "claude/opus"
+    assert heard(shown(p)).contains("Leave it to whoever starts one")
+}
+
+test "a sheet with one thing to type in brings the keyboard, and keeps it" {
+    for what in [muster.app.SetMsg.Rename(1), .NewProject, .NewPerson] {
+        let p: muster.phone.Phone = settled(true)
+        tap(mut p, .Set(what.clone()))
+        assert p.keys is .Take { .. }
+        tap(mut p, .Set(.Focus))
+        assert p.keys is .Take { .. }
+    }
+    // A sheet has no height yet when it is first drawn, and iOS gives a hidden field nothing.
+    assert !muster.phone.shown_has([muster.phone.Shown { field: 4, x: 0.0, y: 300.0, w: 200.0, h: 26.0, from: 300.0, to: 300.0, size: 17.0, text: .None }], 4)
+    assert muster.phone.shown_has([muster.phone.Shown { field: 4, x: 0.0, y: 300.0, w: 200.0, h: 26.0, from: 300.0, to: 400.0, size: 17.0, text: .None }], 4)
+}
+
+test "a thread that is archived gives way to the list it was opened from" {
+    let p: muster.phone.Phone = settled(true)
+    let thread: i64 = p.s.desk.cards[0].id
+    tap(mut p, .Go(.Threads))
+    tap(mut p, .Open(thread))
+    tap(mut p, .Mark(thread, "archive"))
+    assert p.s.page == .Threads && p.s.desk.cards[0].archived
+}
+
+test "the server lists a phone as a phone" { assert muster.phone.phone_line().device == "iPhone" }

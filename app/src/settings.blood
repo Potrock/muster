@@ -1,0 +1,489 @@
+/// Settings and projects: what the window knows of them, and what it asks of the server. The Mac and the
+/// iPhone share this and draw it each in their own way.
+///
+/// A choice is kept as soon as it is made. What is typed is kept with Return, with Save, or when the page
+/// is left. Whatever the server refuses shows as a notice, and the desk that follows puts things right.
+namespace muster.app
+
+/// The parts of the settings.
+@derive(Copy, Eq, Show)
+pub enum Section { General, Look, Alerts, Projects, Agents, Devices, People, Server, Archive, Keys }
+
+/// Something for the settings part of the server.
+@derive(Eq, Show)
+pub enum Tune {
+    Read,
+    Prefs { ask: muster.wire.Prefs },
+    Server { ask: muster.wire.ServerLook },
+    AddProject { ask: muster.wire.AddProject },
+    Look { project: i64, ask: muster.wire.ProjectLook },
+    Code { project: i64, ask: muster.wire.ProjectCode },
+    MarkProject { project: i64, mark: str },
+    Browse { path: str },
+    AddPerson { ask: muster.wire.NewTeammate },
+    /// A new access key for this member, who is called `name`.
+    NewKey { person: i64, name: str },
+    /// Signs one of this member's devices out, or with 0 all the others.
+    DropDevice { id: i64 },
+}
+
+/// What came of it.
+@derive(Eq, Show)
+pub enum Tuned {
+    Setup { setup: muster.wire.Setup },
+    /// The server is too old for any of this.
+    Old,
+    Added { project: i64 },
+    Places { places: muster.wire.Places },
+    Key { name: str, key: str },
+    Failed { why: str, what: Tune },
+}
+
+/// What floats over the page.
+@derive(Copy, Eq, Show)
+pub enum Panel {
+    None,
+    /// Adding a project, and choosing a folder for it or for the project on screen.
+    NewProject,
+    Folder,
+    NewPerson,
+    /// The access key that was just made. It is never shown again.
+    Key,
+    /// Whether to really do what `doubt` says.
+    Doubt,
+    /// Another title for a thread.
+    Rename,
+    /// What can be done with a thread. Only the Mac shows this.
+    More,
+}
+
+/// A box to type in.
+@derive(Copy, Eq, Show)
+pub enum Slot { NewName, FolderPath, Name, Mark, Base, Setup, ActionName(i64), ActionCommand(i64), PersonName, PersonHandle, ServerName, Title, FindArchive }
+
+pub enum SetMsg {
+    Show(Section),
+    /// Replaces this member's preferences.
+    Prefs(muster.wire.Prefs),
+    Server(muster.wire.ServerLook),
+    OpenProject(i64),
+    /// Replaces how the project on screen looks and what it starts with, or where it works.
+    Look(muster.wire.ProjectLook),
+    Code(muster.wire.ProjectCode),
+    AddAction,
+    DropAction(i64),
+    /// Keeps what was typed on the page, or takes it back.
+    Save,
+    Undo,
+    MarkProject(i64, str),
+    NewProject,
+    MakeProject,
+    /// Shows this folder on the server, to choose one. Empty is the home folder.
+    Browse(str),
+    /// Takes the folder that is shown, or none any more.
+    TakeFolder,
+    NoFolder,
+    NewPerson,
+    MakePerson,
+    /// Asks first.
+    Doubt(Tune),
+    Sure,
+    /// Asks for another title for a thread, and takes it.
+    Rename(i64),
+    Renamed,
+    /// What can be done with a thread, or closes that again.
+    More(i64),
+    /// Starts new work in a project.
+    StartIn(i64),
+    /// Text larger or smaller by a step on the Mac, or as usual with 0.
+    Text(i64),
+    /// Back to where the settings were opened from.
+    Leave,
+    /// Puts the keyboard in the first box of what floats over the page.
+    Focus,
+    /// Closes what floats over the page.
+    Close,
+}
+
+pub struct SetState {
+    pub section: Section = .General,
+    pub known: Option<muster.wire.Setup> = Option.None,
+    pub old: bool = false,
+    pub panel: Panel = .None,
+    pub doubt: Option<Tune> = Option.None,
+    /// The project on its own page, what is typed there, and how that was when it was last kept.
+    pub project: i64 = 0,
+    pub look: muster.wire.ProjectLook = muster.wire.ProjectLook { name: "" },
+    pub code: muster.wire.ProjectCode = muster.wire.ProjectCode {},
+    pub was_look: muster.wire.ProjectLook = muster.wire.ProjectLook { name: "" },
+    pub was_code: muster.wire.ProjectCode = muster.wire.ProjectCode {},
+    /// How it looked before the last change, for when the server refuses that.
+    pub old_look: muster.wire.ProjectLook = muster.wire.ProjectLook { name: "" },
+    /// Where its page was opened from, and where the settings were.
+    pub back: Page = .Settings,
+    pub home: Page = .Inbox,
+    /// The folder being looked at, and whether the server is still reading it.
+    pub places: Option<muster.wire.Places> = Option.None,
+    pub reading: bool = false,
+    pub path: str = "",
+    /// Whether the folder is for the project being added.
+    pub for_new: bool = false,
+    pub new_name: str = "",
+    pub new_folder: str = "",
+    pub person_name: str = "",
+    pub person_handle: str = "",
+    pub server_name: str = "",
+    pub key: str = "",
+    pub key_for: str = "",
+    pub renaming: i64 = 0,
+    pub title: str = "",
+    pub find_archive: str = "",
+}
+
+// ---- the network thread ----
+
+fn Line.settings(l: Line) -> muster.wire.Settings.Http.Client { muster.wire.Settings.Http.Client { base: l.address.clone() } }
+
+/// Asks one thing, and then for whatever may have changed with it.
+fn tune(mut l: Line, what: Tune) -> Vec<News> needs { http.Call } {
+    let out: Vec<News> = []
+    if l.token.len() == 0 { return out }
+    try {
+        let api: muster.wire.Settings.Http.Client = l.settings()
+        let pass: str = l.pass()
+        match what {
+            .Read => {},
+            .Prefs { ask } => api.set_prefs(pass, ask)?,
+            .Server { ask } => api.set_server(pass, ask)?,
+            .AddProject { ask } => out.push(.Tuned { what: .Added { project: api.add_project(pass, ask)?.id } }),
+            .Look { project, ask } => api.set_look(project, pass, ask)?,
+            .Code { project, ask } => api.set_code(project, pass, ask)?,
+            .MarkProject { project, mark } => api.mark_project(project, mark, pass)?,
+            .Browse { path } => { out.push(.Tuned { what: .Places { places: api.places(pass, path)? } }); return out },
+            .AddPerson { ask } => out.push(.Tuned { what: .Key { name: ask.name.clone(), key: api.add_person(pass, ask)?.key } }),
+            .NewKey { person, name } => out.push(.Tuned { what: .Key { name: name.clone(), key: api.new_key(person, pass)?.key } }),
+            .DropDevice { id } => api.drop_device(id, pass)?,
+        }
+        if what is .Read || what is .Server { .. } || what is .AddPerson { .. } || what is .NewKey { .. } || what is .DropDevice { .. } {
+            out.push(.Tuned { what: .Setup { setup: api.setup(pass)? } })
+        }
+    } catch {
+        e => {
+            let (status, why): (u16, str) = reason(e)
+            // A project that is gone answers the same as a server that never heard of any.
+            let old: bool = status == 404 && (what is .Read || what is .Prefs { .. } || what is .Browse { .. } || what is .AddProject { .. })
+            out.push(.Tuned { what: if old { .Old } else { .Failed { why, what: what.clone() } } })
+        },
+    }
+    // The desk says how it really is, whatever became of it.
+    if !(what is .Read) { add_all(mut out, refresh(mut l, true)) }
+    out
+}
+
+// ---- reading ----
+
+pub fn State.project_of(s: State, id: i64) -> Option<muster.wire.Project> { s.desk.projects.find({ p => p.id == id }) }
+
+/// The projects that work can go into.
+pub fn State.projects(s: State) -> Vec<muster.wire.Project> { [p.clone() for p in s.desk.projects if !p.archived] }
+
+/// Which colour a project has, for [[tone]]: one that was chosen, below zero, or else its turn.
+pub fn hue_of(p: muster.wire.Project) -> i64 { if p.color > 0 { -p.color } else { p.id } }
+
+/// The same for a project by its id, which may be gone.
+pub fn State.hue(s: State, project: i64) -> i64 { if s.project_of(project) is .Some(p) { hue_of(p) } else { project } }
+
+/// The emoji or letters of a project, or empty.
+pub fn State.mark_of(s: State, project: i64) -> str { if s.project_of(project) is .Some(p) { p.mark.clone() } else { "" } }
+
+/// Whether something typed on the project's page is not kept yet.
+pub fn State.unsaved(s: State) -> bool { s.set.project != 0 && (s.set.look != s.set.was_look || s.set.code != s.set.was_code) }
+
+/// Threads out of the way, newest first, that match what is being looked for.
+pub fn State.archive(s: State) -> Vec<muster.wire.Card> {
+    let wanted: str = std.text.ascii_lower_str(s.set.find_archive.trim())
+    [c.clone() for c in s.desk.cards if c.archived && (wanted.len() == 0 || std.text.ascii_lower_str(c.title).contains(wanted))]
+}
+
+/// What is asked before `doubt` is done: a title, what comes of it, and the word on the button.
+pub fn State.doubt_words(s: State) -> (str, str, str) {
+    let .Some(what) = s.set.doubt else { return ("", "", "") }
+    match what {
+        .MarkProject { project, .. } => ("Archive ${if s.project_of(project) is .Some(p) { p.name.clone() } else { "this project" }}?", "Its threads leave the lists and its schedules stop. Nothing is deleted, and you can bring it back in Settings.", "Archive"),
+        .NewKey { person, name } => if person == s.desk.me.id { ("Make a new access key for yourself?", "The key you have now stops working, and your other devices are signed out. This one stays signed in.", "Make a new key") }
+            else { ("Make a new access key for $name?", "The old key stops working, and they are signed out everywhere until they have the new one.", "Make a new key") },
+        .DropDevice { id } => if id == 0 { ("Sign out everywhere else?", "Your other devices need your access key or a code to get back in. This one stays signed in.", "Sign out") }
+            else { ("Sign out this device?", "It needs your access key or a code to get back in.", "Sign out") },
+        _ => ("Are you sure?", "", "Go on"),
+    }
+}
+
+/// Whether this member may change what only the keeper may.
+pub fn State.is_keeper(s: State) -> bool { s.desk.keeper }
+
+/// Who to ask about that.
+pub fn State.keeper_name(s: State) -> str { if s.set.known is .Some(k) && k.keeper.len() > 0 { k.keeper.clone() } else { "whoever set the server up" } }
+
+// ---- changing ----
+
+fn State.tune(mut s: State, what: Tune) { s.jobs.push(.Tune { what: what.clone() }) }
+
+/// Light or dark, as this member wants it or as the device has it.
+pub fn State.settle_look(mut s: State) {
+    s.dark = if s.desk.prefs.look == "dark" { true } else if s.desk.prefs.look == "light" { false } else { s.device_dark }
+}
+
+/// Takes the project on screen from the desk. What somebody typed there and has not kept stays.
+fn State.settle_project(mut s: State, anyway: bool) {
+    if s.set.project == 0 { return }
+    let .Some(p) = s.project_of(s.set.project) else { return }
+    let typed: bool = !anyway && s.unsaved()
+    s.set.was_look = muster.wire.ProjectLook { name: p.name.clone(), color: p.color, mark: p.mark.clone(), run: p.run.clone() }
+    s.set.was_code = code_of(p)
+    if typed { return }
+    s.set.look = s.set.was_look.clone()
+    s.set.code = s.set.was_code.clone()
+}
+
+fn code_of(p: muster.wire.Project) -> muster.wire.ProjectCode { muster.wire.ProjectCode { folder: p.folder.clone(), base: p.base.clone(), fresh: p.fresh, setup: p.setup.clone(), actions: p.actions.clone() } }
+
+/// Keeps what is on the project's page.
+fn State.save_project(mut s: State) {
+    let id: i64 = s.set.project
+    if id == 0 { return }
+    if s.set.look.name.trim().len() == 0 { s.set.look.name = s.set.was_look.name.clone() }
+    if s.set.look != s.set.was_look {
+        let look: muster.wire.ProjectLook = s.set.look.clone()
+        s.tune(.Look { project: id, ask: look.clone() })
+        s.set.old_look = s.set.was_look.clone()
+        // Shown right away. The server's next answer says the same.
+        for i in 0..s.desk.projects.len() {
+            if s.desk.projects[i].id != id { continue }
+            s.desk.projects[i].name = look.name.trim().clone()
+            s.desk.projects[i].color = look.color
+            s.desk.projects[i].mark = look.mark.clone()
+            s.desk.projects[i].run = look.run.clone()
+        }
+    }
+    if s.set.code != s.set.was_code && s.is_keeper() {
+        s.set.code.actions = [a.clone() for a in s.set.code.actions if a.name.trim().len() > 0 || a.command.trim().len() > 0]
+        let code: muster.wire.ProjectCode = s.set.code.clone()
+        code.actions = [muster.wire.Action { name: if a.name.trim().len() > 0 { a.name.trim().clone() } else { clip_words(a.command, 24) }, command: a.command.clone() } for a in code.actions if a.command.trim().len() > 0]
+        s.tune(.Code { project: id, ask: code })
+    }
+    s.set.was_look = s.set.look.clone()
+    s.set.was_code = s.set.code.clone()
+}
+
+/// Whether this page is one of the settings, with their own list at its side.
+pub fn is_settings(page: Page) -> bool { page == .Settings || page == .Project || page == .Agents }
+
+/// How much larger than usual everything is drawn on the Mac, in thousandths, in a window that is `w` wide
+/// at the usual size. A window that is too narrow for that much gets what it has room for.
+pub fn text_scale(step: i64, w: f32) -> u64 {
+    let most: u64 = if w > MIN_W { std.num.max((w / MIN_W * 1000.0).to_u64(), 1000) } else { 1000 }
+    let want: u64 = (1000 + 80 * std.num.clamp(step, -2, 4)).to_u64()
+    if want > most { most } else { want }
+}
+
+/// Called with every change of page.
+fn State.leave_settings(mut s: State, to: Page) {
+    if s.page == .Project && to != .Project { s.save_project(); s.set.project = 0 }
+    if is_settings(to) && !is_settings(s.page) { s.set.home = if is_peek(s.page) || is_place(s.page) { .Thread } else if s.page == .Topic || s.page == .SignIn { .Inbox } else { s.page } }
+    if to != s.page { s.set.panel = .None; s.set.doubt = .None; s.set.key = "" }
+}
+
+/// Closes what floats over the page. False when nothing does.
+fn State.close_panel(mut s: State) -> bool {
+    if s.set.panel == .None { return false }
+    // Choosing a folder for a new project leads back to that project.
+    s.set.panel = if s.set.panel == .Folder && s.set.for_new { .NewProject } else { .None }
+    s.set.doubt = .None
+    s.set.key = ""
+    s.set.renaming = 0
+    s.set.reading = false
+    true
+}
+
+/// The last part of a path, to call a project by.
+pub fn folder_name(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    for i in 0..parts.len() { let p: str = parts[parts.len() - 1 - i].clone(); if p.len() > 0 { return p } }
+    ""
+}
+
+fn State.write_slot(mut s: State, slot: Slot, text: str) {
+    match slot {
+        .NewName => s.set.new_name = text.clone(),
+        .FolderPath => s.set.path = text.clone(),
+        .Name => s.set.look.name = text.clone(),
+        .Mark => s.set.look.mark = text.clone(),
+        .Base => s.set.code.base = text.clone(),
+        .Setup => s.set.code.setup = text.clone(),
+        .ActionName(i) => if i >= 0 && i.to_u64() < s.set.code.actions.len() { s.set.code.actions[i.to_u64()].name = text.clone() },
+        .ActionCommand(i) => if i >= 0 && i.to_u64() < s.set.code.actions.len() { s.set.code.actions[i.to_u64()].command = text.clone() },
+        .PersonName => {
+            // The handle follows the name until somebody writes one.
+            if s.set.person_handle == slug_of(s.set.person_name) { s.set.person_handle = slug_of(text) }
+            s.set.person_name = text.clone()
+        },
+        .PersonHandle => s.set.person_handle = text.clone(),
+        .ServerName => s.set.server_name = text.clone(),
+        .Title => s.set.title = text.clone(),
+        .FindArchive => s.set.find_archive = text.clone(),
+    }
+}
+
+/// What a box holds now.
+pub fn State.slot(s: State, slot: Slot) -> str {
+    let acts: [muster.wire.Action] = s.set.code.actions
+    match slot {
+        .NewName => s.set.new_name.clone(),
+        .FolderPath => s.set.path.clone(),
+        .Name => s.set.look.name.clone(),
+        .Mark => s.set.look.mark.clone(),
+        .Base => s.set.code.base.clone(),
+        .Setup => s.set.code.setup.clone(),
+        .ActionName(i) => if i >= 0 && i.to_u64() < acts.len() { acts[i.to_u64()].name.clone() } else { "" },
+        .ActionCommand(i) => if i >= 0 && i.to_u64() < acts.len() { acts[i.to_u64()].command.clone() } else { "" },
+        .PersonName => s.set.person_name.clone(),
+        .PersonHandle => s.set.person_handle.clone(),
+        .ServerName => s.set.server_name.clone(),
+        .Title => s.set.title.clone(),
+        .FindArchive => s.set.find_archive.clone(),
+    }
+}
+
+fn State.settings(mut s: State, move msg: SetMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Show(section) => {
+            s.set.section = section
+            if s.page != .Settings { cmds.send(.Go(.Settings)) } else { s.tune(.Read) }
+        },
+        .Prefs(ask) => {
+            if ask == s.desk.prefs { return }
+            s.desk.prefs = ask.clone()
+            s.settle_look()
+            s.tune(.Prefs { ask })
+        },
+        .Server(ask) => { if s.set.known is .Some(k) { let now: muster.wire.Setup = k.clone(); now.server = ask.clone(); s.set.known = .Some(now) }; s.tune(.Server { ask }) },
+        .OpenProject(id) => {
+            if s.page == .Project { s.save_project() } else { s.set.back = if s.page == .Settings { .Settings } else { .Inbox } }
+            s.set.project = id
+            s.set.places = .None
+            s.settle_project(true)
+            // Which branches there are to start from.
+            if s.is_keeper() && s.set.code.folder.len() > 0 { let path: str = s.set.code.folder.clone(); s.tune(.Browse { path }) }
+            cmds.send(.Go(.Project))
+        },
+        .Look(ask) => { s.set.look = ask; s.save_project() },
+        .Code(ask) => { s.set.code = ask; s.save_project() },
+        .AddAction => s.set.code.actions.push(muster.wire.Action { name: "", command: "" }),
+        .DropAction(at) => {
+            let kept: Vec<muster.wire.Action> = []
+            for i in 0..s.set.code.actions.len() { if i.to_i64() != at { kept.push(s.set.code.actions[i].clone()) } }
+            s.set.code.actions = kept
+        },
+        .Save => if s.page == .Project { s.save_project() }
+            else if s.set.known is .Some(k) && s.set.server_name.trim() != k.server.name { cmds.send(.Set(.Server(muster.wire.ServerLook { name: s.set.server_name.trim().clone(), access: k.server.access.clone() }))) },
+        .Undo => s.settle_project(true),
+        .MarkProject(id, mark) => {
+            s.tune(.MarkProject { project: id, mark })
+            if s.project == id { s.project = 0 }
+        },
+        .NewProject => { s.set.panel = .NewProject; s.set.new_name = ""; s.set.new_folder = ""; s.set.for_new = true; cmds.after(std.time.millis(20), .Set(.Focus)) },
+        .MakeProject => {
+            let name: str = if s.set.new_name.trim().len() > 0 { s.set.new_name.trim().clone() } else { folder_name(s.set.new_folder) }
+            if name.len() == 0 { return }
+            s.tune(.AddProject { ask: muster.wire.AddProject { name, folder: s.set.new_folder.clone() } })
+            s.set.panel = .None
+        },
+        .Browse(path) => {
+            if s.set.panel != .Folder { s.set.for_new = s.set.panel == .NewProject; s.set.places = .None }
+            s.set.panel = .Folder
+            s.set.reading = true
+            s.tune(.Browse { path })
+        },
+        .TakeFolder => if s.set.places is .Some(at) {
+            let path: str = at.path.clone()
+            if s.set.for_new {
+                s.set.new_folder = path.clone()
+                if s.set.new_name.trim().len() == 0 { s.set.new_name = folder_name(path) }
+                s.set.panel = .NewProject
+            } else {
+                s.set.panel = .None
+                // Another repository has other branches.
+                if s.set.code.folder != path { s.set.code.base = "" }
+                s.set.code.folder = path.clone()
+                s.save_project()
+            }
+        },
+        .NoFolder => if s.set.panel == .NewProject { s.set.new_folder = "" } else { s.set.code.folder = ""; s.set.code.base = ""; s.save_project() },
+        .NewPerson => { s.set.panel = .NewPerson; s.set.person_name = ""; s.set.person_handle = ""; cmds.after(std.time.millis(20), .Set(.Focus)) },
+        .Focus => if panel_field(s.set.panel) is .Some(at) { cmds.focus(at) },
+        .MakePerson => {
+            if s.set.person_name.trim().len() == 0 || s.set.person_handle.trim().len() == 0 { return }
+            s.tune(.AddPerson { ask: muster.wire.NewTeammate { handle: s.set.person_handle.trim().clone(), name: s.set.person_name.trim().clone() } })
+        },
+        .Doubt(what) => { s.set.doubt = .Some(what); s.set.panel = .Doubt },
+        .Sure => {
+            if s.set.doubt is .Some(what) {
+                let sure: Tune = what.clone()
+                if sure is .MarkProject { project, mark } { cmds.send(.Set(.MarkProject(project, mark.clone()))); if s.page == .Project { cmds.send(.Go(s.set.back)) } } else { s.tune(sure) }
+            }
+            let _ = s.close_panel()
+        },
+        .Rename(thread) => if s.card(thread) is .Some(c) { s.set.panel = .Rename; s.set.renaming = thread; s.set.title = c.title.clone(); cmds.after(std.time.millis(20), .Set(.Focus)) },
+        .More(thread) => { let open: bool = s.set.panel == .More; let _ = s.close_panel(); if !open && s.card(thread) is .Some(_) { s.set.panel = .More; s.set.renaming = thread } },
+        .StartIn(project) => { cmds.send(.Go(.New)); cmds.send(.ChooseProject(project)) },
+        .Text(by) => {
+            let ask: muster.wire.Prefs = s.desk.prefs.clone()
+            ask.text = if by == 0 { 0 } else { std.num.clamp(ask.text + by, -2, 4) }
+            cmds.send(.Set(.Prefs(ask)))
+        },
+        .Leave => if s.set.home == .Thread && s.card(s.open) is .Some(_) { cmds.send(.Open(s.open)) } else { cmds.send(.Go(if s.set.home == .Thread || is_settings(s.set.home) { .Inbox } else { s.set.home })) },
+        .Renamed => {
+            let title: str = s.set.title.trim().clone()
+            let thread: i64 = s.set.renaming
+            if title.len() > 0 && s.card(thread) is .Some(c) && c.title != title {
+                for i in 0..s.desk.cards.len() { if s.desk.cards[i].id == thread { s.desk.cards[i].title = title.clone() } }
+                s.do(.Rename { thread, title })
+            }
+            let _ = s.close_panel()
+        },
+        .Close => { let _ = s.close_panel() },
+    }
+}
+
+fn State.hear_tuned(mut s: State, move what: Tuned, mut cmds: ui.Cmds<Msg>) {
+    match move what {
+        .Setup { setup } => {
+            // Not under somebody's fingers.
+            let typing: bool = s.set.known is .Some(k) && s.set.server_name.trim() != k.server.name
+            if !typing { s.set.server_name = setup.server.name.clone() }
+            s.set.known = .Some(setup)
+            s.set.old = false
+        },
+        .Old => { s.set.old = true; s.set.reading = false; s.notice = "Your server is older than this app and cannot do this yet. Update it first." },
+        .Added { project } => { s.into = project; cmds.send(.Set(.OpenProject(project))) },
+        .Places { places } => if s.set.panel == .Folder || (s.set.project != 0 && places.path == s.set.code.folder) { s.set.reading = false; s.set.path = places.path.clone(); s.set.places = .Some(places) },
+        .Key { name, key } => { s.set.key = key; s.set.key_for = name; s.set.panel = .Key },
+        .Failed { why, what } => {
+            s.notice = why
+            s.set.reading = false
+            match what {
+                // What was typed stays, not kept, so that it can be put right.
+                .Code { project, ask } => if s.set.project == project && s.project_of(project) is .Some(p) {
+                    if s.set.code == s.set.was_code { s.set.code = ask.clone() }
+                    s.set.was_code = code_of(p)
+                },
+                .Look { project, ask } => if s.set.project == project {
+                    if s.set.look == s.set.was_look { s.set.look = ask.clone() }
+                    s.set.was_look = s.set.old_look.clone()
+                },
+                .AddProject { ask } => { s.set.panel = .NewProject; s.set.for_new = true; s.set.new_name = ask.name.clone(); s.set.new_folder = ask.folder.clone() },
+                _ => {},
+            }
+        },
+    }
+}

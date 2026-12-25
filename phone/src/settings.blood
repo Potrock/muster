@@ -1,0 +1,443 @@
+/// The page about the person, the parts of the settings, and the page of a project, as the phone draws them.
+/// What can be set and what follows from it is up to [[muster.app.SetState]].
+namespace muster.phone
+
+const LATE: str = "Your server is older than this app and has no settings yet. Update Muster on the server first."
+
+pub fn section_name(at: muster.app.Section) -> str {
+    match at {
+        .General => "Conversation", .Look => "Appearance", .Alerts => "Notifications", .Projects => "Projects", .Agents => "Agents",
+        .Devices => "Devices", .People => "People", .Server => "Server", .Archive => "Archive", .Keys => "Keys",
+    }
+}
+
+/// Where the box for a slot is on the page that has it.
+fn slot_box(column: ui.Id, slot: muster.app.Slot) -> ui.Id {
+    match slot {
+        .Name => column.child("look").child("name"),
+        .Mark => column.child("look").child("mark"),
+        .Base => column.child("code").child("base"),
+        .Setup => column.child("new").child("setup"),
+        .ActionName(i) => column.child("c$i").child("name"),
+        .ActionCommand(i) => column.child("c$i").child("command"),
+        .ServerName => column.child("server").child("name"),
+        _ => column.child("find"),
+    }
+}
+
+/// Whether the list beside a page led to it, also when it is a project from the list of them.
+priv fn leads_here(ph: Phone, at: Place) -> bool {
+    ph.is_open(at) || (ph.two() && at.page == .Settings && at.section == .Projects && ph.s.page == .Project)
+}
+
+// ---- you ----
+
+fn you(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
+    let s: muster.app.State = ph.s
+    let l: muster.app.Look = p.l
+    let w: f32 = p.col()
+    page(mut v, p, p.top + 14.0, p.below(true), 8.0) { mut v =>
+        let face: f32 = if p.aside is .Some(_) { 46.0 } else { 58.0 }
+        v.row("me", ui.Box { w: muster.app.pt(w), align: .Center, gap: 14.0, pad: ui.Insets { left: 4.0, top: 6.0, bottom: 10.0 } }) { mut v =>
+            muster.app.face(mut v, l, "face", s.desk.me.name, face)
+            v.col("t", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                muster.app.line(mut v, "n", s.desk.me.name, p.z(if p.aside is .Some(_) { 18.0 } else { 22.0 }), muster.app.SEMIBOLD, l.text, w - face - 18.0)
+                muster.app.line(mut v, "a", if s.offline { "Offline, ${host_of(s.address)}" } else if s.desk.server.len() > 0 { s.desk.server.clone() } else { host_of(s.address) }, p.z(14.0), muster.app.REGULAR, if s.offline { l.amber } else { l.soft }, w - face - 18.0)
+            }
+        }
+        let active: i64 = [a.id for a in s.desk.schedules if a.enabled].len().to_i64()
+        let away: i64 = s.desk.cards.filter({ c => c.archived }).len().to_i64()
+        let prefs: muster.wire.Prefs = s.desk.prefs
+        let here: Place = ph.place()
+        cells(mut v, p, "work", w) { mut v =>
+            leads(mut v, p, "schedules", "Schedules", if active > 0 { "$active on" } else { "" }, w, p.two && (here.page == .You || here.page == .Schedules), .Go(.Schedules)) { mut v => muster.app.icon(mut v, "g", .Clock, 19.0, l.soft) }
+            rule(mut v, p, "r1", AFTER)
+            leads(mut v, p, "search", "Search", "", w, false, .Go(.Search)) { mut v => muster.app.icon(mut v, "g", .Search, 19.0, l.soft) }
+            rule(mut v, p, "r2", AFTER)
+            to_section(mut v, p, ph, .Projects, "${s.projects().len()}", w) { mut v => muster.app.icon(mut v, "g", .Folder, 19.0, l.soft) }
+            rule(mut v, p, "r3", AFTER)
+            to_section(mut v, p, ph, .Archive, if away > 0 { "$away" } else { "" }, w) { mut v => muster.app.icon(mut v, "g", .Archive, 19.0, l.soft) }
+        }
+        caption(mut v, p, "l-app", "This app")
+        cells(mut v, p, "app", w) { mut v =>
+            to_section(mut v, p, ph, .Look, look_name(prefs.look), w) { mut v => muster.app.icon(mut v, "g", .Look, 19.0, l.soft) }
+            rule(mut v, p, "r1", AFTER)
+            to_section(mut v, p, ph, .Alerts, if prefs.news == "off" { "Off" } else if prefs.news == "asks" { "Questions" } else { "All" }, w) { mut v => muster.app.icon(mut v, "g", .Bell, 19.0, l.soft) }
+            rule(mut v, p, "r2", AFTER)
+            to_section(mut v, p, ph, .General, "", w) { mut v => muster.app.icon(mut v, "g", .Note, 19.0, l.soft) }
+        }
+        caption(mut v, p, "l-server", "Server")
+        cells(mut v, p, "server", w) { mut v =>
+            leads(mut v, p, "agents", "Agents", "", w, ph.is_open(Place { page: .Agents }), .Go(.Agents)) { mut v => muster.app.icon(mut v, "g", .Bolt, 19.0, l.soft) }
+            rule(mut v, p, "r1", AFTER)
+            to_section(mut v, p, ph, .Devices, if s.set.known is .Some(k) { "${k.devices.len()}" } else { "" }, w) { mut v => muster.app.icon(mut v, "g", .Phone, 19.0, l.soft) }
+            rule(mut v, p, "r2", AFTER)
+            to_section(mut v, p, ph, .People, if s.set.known is .Some(k) { "${k.people.len()}" } else { "" }, w) { mut v => muster.app.icon(mut v, "g", .People, 19.0, l.soft) }
+            rule(mut v, p, "r3", AFTER)
+            to_section(mut v, p, ph, .Server, s.desk.server, w) { mut v => muster.app.icon(mut v, "g", .Server, 19.0, l.soft) }
+        }
+        v.spacer("gap", muster.app.pt(1.0), muster.app.pt(10.0))
+        cells(mut v, p, "leave", w) { mut v => does(mut v, p, "out", "Sign out", .Some(.Out), l.soft, w, .SignOut) }
+    }
+}
+
+priv fn to_section(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, at: muster.app.Section, value: str, w: f32, sign: |mut ui.View<muster.app.Msg>| -> ()) {
+    leads(mut v, p, section_name(at), section_name(at), value, w, leads_here(ph, Place { page: .Settings, section: at }), .Set(.Show(at))) { mut v => sign(mut v) }
+}
+
+priv fn look_name(look: str) -> str { if look == "dark" { "Dark" } else if look == "light" { "Light" } else { "Like iOS" } }
+
+// ---- the parts ----
+
+fn settings(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
+    let s: muster.app.State = ph.s
+    let at: muster.app.Section = s.set.section
+    page(mut v, p, p.top + HEAD + 14.0, p.below(false), 8.0) { mut v =>
+        // The archive is on the desk already, and every server had threads.
+        if s.set.old && at != .Archive { v.row("old", ui.Box { w: muster.app.pt(p.col()), gap: 10.0 }) { mut v => sign(mut v, p, .Clock, 15.5, p.l.soft); say(mut v, p, "t", LATE, 15.5, p.l.soft, p.col() - 28.0) }; return }
+        match at {
+            .Look => looks(mut v, p, ph),
+            .Alerts => alerts(mut v, p, s),
+            .Projects => projects(mut v, p, ph),
+            .Archive => archive(mut v, p, ph),
+            .Devices => devices(mut v, p, s),
+            .People => people(mut v, p, s),
+            .Server => server(mut v, p, ph),
+            // The others are the Mac's, or pages of their own.
+            _ => general(mut v, p, s),
+        }
+    }
+    let changed: bool = at == .Server && s.set.known is .Some(k) && k.may && s.set.server_name.trim() != k.server.name
+    head(mut v, p, section_name(at), "", if changed { 1.0 } else { 0.0 }) { mut v => if changed { round(mut v, p, "save", "Save", .Check, true, .Set(.Save)) } }
+}
+
+/// Three small pictures of the app to choose from.
+fn looks(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
+    let s: muster.app.State = ph.s
+    let w: f32 = p.col()
+    let each: f32 = (w - 24.0) / 3.0
+    let tall: f32 = if each > 150.0 { 190.0 } else { each * 1.32 }
+    v.row("looks", ui.Box { w: muster.app.pt(w), gap: 12.0, pad: ui.Insets { bottom: 6.0 } }) { mut v =>
+        for (key, name) in [("", "Like iOS"), ("light", "Light"), ("dark", "Dark")] {
+            let on: bool = s.desk.prefs.look == key
+            v.col("l$key", ui.Box { w: muster.app.pt(each), align: .Center, gap: 9.0, style: v.style(ui.Style { pressed_bg: .Some(p.l.tint(0.06)), radius: 24.0, corners: .Squircle, pad: ui.Insets { bottom: 8.0 } }) }) { mut v =>
+                v.on_click(.Set(.Prefs(muster.wire.Prefs { look: key.clone(), ..s.desk.prefs.clone() })))
+                v.describe(if on { ui.SELECTED } else { 0 }, name)
+                v.row("edge", ui.Box { w: muster.app.pt(each), h: muster.app.pt(tall), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 24.0, corners: .Squircle, border_w: 2.0, border: .Some(if on { p.l.accent } else { p.l.accent.with_alpha(0.0) }) }) }) { mut v =>
+                    if key.len() > 0 { sample(mut v, p, "a", key == "dark", each - 10.0, tall - 10.0, true, true) }
+                    else { sample(mut v, p, "a", false, (each - 10.0) / 2.0, tall - 10.0, true, false); sample(mut v, p, "b", true, (each - 10.0) / 2.0, tall - 10.0, false, true) }
+                }
+                muster.app.words(mut v, "t", name, p.z(14.5), if on { muster.app.MEDIUM } else { muster.app.REGULAR }, if on { p.l.text } else { p.l.soft })
+            }
+        }
+    }
+    note(mut v, p, "size", "This holds on every device you are signed in on. The size of text follows what you chose in the settings of iOS.", w)
+}
+
+/// A thread as it would look, or the left or right half of one.
+priv fn sample(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, dark: bool, w: f32, h: f32, left: bool, right: bool) {
+    let l: muster.app.Look = look(dark, false)
+    let r: f32 = 19.0
+    let bar: ui.StyleId = v.style(ui.Style { corners: .Capsule, bg: .Some(l.text.with_alpha(if dark { 0.05 } else { 0.16 })) })
+    let whole: bool = left && right
+    v.stack(key, ui.Box { w: muster.app.pt(w), h: muster.app.pt(h) }) { mut v =>
+        // Only the outer corners are round, so a half gets a square side.
+        v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(l.panel), radius: r, corners: .Squircle, border_w: if whole { 1.0 } else { 0.0 }, border: .Some(p.l.rim) }) })
+        if !whole { v.row("side", ui.Box { w: .Fill, h: .Fill, justify: if left { .End } else { .Start } }) { mut v => v.rect("s", ui.Box { w: muster.app.pt(r), h: .Fill, style: v.style(ui.Style { bg: .Some(l.panel) }) }) } }
+        v.col("in", ui.Box { w: .Fill, h: .Fill, gap: 7.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            v.row("mine", ui.Box { w: .Fill, justify: .End }) { mut v => v.rect("b", ui.Box { w: muster.app.pt((w - 24.0) * 0.6), h: muster.app.pt(16.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(l.accent.with_alpha(if dark { 0.16 } else { 0.3 })) }) }) }
+            for i in 0..3 { v.rect("w$i", ui.Box { w: muster.app.pt((w - 24.0) * (if i == 2 { 0.6 } else { 1.0 })), h: muster.app.pt(5.0), style: bar }) }
+            v.space()
+            v.rect("dock", ui.Box { w: .Fill, h: muster.app.pt(18.0), style: v.style(ui.Style { corners: .Capsule, border_w: 1.0, border: .Some(l.rim), bg: .Some(l.afloat) }) })
+        }
+        // One hairline goes around both halves.
+        if !whole && left { v.rect("line", ui.Box { w: muster.app.pt(w * 2.0), h: .Fill, style: v.style(ui.Style { radius: r, corners: .Squircle, border_w: 1.0, border: .Some(p.l.rim) }) }) }
+    }
+}
+
+fn alerts(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) {
+    let w: f32 = p.col()
+    cells(mut v, p, "news", w) { mut v =>
+        let list: [(str, str, str); 3] = [("", "Everything for you", "When an agent is done, asks something or runs into trouble"), ("asks", "Questions and trouble", "When an agent cannot go on without you"), ("off", "Nothing", "")]
+        for i in 0..list.len() {
+            if i > 0 { rule(mut v, p, "r$i", IN) }
+            ticks(mut v, p, "n$i", list[i].1, list[i].2, s.desk.prefs.news == list[i].0, w, .Set(.Prefs(muster.wire.Prefs { news: list[i].0.clone(), ..s.desk.prefs.clone() })))
+        }
+    }
+    note(mut v, p, "how", if s.desk.push.len() > 0 { "This holds on every device you are signed in on. Snoozed threads stay quiet until they are back." } else { "This server does not send notifications by itself, so they come when iOS lets the app look for news." }, w)
+}
+
+const QUIET: [(i64, str); 5] = [(0, "Never"), (7, "7 days"), (14, "14 days"), (30, "30 days"), (90, "90 days")]
+
+fn general(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) {
+    let w: f32 = p.col()
+    let now: muster.wire.Prefs = s.desk.prefs
+    cells(mut v, p, "lists", w) { mut v =>
+        flips(mut v, p, "by", "Threads by project", "Instead of by what they need from you", now.by_project, w, .Set(.Prefs(muster.wire.Prefs { by_project: !now.by_project, ..now.clone() })))
+        rule(mut v, p, "r1", IN)
+        flips(mut v, p, "steps", "Show every step", "Leaves what an agent did open when it is done", now.unfolded, w, .Set(.Prefs(muster.wire.Prefs { unfolded: !now.unfolded, ..now.clone() })))
+    }
+    caption(mut v, p, "l-quiet", "Archive quiet threads after")
+    cells(mut v, p, "quiet", w) { mut v =>
+        for i in 0..QUIET.len() {
+            if i > 0 { rule(mut v, p, "r$i", IN) }
+            ticks(mut v, p, "q$i", QUIET[i].1, "", now.quiet_days == QUIET[i].0, w, .Set(.Prefs(muster.wire.Prefs { quiet_days: QUIET[i].0, ..now.clone() })))
+        }
+    }
+    note(mut v, p, "what", "Only threads that need nothing and are not pinned. One comes back by itself when something happens in it.", w)
+}
+
+fn projects(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
+    let s: muster.app.State = ph.s
+    let w: f32 = p.col()
+    let open: Vec<muster.wire.Project> = s.projects()
+    if open.len() > 0 {
+        cells(mut v, p, "open", w) { mut v =>
+            for i in 0..open.len() {
+                let j: muster.wire.Project = open[i]
+                if i > 0 { rule(mut v, p, "r$i", AFTER + 6.0) }
+                let n: i64 = s.desk.cards.filter({ c => c.project == j.id && !c.archived }).len().to_i64()
+                let threads: str = muster.app.threads_of(n)
+                tells_of(mut v, p, "p${j.id}", j.name, if j.folder.len() > 0 { "$threads, in ${muster.app.folder_name(j.folder)}" } else { threads }, "", w, .Some(.Set(.OpenProject(j.id))), .Again) { mut v => crest(mut v, p, "c", j, 30.0) }
+            }
+        }
+    } else { say(mut v, p, "none", "A project gives threads a folder to work in, and a model to start with.", 15.5, p.l.soft, w) }
+    v.spacer("gap", muster.app.pt(1.0), muster.app.pt(2.0))
+    cells(mut v, p, "more", w) { mut v => does(mut v, p, "add", "New project", .Some(.Plus), p.l.accent, w, .Set(.NewProject)) }
+    let gone: Vec<muster.wire.Project> = s.desk.projects.filter({ j => j.archived })
+    if gone.len() == 0 { return }
+    caption(mut v, p, "l-gone", "Archived")
+    cells(mut v, p, "gone", w) { mut v =>
+        for i in 0..gone.len() {
+            if i > 0 { rule(mut v, p, "r$i", AFTER + 6.0) }
+            tells_of(mut v, p, "p${gone[i].id}", gone[i].name, "", "Restore", w, .None, .Set(.MarkProject(gone[i].id, "restore"))) { mut v => crest(mut v, p, "c", gone[i], 30.0) }
+        }
+    }
+}
+
+/// How many archived threads are drawn. Anything older is there for whoever looks for it.
+const SHELF: u64 = 60
+
+fn archive(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
+    let s: muster.app.State = ph.s
+    let w: f32 = p.col()
+    let list: Vec<muster.wire.Card> = s.archive()
+    let looking: bool = s.set.find_archive.trim().len() > 0
+    if list.len() == 0 && !looking { say(mut v, p, "none", "Nothing is archived. Archive a thread from its menu, or let quiet ones go there by themselves.", 15.5, p.l.soft, w); return }
+    entry(mut v, p, ph, "find", .Of { slot: .FindArchive }, "Find a thread", w)
+    if list.len() == 0 { say(mut v, p, "none", "No archived thread is called that.", 15.0, p.l.soft, w); return }
+    cells(mut v, p, "list", w) { mut v =>
+        for i in 0..std.num.min(list.len(), SHELF) {
+            let c: muster.wire.Card = list[i]
+            if i > 0 { rule(mut v, p, "r$i", AFTER + 6.0) }
+            tells_of(mut v, p, "t${c.id}", c.title, "${muster.app.project_name(s, c.project)}, ${days_ago(s.now_ms, c.updated_ms)}", "Restore", w, .Some(.Open(c.id)), .Mark(c.id, "restore")) { mut v =>
+                if s.project_of(c.project) is .Some(j) { crest(mut v, p, "c", j, 30.0) }
+            }
+        }
+    }
+    if list.len() > SHELF { note(mut v, p, "more", "And ${list.len() - SHELF} more. Type part of a name to find one.", w) }
+}
+
+/// `2 days ago`, or `just now`.
+priv fn days_ago(now_ms: i64, at_ms: i64) -> str {
+    let days: i64 = (now_ms - at_ms) / 86_400_000
+    if days > 0 { "${muster.app.count(days, "day")} ago" } else { let ago: str = muster.app.ago(now_ms, at_ms); if ago == "now" { "just now" } else { "$ago ago" } }
+}
+
+/// What has to be asked from the server first. False while that is on its way.
+priv fn asked(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) -> bool {
+    if s.set.known is .Some(_) { return true }
+    if s.offline { say(mut v, p, "off", "The server cannot be reached right now. This shows as soon as it answers.", 15.5, p.l.soft, p.col()) } else { waiting(mut v, p) }
+    false
+}
+
+fn devices(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) {
+    let w: f32 = p.col()
+    if !asked(mut v, p, s) { return }
+    let .Some(k) = s.set.known else { return }
+    cells(mut v, p, "list", w) { mut v =>
+        for i in 0..k.devices.len() {
+            let d: muster.wire.SignedIn = k.devices[i]
+            if i > 0 { rule(mut v, p, "r$i", AFTER + 6.0) }
+            let since: str = if d.since_ms > 0 { "Signed in ${days_ago(s.now_ms, d.since_ms)}" } else { "Signed in a while ago" }
+            let about: str = if d.here { "This device" } else { "$since${if d.push && w > 420.0 { ", gets notifications" } else { "" }}" }
+            tells_of(mut v, p, "d${d.id}", if d.name.len() > 0 { d.name } else { "A device" }, about, if d.here { "" } else { "Sign out" }, w, .None, .Set(.Doubt(.DropDevice { id: d.id }))) { mut v => let ink: ui.Color = if d.here { p.l.accent } else { p.l.soft }; if d.name.contains("Mac") { muster.app.icon(mut v, "g", .Laptop, 20.0, ink) } else { muster.app.icon(mut v, "g", .Phone, 20.0, ink) } }
+        }
+    }
+    v.spacer("gap", muster.app.pt(1.0), muster.app.pt(2.0))
+    if k.devices.len() > 1 { cells(mut v, p, "others", w) { mut v => does(mut v, p, "all", "Sign out everywhere else", .None, p.l.red, w, .Set(.Doubt(.DropDevice { id: 0 }))) } }
+    caption(mut v, p, "l-key", "Access key")
+    cells(mut v, p, "key", w) { mut v => does(mut v, p, "new", "Make a new one", .None, p.l.accent, w, .Set(.Doubt(.NewKey { person: s.desk.me.id, name: s.desk.me.name.clone() }))) }
+    note(mut v, p, "why", "For when somebody else may have seen yours, or you lost it.", w)
+}
+
+fn people(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) {
+    let w: f32 = p.col()
+    if !asked(mut v, p, s) { return }
+    let .Some(k) = s.set.known else { return }
+    cells(mut v, p, "list", w) { mut v =>
+        for i in 0..k.people.len() {
+            let m: muster.wire.Teammate = k.people[i]
+            if i > 0 { rule(mut v, p, "r$i", AFTER + 6.0) }
+            let mine: bool = m.id == s.desk.me.id
+            tells_of(mut v, p, "m${m.id}", if mine { "${m.name} (you)" } else { m.name }, if m.keeper { "@${m.handle}, set this server up" } else { "@${m.handle}" }, if k.may && !mine { "New key" } else { "" }, w, .None, .Set(.Doubt(.NewKey { person: m.id, name: m.name.clone() }))) { mut v => muster.app.face(mut v, p.l, "f", m.name, 32.0) }
+        }
+    }
+    if k.may {
+        v.spacer("gap", muster.app.pt(1.0), muster.app.pt(2.0))
+        cells(mut v, p, "more", w) { mut v => does(mut v, p, "add", "Add someone", .Some(.Plus), p.l.accent, w, .Set(.NewPerson)) }
+        note(mut v, p, "how", "They get an access key to sign in with. Everyone here can start threads and shares the agents of this server.", w)
+    } else { note(mut v, p, "who", "Only ${s.keeper_name()} can add someone.", w) }
+}
+
+const GRANT_WORDS: [(str, str); 3] = [("ask", "Commands and changes wait for a yes"), ("edits", "Changes files in its folder, asks about the rest"), ("full", "Does everything without asking")]
+
+fn server(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
+    let s: muster.app.State = ph.s
+    let w: f32 = p.col()
+    if !asked(mut v, p, s) { return }
+    let .Some(k) = s.set.known else { return }
+    cells(mut v, p, "server", w) { mut v =>
+        if k.may { types(mut v, p, ph, "name", "Name", .Of { slot: .ServerName }, "Such as Studio", w) } else if k.server.name.len() > 0 { says(mut v, p, "name", "Name", k.server.name, w) }
+        if k.may || k.server.name.len() > 0 { rule(mut v, p, "r1", IN) }
+        says(mut v, p, "at", "Address", s.address, w)
+    }
+    caption(mut v, p, "l-access", "Usual permission, where nobody chose one")
+    cells(mut v, p, "access", w) { mut v =>
+        if !k.may { says(mut v, p, "now", "Permission", muster.wire.access_name(k.server.access), w); return }
+        for i in 0..GRANT_WORDS.len() {
+            let (grant, about): (str, str) = (GRANT_WORDS[i].0.clone(), GRANT_WORDS[i].1.clone())
+            if i > 0 { rule(mut v, p, "r$i", IN) }
+            ticks(mut v, p, "a$i", muster.wire.access_name(grant), about, k.server.access == grant, w, .Set(.Server(muster.wire.ServerLook { access: grant.clone(), ..k.server.clone() })))
+            if grant == k.limit { break }
+        }
+    }
+    caption(mut v, p, "l-fixed", "Set where it is started")
+    cells(mut v, p, "fixed", w) { mut v =>
+        says(mut v, p, "limit", "Highest permission", muster.wire.access_name(k.limit), w)
+        rule(mut v, p, "r1", IN)
+        says(mut v, p, "terminals", "Terminals", if k.terminals == "off" { "Off" } else if k.terminals == "everyone" { "For everyone" } else if k.may { "Only for you" } else { "Only for ${s.keeper_name()}" }, w)
+        rule(mut v, p, "r2", IN)
+        says(mut v, p, "sandbox", "Sandbox around agents", if k.sandbox { "On" } else { "Off" }, w)
+        rule(mut v, p, "r3", IN)
+        says(mut v, p, "push", "Notifications on iPhone", if k.push { "On" } else { "Off" }, w)
+        rule(mut v, p, "r4", IN)
+        says(mut v, p, "open", "Answers other computers", if k.open { "Yes" } else { "No" }, w)
+    }
+    if !k.may { note(mut v, p, "who", "Only ${s.keeper_name()}, who set this server up, can change it.", w) }
+}
+
+// ---- a project ----
+
+const HUE_NAMES: [str; 8] = ["Blue", "Green", "Orange", "Pink", "Teal", "Red", "Violet", "Grey"]
+
+fn project_page(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
+    let s: muster.app.State = ph.s
+    let l: muster.app.Look = p.l
+    let w: f32 = p.col()
+    let .Some(j) = s.project_of(s.set.project) else {
+        page(mut v, p, p.top + HEAD + 14.0, p.below(false), 8.0) { mut v => waiting(mut v, p) }
+        head(mut v, p, "Project", "", 0.0) { mut _v => }
+        return
+    }
+    let look: muster.wire.ProjectLook = s.set.look
+    let shown: muster.wire.Project = muster.wire.Project { name: if look.name.trim().len() > 0 { look.name.clone() } else { j.name.clone() }, mark: look.mark.clone(), color: look.color, ..j.clone() }
+    page(mut v, p, p.top + HEAD + 14.0, p.below(false), 8.0) { mut v =>
+        v.row("crest", ui.Box { w: muster.app.pt(w), justify: .Center, pad: ui.Insets { bottom: 8.0 } }) { mut v => crest(mut v, p, "c", shown, 64.0) }
+        if j.archived {
+            say(mut v, p, "away", "This project is archived. Its threads are out of the lists and its schedules rest.", 15.0, l.soft, w)
+            button(mut v, p, "restore", "Restore", .Primary, w, .Set(.MarkProject(j.id, "restore")))
+        }
+        cells(mut v, p, "look", w) { mut v =>
+            types(mut v, p, ph, "name", "Name", .Of { slot: .Name }, "Project name", w)
+            rule(mut v, p, "r1", IN)
+            types(mut v, p, ph, "mark", "Mark", .Of { slot: .Mark }, "Emoji or two letters", w)
+            rule(mut v, p, "r2", IN)
+            swatches(mut v, p, look, j, w)
+        }
+        starts(mut v, p, s, w)
+        if s.is_keeper() { where(mut v, p, ph, w) } else { v.spacer("gap", muster.app.pt(1.0), muster.app.pt(4.0)); note(mut v, p, "who", "Which folder its threads work in and the commands that run there are up to ${s.keeper_name()}.", w) }
+        v.spacer("gap2", muster.app.pt(1.0), muster.app.pt(10.0))
+        if !j.archived { cells(mut v, p, "leave", w) { mut v => does(mut v, p, "archive", "Archive this project", .None, l.red, w, .Set(.Doubt(.MarkProject { project: j.id, mark: "archive" }))) } }
+    }
+    head(mut v, p, shown.name, "", if s.unsaved() { 1.0 } else { 0.0 }) { mut v => if s.unsaved() { round(mut v, p, "save", "Save", .Check, true, .Set(.Save)) } }
+}
+
+/// The colours of a project. Until somebody chooses, it has the one whose turn it was.
+priv fn swatches(mut v: ui.View<muster.app.Msg>, p: Pen, look: muster.wire.ProjectLook, j: muster.wire.Project, w: f32) {
+    let now: i64 = if look.color > 0 { look.color } else { j.id % 6 + 1 }
+    let room: f32 = (w - 2.0 * NEST - 8.0) / muster.app.HUES.to_f32()
+    let each: f32 = if room > 54.0 { 54.0 } else { room }
+    v.row("colours", ui.Box { w: muster.app.pt(w - 2.0 * NEST), h: muster.app.pt(54.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        for n in 1..=muster.app.HUES {
+            let ink: ui.Color = muster.app.hue(-n, p.l.dark)
+            v.row("h$n", ui.Box { w: muster.app.pt(each), h: muster.app.pt(TOUCH), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.Set(.Look(muster.wire.ProjectLook { color: n, ..look.clone() })))
+                v.describe(if n == now { ui.SELECTED } else { 0 }, HUE_NAMES[(n - 1).to_u64()])
+                v.row("ring", ui.Box { w: muster.app.pt(34.0), h: muster.app.pt(34.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, border_w: 2.0, border: .Some(if n == now { ink } else { ink.with_alpha(0.0) }) }) }) { mut v =>
+                    v.rect("dot", ui.Box { w: muster.app.pt(24.0), h: muster.app.pt(24.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(ink) }) })
+                }
+            }
+        }
+    }
+}
+
+/// What a project's new threads start with.
+priv fn starts(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State, w: f32) {
+    if s.desk.models.len() == 0 { return }
+    let run: muster.wire.Run = s.set.look.run
+    caption(mut v, p, "l-run", "New threads start with")
+    cells(mut v, p, "run", w) { mut v =>
+        leads(mut v, p, "model", "Model", if run.model.len() > 0 { run_label(s, run, "") } else { "The last one used" }, w, false, .Choosing(.Model)) { mut v => muster.app.icon(mut v, "g", .Bolt, 19.0, p.l.soft) }
+        rule(mut v, p, "r1", AFTER)
+        leads(mut v, p, "access", "Permission", if run.access.len() > 0 { muster.wire.access_name(run.access) } else { "The usual" }, w, false, .Choosing(.Access)) { mut v => muster.app.icon(mut v, "g", .Shield, 19.0, p.l.soft) }
+        if run != (muster.wire.Run {}) {
+            rule(mut v, p, "r2", IN)
+            does(mut v, p, "clear", "Leave it to whoever starts one", .None, p.l.accent, w, .Set(.Look(muster.wire.ProjectLook { run: muster.wire.Run {}, ..s.set.look.clone() })))
+        }
+    }
+}
+
+/// Where a project's threads work, which is the keeper's to say.
+priv fn where(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, w: f32) {
+    let s: muster.app.State = ph.s
+    let l: muster.app.Look = p.l
+    let code: muster.wire.ProjectCode = s.set.code
+    let held: bool = code.folder.len() > 0
+    caption(mut v, p, "l-code", "Code")
+    cells(mut v, p, "code", w) { mut v =>
+        leads(mut v, p, "folder", "Folder", if held { muster.app.folder_name(code.folder) } else { "None" }, w, false, .Set(.Browse(code.folder.clone()))) { mut v => muster.app.icon(mut v, "g", .Folder, 19.0, l.soft) }
+        if !held { return }
+        rule(mut v, p, "r1", IN)
+        types(mut v, p, ph, "base", "Branch", .Of { slot: .Base }, "The one checked out", w)
+        rule(mut v, p, "r2", IN)
+        flips(mut v, p, "fresh", "Start from the newest", "Gets the branch from origin first", code.fresh, w, .Set(.Code(muster.wire.ProjectCode { fresh: !code.fresh, ..code.clone() })))
+        rule(mut v, p, "r3", IN)
+        does(mut v, p, "none", "Work without a folder", .None, l.accent, w, .Set(.NoFolder))
+    }
+    if held { note(mut v, p, "path", "${code.folder}. Every thread gets a copy of its own, so agents do not get in each other’s way.", w) }
+    else { note(mut v, p, "path", "Without one, each thread starts in an empty folder.", w); return }
+    caption(mut v, p, "l-new", "In every new copy, first run")
+    // A field of iOS holds one line, and would lose the others.
+    if code.setup.contains("\n") {
+        cells(mut v, p, "new", w) { mut v => v.col("text", ui.Box { w: muster.app.pt(w - 2.0 * NEST), pad: ui.Insets.xy(IN - NEST, 11.0) }) { mut v => muster.app.mono(mut v, "t", code.setup, p.z(13.0), l.text, w - 2.0 * IN) } }
+        note(mut v, p, "lines", "This has several lines. Change it on the Mac.", w)
+    } else { cells(mut v, p, "new", w) { mut v => types(mut v, p, ph, "setup", "", .Of { slot: .Setup }, "Such as npm install", w) } }
+    caption(mut v, p, "l-acts", "Commands")
+    let n: u64 = code.actions.len()
+    for i in 0..std.num.min(n, COMMANDS.to_u64()) {
+        let at: i64 = i.to_i64()
+        cells(mut v, p, "c$i", w) { mut v =>
+            v.row("name", ui.Box { w: muster.app.pt(w - 2.0 * NEST), h: muster.app.pt(p.z(48.0)), align: .Center, pad: ui.Insets { left: IN - NEST } }) { mut v =>
+                typed(mut v, p, ph, .Of { slot: .ActionName(at) }, "Name, such as Dev server", w - NEST - IN - TOUCH - 8.0, p.z(26.0))
+                v.space()
+                round(mut v, p, "drop", "Remove ${if code.actions[i].name.len() > 0 { code.actions[i].name } else { "this command" }}", .Close, false, .Set(.DropAction(at)))
+            }
+            rule(mut v, p, "r", IN)
+            types(mut v, p, ph, "command", "", .Of { slot: .ActionCommand(at) }, "Command", w)
+        }
+    }
+    if n > COMMANDS.to_u64() { note(mut v, p, "rest", "${muster.app.count(n.to_i64() - COMMANDS, "more command")} can be changed on the Mac.", w) }
+    else if n < COMMANDS.to_u64() { cells(mut v, p, "acts", w) { mut v => does(mut v, p, "add", "New command", .Some(.Plus), l.accent, w, .Set(.AddAction)) } }
+    note(mut v, p, "acts-note", "They are one press away in a thread’s terminal on the Mac.", w)
+}

@@ -315,7 +315,7 @@ priv fn channel_at(tx: sql.Tx, path: str, project: i64) -> i64 needs { sql.Db, s
     let clean: str = if path.trim().starts_with("#") { path.trim()[1..].clone() } else { path.trim().clone() }
     if !valid_path(clean) { fail .Invalid { why: "A channel is lowercase letters, numbers, - and _, with / between its parts." } }
     if tx.scalar_opt<i64>(sql"SELECT id FROM channels WHERE path = $clean")? is .Some(id) { return id }
-    let home: i64 = if project > 0 { project } else { tx.scalar_opt<i64>(sql"SELECT id FROM projects ORDER BY id LIMIT 1")? ?? 0 }
+    let home: i64 = if project > 0 { project } else { tx.scalar_opt<i64>(sql"SELECT id FROM projects ORDER BY archived, id LIMIT 1")? ?? 0 }
     if tx.scalar<i64>(sql"SELECT count(*) FROM projects WHERE id = $home")? == 0 { fail .Invalid { why: "Choose a project." } }
     let at: i64 = now_ms()
     touch(tx)?
@@ -381,7 +381,9 @@ priv fn engage(tx: sql.Tx, v: Voice, owner: i64, t: Topic, agent: str, words: st
         tell_thread(tx, v, thread, t, words)?
         return thread
     }
-    let thread: i64 = open_thread_in(tx, Opening { project: t.project_id, owner, title: one_line(t.body, 72), prompt: words.clone(), agent: agent.clone(), topic: t.id, detail: "#${t.channel}", hops: next_hop(v) })?
+    // The agent was named. With what it works, nobody said.
+    let p: Pick = unchosen(tx, t.project_id, owner, agent, true)? ?? Pick { agent: agent.clone() }
+    let thread: i64 = open_thread_in(tx, Opening { project: t.project_id, owner, title: one_line(t.body, 72), prompt: words.clone(), agent: p.agent, model: p.model, effort: p.effort, fast: p.fast, access: p.access, topic: t.id, detail: "#${t.channel}", hops: next_hop(v) })?
     let _ = tx.exec(sql"INSERT INTO topic_threads(topic_id, agent, thread_id) VALUES(${t.id}, $agent, $thread)")?
     thread
 }

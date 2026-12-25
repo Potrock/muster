@@ -181,6 +181,7 @@ priv fn Phone.offers(p: Phone, at: Place) -> bool {
         .Inbox => if at.page == .Thread { s.waiting().any({ c => c.id == at.thread }) } else { at.page == .Topic && s.desk.board.any({ b => b.topic.id == at.topic }) },
         .Threads => { if at.page != .Thread { return false }; for (_, cards) in s.roster() { if cards.any({ c => c.id == at.thread }) { return true } }; false },
         .Search => at.page == .Thread && s.found.any({ f => f.thread == at.thread }),
+        .You => at.page == .Settings || at.page == .Agents || at.page == .Schedules,
         .Board | .Tasks => at.page == .Topic && p.list_board() is .Some(b) && b.topics.any({ t => t.id == at.topic }),
         _ => false,
     }

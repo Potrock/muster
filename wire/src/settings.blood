@@ -1,0 +1,186 @@
+/// What people can set: how the apps look and behave for them, their projects, who is here, and the
+/// server itself. This is a service of its own beside [[Api]], so that a server without it answers 404
+/// and the app can say so.
+///
+/// `pass` is the same as for [[Api]]. What lets an agent do something on the server's machine is only for
+/// the keeper, the member who set the server up: which folder a project works in, the commands that run
+/// there, and who gets in. For anyone else such a call answers 403 with a sentence that says who.
+namespace muster.wire
+
+/// How the apps look and behave for one person, on all their devices.
+@derive(Eq, Show, std.Json)
+pub struct Prefs {
+    /// `light`, `dark`, or empty for whatever the device uses.
+    pub look: str = "",
+    /// How many steps larger or smaller than usual text is on the Mac, from -2 to 4. An iPhone has a setting of its own.
+    pub text: i64 = 0,
+    /// Lets a conversation use more of a wide window.
+    pub wide: bool = false,
+    /// Shows what an agent did without folding it away.
+    pub unfolded: bool = false,
+    /// What sends a message: empty for Return, or `command` for Command and Return.
+    pub send: str = "",
+    /// Lists threads by project instead of by what they need.
+    pub by_project: bool = false,
+    /// After how many days without news a thread moves to the archive by itself. 0 is never.
+    pub quiet_days: i64 = 14,
+    /// What to be notified of: empty for everything that needs them, `asks` for questions and trouble, or `off`.
+    pub news: str = "",
+}
+
+/// A command with a name, such as `Dev server`, to run in a thread's terminal.
+@derive(Eq, Show, std.Json)
+pub struct Action { pub name: str, pub command: str }
+
+/// How a project looks, and what its threads start with. Any member may change it.
+@derive(Eq, Show, std.Json)
+pub struct ProjectLook {
+    pub name: str,
+    /// Which of the app's project colours, counted from 1. 0 lets the app choose.
+    pub color: i64 = 0,
+    /// An emoji or up to two letters to show in place of the colour alone, or empty.
+    pub mark: str = "",
+    /// Names no model when threads start with whatever each member used last.
+    pub run: Run = Run {},
+}
+
+/// Where a project's threads work. Only the keeper may change it.
+@derive(Eq, Show, std.Json)
+pub struct ProjectCode {
+    /// The full path of a git repository on the server. Without one, threads start in an empty folder.
+    pub folder: str = "",
+    /// The branch that threads start from, or empty for the one checked out there.
+    pub base: str = "",
+    /// Gets the newest commits of that branch from `origin` first.
+    pub fresh: bool = false,
+    /// Run once in every new working copy, before the agent begins.
+    pub setup: str = "",
+    pub actions: Vec<Action> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AddProject { pub name: str, pub folder: str = "" }
+
+/// A folder on the server, to choose one from.
+@derive(Eq, Show, std.Json)
+pub struct Places {
+    /// Its full path, and that of the folder it is in, which is empty at the top.
+    pub path: str,
+    pub up: str = "",
+    /// Whether it is a git repository itself, and then its branches, the one checked out first.
+    pub repo: bool = false,
+    pub branches: Vec<str> = [],
+    /// The folders in it, by name. `note` says so when some are left out or it could not be read.
+    pub items: Vec<Spot> = [],
+    pub note: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Spot { pub name: str, pub repo: bool = false }
+
+/// Somewhere this member is signed in.
+@derive(Eq, Show, std.Json)
+pub struct SignedIn {
+    pub id: i64,
+    /// Such as `iPhone`, or empty when it did not say.
+    pub name: str = "",
+    /// 0 when it was before the server kept count.
+    pub since_ms: i64 = 0,
+    /// Whether it is the one that asks.
+    pub here: bool = false,
+    /// Whether it gets notifications from the server.
+    pub push: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Teammate { pub id: i64, pub handle: str, pub name: str, pub keeper: bool = false }
+
+@derive(Eq, Show, std.Json)
+pub struct NewTeammate { pub handle: str, pub name: str }
+
+/// An access key, which is said this once and never again.
+@derive(Eq, Show, std.Json)
+pub struct Key { pub key: str }
+
+/// What the keeper can set about the server from the app.
+@derive(Eq, Show, std.Json)
+pub struct ServerLook {
+    /// What to call it, or empty.
+    pub name: str = "",
+    /// What agents may do where nobody chose, as in [[Run]]. Never more than `limit` of [[Setup]].
+    pub access: str = "",
+}
+
+/// Everything the settings show that is not in the [[Desk]] already.
+@derive(Eq, Show, std.Json)
+pub struct Setup {
+    /// Whether whoever asked is the keeper, and the keeper's name.
+    pub may: bool = false,
+    pub keeper: str = "",
+    pub server: ServerLook = ServerLook {},
+    pub people: Vec<Teammate> = [],
+    pub devices: Vec<SignedIn> = [],
+    // The rest is set where the server is started, and only shown.
+    pub limit: str = "full",
+    /// `first`, `everyone` or `off`.
+    pub terminals: str = "",
+    pub sandbox: bool = false,
+    pub push: bool = false,
+    /// Whether the port answers to other machines.
+    pub open: bool = false,
+}
+
+@derive(http.Api)
+@http.Api(prefix: "/v1/settings")
+pub service Settings {
+    @http.get(path: "/")
+    @http.headers(pass: "Authorization")
+    fn setup(pass: str) -> Setup fails { http.Answered }
+
+    @http.post(path: "/prefs")
+    @http.headers(pass: "Authorization")
+    fn set_prefs(pass: str, ask: Prefs) -> () fails { http.Answered }
+
+    @http.post(path: "/server")
+    @http.headers(pass: "Authorization")
+    fn set_server(pass: str, ask: ServerLook) -> () fails { http.Answered }
+
+    /// Anyone may add a project, but only the keeper one with a folder.
+    @http.post(path: "/projects", status: 201)
+    @http.headers(pass: "Authorization")
+    fn add_project(pass: str, ask: AddProject) -> Made fails { http.Answered }
+
+    @http.post(path: "/projects/{id}/look")
+    @http.headers(pass: "Authorization")
+    fn set_look(id: i64, pass: str, ask: ProjectLook) -> () fails { http.Answered }
+
+    @http.post(path: "/projects/{id}/code")
+    @http.headers(pass: "Authorization")
+    fn set_code(id: i64, pass: str, ask: ProjectCode) -> () fails { http.Answered }
+
+    /// `mark` is `archive` or `restore`.
+    @http.post(path: "/projects/{id}/marks/{mark}")
+    @http.headers(pass: "Authorization")
+    fn mark_project(id: i64, mark: str, pass: str) -> () fails { http.Answered }
+
+    /// The folders in `path`, or in the home of whoever runs the server when it is empty. Keeper only.
+    @http.get(path: "/places")
+    @http.headers(pass: "Authorization")
+    fn places(pass: str, path: str) -> Places fails { http.Answered }
+
+    /// Keeper only, like the next.
+    @http.post(path: "/people", status: 201)
+    @http.headers(pass: "Authorization")
+    fn add_person(pass: str, ask: NewTeammate) -> Key fails { http.Answered }
+
+    /// Replaces somebody's access key and signs them out everywhere, except where this is asked from.
+    /// Anyone may do so for themselves.
+    @http.post(path: "/people/{id}/key")
+    @http.headers(pass: "Authorization")
+    fn new_key(id: i64, pass: str) -> Key fails { http.Answered }
+
+    /// Signs one of this member's own devices out, or with 0 all but the one that asks.
+    @http.delete(path: "/devices/{id}")
+    @http.headers(pass: "Authorization")
+    fn drop_device(id: i64, pass: str) -> () fails { http.Answered }
+}

@@ -37,7 +37,7 @@ priv fn asker(pass: str) -> Member needs { sql.Db, std.sys.Clock } fails { sql.E
 
 /// Whether an agent has something for this member that they have not dealt with.
 pub fn Card.needs_you(c: Card) -> bool {
-    c.follows && !c.snoozed && (c.status == "waiting" || (c.unread && c.status != "queued" && c.status != "running"))
+    c.follows && !c.snoozed && !c.archived && (c.status == "waiting" || (c.unread && c.status != "queued" && c.status != "running"))
 }
 
 priv fn step_wire(s: NextStep) -> muster.wire.Step {
@@ -65,8 +65,28 @@ priv fn card_wire(c: Card) -> muster.wire.Card {
         follows: c.follows,
         pinned: c.pinned,
         snoozed: c.snoozed,
+        archived: c.archived,
         agent: c.agent.clone(),
         run: muster.wire.Run { model: "${c.agent}/${c.model}", effort: c.effort.clone(), fast: c.fast, access: c.access.clone() },
+    }
+}
+
+/// A project as one member may know it: `first` for the keeper, `shells` for whoever may open terminals.
+priv fn project_wire(p: Project, first: bool, shells: bool) -> muster.wire.Project {
+    muster.wire.Project {
+        id: p.id,
+        slug: p.slug.clone(),
+        name: p.name.clone(),
+        color: p.color,
+        mark: p.mark.clone(),
+        run: run_of(p.run),
+        code: p.folder.len() > 0,
+        folder: if first { p.folder.clone() } else { "" },
+        base: p.base.clone(),
+        fresh: p.fresh,
+        setup: if first { p.setup.clone() } else { "" },
+        actions: if shells { actions_of(p.actions) } else { [] },
+        archived: p.archived,
     }
 }
 
@@ -236,11 +256,13 @@ priv fn desk_wire(me: Member, open: i64, terms: Terms) -> muster.wire.Desk needs
     let thread: Vec<muster.wire.Thread> = if open <= 0 { [] } else {
         try { [thread_wire(me, open)?] } catch { Refused.Missing => [], _ => ? }
     }
+    let first: bool = match keeper()? { .Some(k) => k.id == me.id, .None => false }
+    let shells: bool = terms.terminals.covers(me.id)?
     muster.wire.Desk {
         beat: now_beat,
         now_ms: now_ms(),
         me: muster.wire.Person { id: me.id, handle: me.handle.clone(), name: me.name.clone() },
-        projects: [muster.wire.Project { id: p.id, slug: p.slug.clone(), name: p.name.clone() } for p in projects()?],
+        projects: [project_wire(p, first, shells) for p in projects()?],
         cards: [card_wire(c) for c in cards],
         inbox,
         schedules,
@@ -251,7 +273,10 @@ priv fn desk_wire(me: Member, open: i64, terms: Terms) -> muster.wire.Desk needs
         models: [model_wire(m) for m in models_of(terms.agents)?],
         usual: terms.usual(me.id)?,
         access_limit: terms.limit.word(),
-        terminals: terms.terminals.covers(me.id)?,
+        terminals: shells,
+        prefs: prefs_of(me.id)?,
+        keeper: first,
+        server: server_setting("name")?,
     }
 }
 
@@ -267,6 +292,7 @@ priv enum Deed {
     Step { thread: i64, ask: muster.wire.TakeStep },
     Snooze { thread: i64, minutes: i64 },
     Mark { thread: i64, mark: str },
+    Rename { thread: i64, title: str },
     ChooseRun { thread: i64, ask: muster.wire.Run },
     Decide { approval: i64, ask: muster.wire.Verdict },
     AddProject { ask: muster.wire.NewProject },
@@ -320,17 +346,18 @@ priv fn carry_out(me: i64, deed: Deed, terms: Terms) -> i64 needs { sql.Db, std.
         .AddWatch { ask } => return watch_channel(me, ask.path, ask.agent, ask.prompt)?,
         .DropWatch { watch } => unwatch(watch)?,
         .Open { ask } => {
-            let p: Pick = terms.pick(ask.run, ask.agent)?
+            let p: Pick = terms.start(me, ask.project, ask.run, ask.agent)?
             let id: i64 = open_thread(Opening { project: ask.project, owner: me, title: "", prompt: ask.prompt.clone(), private: ask.private, agent: p.agent, model: p.model, effort: p.effort, fast: p.fast, access: p.access })?
             remember_run(me, ask.run)?
             return id
         },
+        .Rename { thread, title } => rename_thread(me, thread, title)?,
         .ChooseRun { thread, ask } => {
             choose_run(me, thread, terms.pick(ask, "")?, terms)?
             remember_run(me, ask)?
         },
         .AddProject { ask } => return add_project(ask.slug.trim(), ask.name)?,
-        .AddSchedule { ask } => return add_automation(me, ask.project, ask.title, ask.prompt, ask.every_min, if ask.first_ms > 0 { ask.first_ms } else { now_ms() }, terms.pick(ask.run, ask.agent)?)?,
+        .AddSchedule { ask } => return add_automation(me, ask.project, ask.title, ask.prompt, ask.every_min, if ask.first_ms > 0 { ask.first_ms } else { now_ms() }, terms.start(me, ask.project, ask.run, ask.agent)?)?,
         .Say { thread, ask } => say(me, thread, ask.body, ask.to_agent)?,
         .Step { thread, ask } => take_step(me, thread, ask.turn, ask.position)?,
         .Snooze { thread, minutes } => snooze(me, thread, minutes)?,
@@ -340,6 +367,8 @@ priv fn carry_out(me: i64, deed: Deed, terms: Terms) -> i64 needs { sql.Db, std.
             else if mark == "unread" { mark_unread(me, thread)? }
             else if mark == "pin" { set_pinned(me, thread, true)? }
             else if mark == "unpin" { set_pinned(me, thread, false)? }
+            else if mark == "archive" { archive_thread(me, thread)? }
+            else if mark == "restore" { restore_thread(me, thread)? }
             else if mark == "stop" { request_stop(me, thread)? }
             else if mark == "retry" { retry(me, thread)? }
             else { fail Refused.Missing }
@@ -373,7 +402,7 @@ priv fn reader(pass: str) -> Member needs { sql.Db, std.sys.Clock, std.sys.Stdio
 
 pub layer Front(move terms: Terms): muster.wire.Api needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn sign_in(ask: muster.wire.SignIn) -> muster.wire.Session fails { http.Answered } {
-        let session: Option<str> = try { muster.sign_in(ask.key)? } catch {
+        let session: Option<str> = try { muster.sign_in(ask.key, ask.device)? } catch {
             std.os.Errno { .. } => fail trouble("sign in", "no random bytes"),
             e => fail trouble("sign in", "$e"),
         }
@@ -462,6 +491,10 @@ pub layer Front(move terms: Terms): muster.wire.Api needs { sql.Db, std.sys.Cloc
 
     fn mark(id: i64, mark: str, pass: str) -> () fails { http.Answered } {
         let _ = act(pass, .Mark { thread: id, mark: mark.clone() }, terms)?
+    }
+
+    fn rename(id: i64, pass: str, ask: muster.wire.Words) -> () fails { http.Answered } {
+        let _ = act(pass, .Rename { thread: id, title: ask.body.clone() }, terms)?
     }
 
     fn choose_run(id: i64, pass: str, ask: muster.wire.Run) -> () fails { http.Answered } {

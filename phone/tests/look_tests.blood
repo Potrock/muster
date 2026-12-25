@@ -45,6 +45,13 @@ fn with_more(mut p: muster.phone.Phone) {
     let topic: muster.wire.Topic = muster.wire.Topic { id: 4, channel: "launch", who: "Ana", agent: "", body: "Ship the receipts", at_ms: 1000, updated_ms: 1000, replies: 0, labels: [], task: [] }
     p.s.board = .Some(muster.wire.Board { topics: [topic], open: [], watches: [] })
     p.s.doors.known = .Some(muster.wire.Logins { logins: [muster.wire.Login { agent: "claude", name: "Claude Code", state: "in", kind: "Claude Max" }, muster.wire.Login { agent: "codex", name: "Codex", state: "out" }], may: true, keeper: "Ana" })
+    p.s.desk.projects[0].folder = "/code/web"
+    p.s.desk.projects.push(muster.wire.Project { id: 2, slug: "old", name: "Old", archived: true })
+    p.s.desk.keeper = true
+    p.s.set.project = 1
+    p.s.set.look = muster.wire.ProjectLook { name: "Web" }
+    p.s.set.code = muster.wire.ProjectCode { folder: "/code/web", actions: [muster.wire.Action { name: "", command: "" }] }
+    p.s.set.known = .Some(muster.wire.Setup { may: true, keeper: "Ana Ortiz", people: [muster.wire.Teammate { id: 2, handle: "tomas", name: "Tomas Rey" }], devices: [muster.wire.SignedIn { id: 1, here: true }, muster.wire.SignedIn { id: 2, name: "Mac" }] })
     p.s.peek.thread = 1
     p.s.peek.changes = .Some(muster.wire.Changes { branch: "muster/thread-1", files: [muster.wire.Changed { path: "a.rs", added: 2 }, muster.wire.Changed { path: "src/b.rs", added: 1, removed: 1 }], tally: muster.wire.Tally { files: 2, added: 3, removed: 1, open: true } })
 }
@@ -89,7 +96,7 @@ test "a sheet stays solid over glass" {
 }
 
 test "no word on the phone is fainter than it may be, and nothing asks for a frame" {
-    for page in [muster.app.Page.Inbox, .Threads, .Thread, .New, .You, .Search, .Schedules, .Board, .Tasks, .Agents, .Changes, .Files] {
+    for page in [muster.app.Page.Inbox, .Threads, .Thread, .New, .You, .Search, .Schedules, .Board, .Tasks, .Agents, .Changes, .Files, .Project] {
         for dark in [false, true] {
             for (room, glass) in [(muster.phone.Room {}, false), (muster.phone.Room {}, true), (OPEN, true)] {
                 let p: muster.phone.Phone = asked(page, dark)
@@ -104,6 +111,22 @@ test "no word on the phone is fainter than it may be, and nothing asks for a fra
                 // Files are still on their way, and a ring turns until they are here.
                 assert page == .Files || !w.wants_frame()
             }
+        }
+    }
+}
+
+test "every part of the settings can be read, in light and dark" {
+    for section in [muster.app.Section.Look, .Alerts, .General, .Projects, .Devices, .People, .Server, .Archive] {
+        for dark in [false, true] {
+            let p: muster.phone.Phone = asked(.Settings, dark)
+            with_more(mut p)
+            p.s.set.section = section
+            let w: ui.Scene<muster.app.Msg> = drawn(p)
+            let found: Vec<ui.LayoutFinding> = []
+            ui.lint_contrast(w, ui.ContrastConfig { theme: if dark { .Dark } else { .Light } }, mut found)
+            let said: Vec<str> = ["${f.detail} ${f.measured}" for f in found]
+            assert std.text.join(said, "\n") == ""
+            assert !w.wants_frame()
         }
     }
 }

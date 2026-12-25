@@ -5,13 +5,27 @@ namespace muster.phone
 /// A box to type in. iOS puts a text field of its own over each, so that correction, dictation,
 /// selection and pasting work the way people know.
 @derive(Copy, Eq, Show)
-pub enum Field { Composer, Address, Key, Find, Title, ProjectName, ChannelName, LabelText, WatchPrompt, LoginCode }
+pub enum Field { Composer, Address, Key, Find, Title, ChannelName, LabelText, WatchPrompt, LoginCode, Of { slot: muster.app.Slot } }
 
-pub const FIELDS: [Field; 10] = [.Composer, .Address, .Key, .Find, .Title, .ProjectName, .ChannelName, .LabelText, .WatchPrompt, .LoginCode]
+/// How many commands of a project can be changed on a phone. Each box needs a field of iOS that is there from the start.
+pub const COMMANDS: i64 = 6
+
+/// All of them, in the order `Screen.m` has them.
+pub const FIELDS: [Field; 32] = [
+    .Composer, .Address, .Key, .Find, .Title, .ChannelName, .LabelText, .WatchPrompt, .LoginCode,
+    .Of { slot: .NewName }, .Of { slot: .FolderPath }, .Of { slot: .Name }, .Of { slot: .Mark }, .Of { slot: .Base }, .Of { slot: .Setup },
+    .Of { slot: .PersonName }, .Of { slot: .PersonHandle }, .Of { slot: .ServerName }, .Of { slot: .Title }, .Of { slot: .FindArchive },
+    .Of { slot: .ActionName(0) }, .Of { slot: .ActionCommand(0) }, .Of { slot: .ActionName(1) }, .Of { slot: .ActionCommand(1) },
+    .Of { slot: .ActionName(2) }, .Of { slot: .ActionCommand(2) }, .Of { slot: .ActionName(3) }, .Of { slot: .ActionCommand(3) },
+    .Of { slot: .ActionName(4) }, .Of { slot: .ActionCommand(4) }, .Of { slot: .ActionName(5) }, .Of { slot: .ActionCommand(5) },
+]
+
+/// Whether a box is on what floats over the page, and not on the page itself.
+pub fn Field.on_panel(f: Field) -> bool { f is .Of { slot } && (slot == .NewName || slot == .FolderPath || slot == .PersonName || slot == .PersonHandle || slot == .Title) }
 
 /// Somewhere to come back to.
 @derive(Eq, Show)
-pub struct Place { pub page: muster.app.Page, pub thread: i64 = 0, pub topic: i64 = 0, pub channel: str = "", pub path: str = "", pub was: str = "" }
+pub struct Place { pub page: muster.app.Page, pub thread: i64 = 0, pub topic: i64 = 0, pub channel: str = "", pub path: str = "", pub was: str = "", pub section: muster.app.Section = .General, pub project: i64 = 0 }
 
 /// What the keyboard should do next.
 @derive(Copy, Eq, Show)
@@ -64,6 +78,8 @@ pub fn Phone.place(p: Phone) -> Place {
         .Diff => Place { page: .Diff, thread: s.open, path: s.peek.path.clone(), was: s.peek.was.clone() },
         .Files => Place { page: .Files, thread: s.open, path: s.peek.folder.clone() },
         .Sheet => Place { page: .Sheet, thread: s.open, path: s.peek.file.clone() },
+        .Settings => Place { page: .Settings, section: s.set.section },
+        .Project => Place { page: .Project, project: s.set.project },
         other => Place { page: other },
     }
 }
@@ -75,7 +91,7 @@ pub fn is_root(p: Place) -> bool {
 
 /// Whether something small is open that Back closes before it leaves the page.
 priv fn has_form(s: muster.app.State) -> bool {
-    s.choosing != .Nothing || s.snoozing != 0 || s.project_form || s.editing != 0 || s.channel_form || s.label_form || s.assigning || s.watch_form || s.post_menu != 0
+    s.choosing != .Nothing || s.snoozing != 0 || s.set.panel != .None || s.editing != 0 || s.channel_form || s.label_form || s.assigning || s.watch_form || s.post_menu != 0
 }
 
 /// Handles a message as the phone does: it remembers the way back, and leaves the rest to the app.
@@ -91,6 +107,17 @@ pub fn Phone.on(mut p: Phone, move msg: muster.app.Msg, mut cmds: ui.Cmds<muster
         p.on(.Go(.Inbox), mut cmds)
         p.s.order = order
     }
+    // Which part of the settings is open belongs to the place, so both change at once.
+    if msg is .Set(.Show(section)) && p.s.page != .Settings { p.s.set.section = section; p.on(.Go(.Settings), mut cmds); return }
+    // A project that was put away is left the way one came.
+    if msg is .Set(.Sure) && p.s.page == .Project && p.s.set.doubt is .Some(what) && what is .MarkProject { project, mark } {
+        muster.app.update(mut p.s, .Set(.MarkProject(project, mark.clone())), mut cmds)
+        muster.app.update(mut p.s, .Set(.Close), mut cmds)
+        p.back(mut cmds)
+        return
+    }
+    // One that was added while starting something is for that.
+    if msg is .Heard(.Tuned { what: .Added { project } }) && p.s.page == .New { p.s.into = project; return }
     if msg is .ScheduleForm(true) && p.s.page != .Schedules { p.on(.Go(.Schedules), mut cmds) }
     // Reply in the inbox means writing in the thread, where there is room for it. With two pages there is room.
     if msg is .Focus && p.s.page == .Inbox && !p.two() {
@@ -103,13 +130,15 @@ pub fn Phone.on(mut p: Phone, move msg: muster.app.Msg, mut cmds: ui.Cmds<muster
         if why.len() > 0 { p.s.notice = why; return }
         p.s.address = typed
     }
+    // A thread that is put away gives way to the list it was opened from.
+    if msg is .Mark(_, mark) && mark == "archive" && p.s.page == .Thread { p.back(mut cmds) }
     let before: Place = p.place()
     let keys: Keys = keys_after(p.s, msg)
     let asked: bool = msg is .Step(_) || msg is .Decide(_, _) || msg is .Choose(_, _)
     let jobs: u64 = p.s.jobs.len()
     // The phone knows by itself whether it is dark.
-    let dark: bool = p.s.dark
-    let chosen: bool = msg is .LabelForm(_) || msg is .SnoozeMenu(_) || msg is .Choosing(_) || msg is .Mark(_, _) || msg is .Act(_) || msg is .EditPost(_, _) || msg is .CopyText(_) || msg is .Open(_) || msg is .Peek(_) || msg is .Go(_) || msg is .Channel(_)
+    let dark: bool = p.s.device_dark
+    let chosen: bool = msg is .LabelForm(_) || msg is .SnoozeMenu(_) || msg is .Choosing(_) || msg is .Mark(_, _) || msg is .Act(_) || msg is .EditPost(_, _) || msg is .CopyText(_) || msg is .Open(_) || msg is .Peek(_) || msg is .Go(_) || msg is .Channel(_) || msg is .Set(.Rename(_))
     let arrived: bool = msg is .Heard(.Fresh { .. }) && p.s.desk.beat < 0
     let fresh: bool = msg is .Heard(.Fresh { .. })
     let alerts: u64 = p.s.alerts.len()
@@ -119,9 +148,13 @@ pub fn Phone.on(mut p: Phone, move msg: muster.app.Msg, mut cmds: ui.Cmds<muster
     if before.page == .Inbox && msg is .Open(thread) { let at: u64 = 0; for c in p.s.waiting() { if c.id == thread { p.held = at }; at += 1 } }
     p.keep_shelf(msg)
     let session: bool = msg is .Heard(.SignedIn { .. }) || msg is .Heard(.SignedOut { .. }) || msg is .Heard(.Stranger { .. })
+    let aged: bool = msg is .Heard(.Tuned { what: .Old }) && p.s.set.panel == .None
     muster.app.update(mut p.s, move msg, mut cmds)
     if session { p.settle_offer() }
-    p.s.dark = dark
+    // The pages say so themselves, and calmer.
+    if aged { p.s.notice = "" }
+    p.s.device_dark = dark
+    p.s.settle_look()
     // The Mac puts the cursor back into a thread that just opened. Here that would cover half of it.
     p.s.keep_typing = false
     // What was chosen in a sheet closes it.
@@ -175,11 +208,20 @@ priv fn keys_after(s: muster.app.State, msg: muster.app.Msg) -> Keys {
     match msg {
         .Focus | .EditPost(_, _) | .Go(.New) | .ScheduleForm(true) => .Take { field: .Composer },
         .Go(.Search) => .Take { field: .Find },
-        .ProjectForm(true) => .Take { field: .ProjectName },
+        .Escape if s.set.panel != .None => .Leave,
+        .Set(what) => match what {
+            .NewProject => .Take { field: .Of { slot: .NewName } },
+            .NewPerson => .Take { field: .Of { slot: .PersonName } },
+            .Rename(_) => .Take { field: .Of { slot: .Title } },
+            // The Mac moves its cursor with this, a moment after a panel opened.
+            .Focus => .Stay,
+            .Prefs(_) | .AddAction | .DropAction(_) => .Stay,
+            _ => .Leave,
+        },
         .ChannelForm(true) => .Take { field: .ChannelName },
         .LabelForm(true) => .Take { field: .LabelText },
         .WatchForm(true) => .Take { field: .WatchPrompt },
-        .ProjectForm(false) | .ChannelForm(false) | .LabelForm(false) | .WatchForm(false) | .ScheduleForm(false) | .AddProject | .AddLabel | .AddWatch | .SignIn | .SnoozeMenu(_) | .Choosing(_) | .Door(_) => .Leave,
+        .ChannelForm(false) | .LabelForm(false) | .WatchForm(false) | .ScheduleForm(false) | .AddLabel | .AddWatch | .SignIn | .SnoozeMenu(_) | .Choosing(_) | .Door(_) => .Leave,
         .Send => if s.page == .Thread || s.page == .Topic { .Stay } else { .Leave },
         _ => .Stay,
     }
@@ -200,6 +242,13 @@ pub fn Phone.back(mut p: Phone, mut cmds: ui.Cmds<muster.app.Msg>) {
         .Sheet => muster.app.update(mut p.s, .Peek(.Sheet { path: to.path.clone() }), mut cmds),
         .Topic => muster.app.update(mut p.s, .OpenTopic(to.topic), mut cmds),
         .Board => { p.s.channel = to.channel.clone(); muster.app.update(mut p.s, .Go(.Board), mut cmds) },
+        .Settings => { p.s.set.section = to.section; muster.app.update(mut p.s, .Go(.Settings), mut cmds) },
+        .Project => {
+            // Opening it asks for its page in a message of its own, which would count as going there again.
+            let own: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+            muster.app.update(mut p.s, .Set(.OpenProject(to.project)), mut own)
+            muster.app.update(mut p.s, .Go(.Project), mut cmds)
+        },
         other => muster.app.update(mut p.s, .Go(other), mut cmds),
     }
     p.look_beside()
@@ -295,11 +344,11 @@ pub fn Phone.text(p: Phone, field: Field) -> str {
         .Key => s.key.clone(),
         .Find => s.find.clone(),
         .Title => s.title.clone(),
-        .ProjectName => s.project_name.clone(),
         .ChannelName => s.channel_name.clone(),
         .LabelText => s.label_text.clone(),
         .WatchPrompt => s.watch_prompt.clone(),
         .LoginCode => s.doors.code.clone(),
+        .Of { slot } => s.slot(slot),
     }
 }
 
@@ -315,7 +364,7 @@ pub fn Phone.write(mut p: Phone, field: Field, text: str, tall: f32, mut cmds: u
             return
         },
         .Address => .Address, .Key => .Key, .Find => .Find, .Title => .Title,
-        .ProjectName => .ProjectName, .ChannelName => .ChannelName, .LabelText => .LabelText, .WatchPrompt => .WatchPrompt, .LoginCode => .LoginCode,
+        .Of { slot } => .Set(slot), .ChannelName => .ChannelName, .LabelText => .LabelText, .WatchPrompt => .WatchPrompt, .LoginCode => .LoginCode,
     }
     if p.text(field) != text { p.on(.Fill(box, text.clone()), mut cmds) }
 }
@@ -327,11 +376,20 @@ pub fn Phone.submit(mut p: Phone, field: Field, mut cmds: ui.Cmds<muster.app.Msg
         .Address => p.keys = .Take { field: .Key },
         .Key => p.on(.SignIn, mut cmds),
         .Find | .Title => p.keys = .Leave,
-        .ProjectName => p.on(.AddProject, mut cmds),
         .ChannelName => p.on(.AddChannel, mut cmds),
         .LabelText => p.on(.AddLabel, mut cmds),
         .WatchPrompt => p.on(.AddWatch, mut cmds),
         .LoginCode => p.on(.Door(.HandIn(p.s.asking())), mut cmds),
+        .Of { slot } => match slot {
+            .NewName => p.on(.Set(.MakeProject), mut cmds),
+            .FolderPath => { let path: str = p.s.set.path.trim().clone(); p.on(.Set(.Browse(path)), mut cmds) },
+            .ActionName(i) => p.keys = .Take { field: .Of { slot: .ActionCommand(i) } },
+            .PersonName => p.keys = .Take { field: .Of { slot: .PersonHandle } },
+            .PersonHandle => p.on(.Set(.MakePerson), mut cmds),
+            .Title => p.on(.Set(.Renamed), mut cmds),
+            .FindArchive => p.keys = .Leave,
+            .Name | .Mark | .Base | .Setup | .ActionCommand(_) | .ServerName => p.on(.Set(.Save), mut cmds),
+        },
     }
 }
 

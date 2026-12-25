@@ -235,3 +235,33 @@ test "a server from before this is told apart from one that cannot be reached" {
     defer { let _ = std.sync.Mutex.into_inner(move asked) }
     played(true, asked)
 }
+
+/// A server that lets anyone in and remembers what they said they were signing in from.
+layer Doorman(names: std.sync.Mutex<Vec<str>>): http.App {
+    fn routes(mut _b: http.RouterBuilder) {}
+    fn handle(mut req: http.Request) -> http.Response {
+        let path: str = std.bytes.to_str(req.path()) ?? ""
+        if path.ends_with("/beat") { return http.Response.json(200, muster.wire.Beat { beat: 1 }) }
+        if path.ends_with("/desk") { return http.Response.json(200, desk([])) }
+        let body: str = std.bytes.to_str(req.body_bytes()) ?? ""
+        names.with({ mut list => list.push(body.clone()) })
+        http.Response.json(200, muster.wire.Session { token: "t", name: "Ana Ortiz" })
+    }
+}
+
+fn two_sign_ins() needs { http.Call } {
+    let l: muster.app.Line = muster.app.Line.new("")
+    l.device = "iPhone"
+    let _ = muster.app.resume(mut l, .Some(("http://muster.example", "old")), "")
+    for _i in 0..2 { let _ = muster.app.handle(mut l, .SignIn { address: "http://muster.example", key: "k" }) }
+    assert l.device == "iPhone" && muster.app.Line.new("").device == "Mac"
+}
+
+fn at_the_door(names: std.sync.Mutex<Vec<str>>) { provide { Doorman(names), http.Call.Loopback } { two_sign_ins() } }
+
+test "a phone signs in as a phone, every time" {
+    let names: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move names) }
+    at_the_door(names)
+    assert names.with({ mut list => list.len() == 2 && !list.any({ b => !b.contains("iPhone") }) })
+}

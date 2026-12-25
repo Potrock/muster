@@ -1,7 +1,7 @@
 /// Tells iPhones that something needs their owner, through Apple's push service.
 ///
-/// Who hears of what follows from the same lists the app draws: [[Card.needs_you]] and [[calling]]. A
-/// look goes over them again and again, compares them with what each phone has been told, and sends the
+/// Who hears of what follows from the same lists the app draws, [[Card.needs_you]] and [[calling]], as
+/// far as they want to hear of it. A look goes over them again and again, compares them with what each phone has been told, and sends the
 /// difference. Nothing is queued, so nothing can be out of date: what a notification says is read at the
 /// moment it leaves. What a phone was told is written down before it is sent, so a server that stops
 /// halfway does not repeat itself.
@@ -168,18 +168,29 @@ struct Wait {
 @derive(sql.Row, Eq, Show)
 struct Told { pub link: str, pub event: i64, pub at_ms: i64 }
 
-/// Everything that waits for a member, under the name a press on it leads to.
+/// Everything that waits for a member and that they want to hear of, under the name a press on it leads
+/// to.
 struct Waiting { waits: Vec<(str, Wait)>, count: i64 }
 
+/// Whether the last thing that a thread asked people to look at was that something went wrong.
+priv fn in_trouble(thread: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM threads t JOIN events e ON e.id = t.attention_event WHERE t.id = $thread AND e.kind = 'trouble'".scalar<i64>()? > 0
+}
+
 fn waiting_for(member: i64) -> Waiting needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let news: str = prefs_of(member)?.news
+    if news == "off" { return Waiting { waits: [], count: 0 } }
+    // Only questions, and what went wrong.
+    let asks: bool = news == "asks"
     let at: i64 = now_ms()
     let out: Vec<(str, Wait)> = []
     let threads: Set<i64> = Set.new()
-    for c in roster(member, 0)? { if c.needs_you() { let _ = threads.insert(c.id) } }
+    for c in roster(member, 0)? { if c.needs_you() && (!asks || c.status == "waiting" || c.status == "failed" || in_trouble(c.id)?) { let _ = threads.insert(c.id) } }
     for w in sql"SELECT t.id, t.attention_event AS event, coalesce(e.at_ms, 0) AS at_ms, s.snooze_until_ms AS back_ms, (t.attention_event > s.read_event) AS unread FROM participants s JOIN threads t ON t.id = s.thread_id LEFT JOIN events e ON e.id = t.attention_event WHERE s.member_id = $member AND (t.attention_event > s.read_event OR s.snooze_until_ms BETWEEN 1 AND $at) ORDER BY t.attention_event".query_as<Wait>()? {
         if threads.contains(w.id) { out.push(("thread-${w.id}", w.clone())) }
     }
-    let topics: Vec<Calling> = calling(member, INBOX.to_i64())?
+    // A task that is held for a person to decide is a question too.
+    let topics: Vec<Calling> = calling(member, INBOX.to_i64())?.filter({ c => !asks || c.why == "blocked" })
     for c in topics {
         let .Some(w) = sql"SELECT t.id, t.attention_event AS event, coalesce(e.at_ms, 0) AS at_ms, coalesce(r.snooze_until_ms, 0) AS back_ms, (t.attention_event > coalesce(r.read_event, 0) AND NOT (e.member_id = $member AND e.agent = '')) AS unread FROM topics t LEFT JOIN board_events e ON e.id = t.attention_event LEFT JOIN topic_readers r ON r.topic_id = t.id AND r.member_id = $member WHERE t.id = ${c.id}".query_opt<Wait>()? else { continue }
         out.push(("topic-${c.id}", w))

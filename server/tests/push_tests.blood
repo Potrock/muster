@@ -724,3 +724,39 @@ test "an app from Xcode is reached at Apple's sandbox, others are not, and troub
         assert sql.scalar<i64>("SELECT count(*) FROM devices WHERE dev = 1", [])? == 0
     }
 }
+
+test "a member hears of as much as they want to, and their icon counts no more than that" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let _ = phone_of("ana", "aa11")?
+        let a: muster.Apns = apns(1)
+        let done: i64 = opened(c, "done", false)?
+        let asks: i64 = opened(c, "asks", false)?
+        let broken: i64 = opened(c, "broken", false)?
+        muster.set_prefs(c.ana, muster.wire.Prefs { news: "asks" })?
+        report(done, "finish", "All green")?
+        report(broken, "trouble", "It fell over")?
+        let _ = ask_leave(asks, "Run a command", "make")?
+        let some: Vec<muster.Letter> = due(a)?
+        assert links(some) == "thread-$broken thread-$asks" && some.all({ l => l.badge == 2 })
+        // An answer on the board is no question either.
+        let topic: i64 = muster.post_topic(muster.Voice { member: c.ana }, muster.NewTopic { channel: "web", body: "Slow today", project: c.project })?
+        let _ = muster.reply_topic(muster.Voice { member: c.ben }, topic, "Not for me")?
+        assert !links(due(a)?).contains("topic-")
+
+        // Nothing at all, and the number goes from the icon.
+        let _ = sql"UPDATE devices SET badge = 2".exec()?
+        muster.set_prefs(c.ana, muster.wire.Prefs { news: "off" })?
+        let m: muster.Mood = muster.Mood {}
+        assert muster.letters_due(a, mut m)?.all({ l => l.link == "" && l.badge == 0 })
+
+        // More again: only what comes from now on, not everything that was kept back.
+        muster.set_prefs(c.ana, muster.wire.Prefs { news: "" })?
+        assert links(due(a)?).trim() == ""
+        report(done, "finish", "Greener still")?
+        assert links(due(a)?) == "thread-$done"
+        // What is in the archive is nobody's news.
+        muster.archive_thread(c.ben, done)?
+        assert links(due(a)?).trim() == ""
+    }
+}

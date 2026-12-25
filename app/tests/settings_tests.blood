@@ -1,0 +1,256 @@
+/// Settings and projects: what a choice changes at once, what is asked of the server, and what comes back.
+namespace muster.app.tests
+
+fn shop(id: i64, name: str) -> muster.wire.Project { muster.wire.Project { id, slug: "p$id", name: name.clone() } }
+
+/// Hands the app a desk that is `d` with other preferences.
+fn prefer(mut s: muster.app.State, p: muster.wire.Prefs) {
+    let d: muster.wire.Desk = s.desk.clone()
+    d.prefs = p.clone()
+    tell(mut s, .Heard(.Fresh { desk: d }))
+    s.jobs.clear()
+}
+
+/// On the page of project 1, as the keeper.
+fn on_project() -> muster.app.State {
+    let s: muster.app.State = inbox([3])
+    let d: muster.wire.Desk = s.desk.clone()
+    d.keeper = true
+    d.projects[0].folder = "/code/web"
+    d.projects[0].base = "main"
+    d.projects[0].actions = [muster.wire.Action { name: "Dev", command: "npm run dev" }]
+    tell(mut s, .Heard(.Fresh { desk: d }))
+    tell(mut s, .Set(.OpenProject(1)))
+    tell(mut s, .Go(.Project))
+    s.jobs.clear()
+    s
+}
+
+fn tuned(s: muster.app.State) -> Vec<muster.app.Tune> { let out: Vec<muster.app.Tune> = []; for j in s.jobs { if j is .Tune { what } { out.push(what.clone()) } }; out }
+
+test "light or dark is what the person chose, and otherwise what the device uses" {
+    let s: muster.app.State = inbox([3])
+    tell(mut s, .Heard(.Dark { yes: true }))
+    assert s.dark
+    tell(mut s, .Set(.Prefs(muster.wire.Prefs { look: "light" })))
+    assert !s.dark && s.jobs.len() == 1
+    // The device turning dark does not change that.
+    tell(mut s, .Heard(.Dark { yes: true }))
+    assert !s.dark
+    tell(mut s, .Set(.Prefs(muster.wire.Prefs {})))
+    assert s.dark
+    prefer(mut s, muster.wire.Prefs { look: "light" })
+    assert !s.dark
+    // The next member may want something else.
+    tell(mut s, .Heard(.SignedOut { why: "" }))
+    assert s.dark
+}
+
+test "the same preferences again are not sent" {
+    let s: muster.app.State = inbox([3])
+    tell(mut s, .Set(.Prefs(muster.wire.Prefs {})))
+    assert s.jobs.len() == 0
+}
+
+test "archived threads and projects are in none of the usual places" {
+    let s: muster.app.State = inbox([3, 2])
+    let away: muster.wire.Card = card(9, "resting", true)
+    away.archived = true
+    let d: muster.wire.Desk = desk([card(3, "resting", true), away])
+    let old: muster.wire.Project = shop(1, "Old")
+    old.archived = true
+    d.projects = [old, shop(2, "New")]
+    tell(mut s, .Heard(.Fresh { desk: d }))
+    assert [c.id for c in s.waiting()] == [3i64]
+    for (_, list) in s.roster() { for c in list { assert c.id != 9 } }
+    assert [p.id for p in s.projects()] == [2i64]
+    assert s.into == 2
+    assert [c.id for c in s.archive()] == [9i64]
+    tell(mut s, .Show(.Archived))
+    let shown: Vec<(str, Vec<muster.wire.Card>)> = s.roster()
+    assert shown.len() == 1 && shown[0].1.len() == 1 && shown[0].1[0].id == 9
+}
+
+test "threads can be listed by project, with what needs somebody first in each" {
+    let s: muster.app.State = inbox([3])
+    let there: muster.wire.Card = card(5, "resting", false)
+    there.project = 2
+    let up: muster.wire.Card = card(6, "resting", false)
+    up.pinned = true
+    let d: muster.wire.Desk = desk([card(4, "resting", false), there, card(3, "waiting", false), up])
+    d.projects = [shop(1, "Web"), shop(2, "Data")]
+    d.prefs.by_project = true
+    tell(mut s, .Heard(.Fresh { desk: d }))
+    let got: Vec<str> = []
+    for (name, list) in s.roster() { for c in list { got.push("$name ${c.id}") } }
+    assert got == ["Pinned 6", "Web 3", "Web 4", "Data 5"]
+}
+
+test "notifications keep to what the person wants to hear" {
+    let all: muster.wire.Prefs = muster.wire.Prefs {}
+    let some: muster.wire.Prefs = muster.wire.Prefs { news: "asks" }
+    let none: muster.wire.Prefs = muster.wire.Prefs { news: "off" }
+    assert muster.app.tells(all, "resting") && muster.app.tells(all, "waiting")
+    assert !muster.app.tells(some, "resting") && muster.app.tells(some, "waiting") && muster.app.tells(some, "failed")
+    assert !muster.app.tells(none, "waiting")
+}
+
+test "a project's page shows what the server has, until somebody types there" {
+    let s: muster.app.State = on_project()
+    assert s.slot(.Name) == "Web" && s.slot(.Base) == "main" && s.slot(.ActionCommand(0)) == "npm run dev" && !s.unsaved()
+    tell(mut s, .Fill(.Set(.Name), "Website"))
+    assert s.unsaved()
+    let d: muster.wire.Desk = s.desk.clone()
+    d.projects[0].name = "Shop"
+    tell(mut s, .Heard(.Fresh { desk: d }))
+    assert s.slot(.Name) == "Website"
+    tell(mut s, .Set(.Undo))
+    assert s.slot(.Name) == "Shop" && !s.unsaved()
+}
+
+test "what was typed is kept when the page is left, and only what changed is sent" {
+    let s: muster.app.State = on_project()
+    tell(mut s, .Fill(.Set(.Name), "Website"))
+    tell(mut s, .Go(.Settings))
+    let sent: Vec<muster.app.Tune> = tuned(s)
+    assert sent[0] is .Look { project: 1, ask } && ask.name == "Website"
+    assert !sent.any({ t => t is .Code { .. } })
+    assert s.desk.projects[0].name == "Website"
+}
+
+test "what the server refuses stays as it was typed, and is not taken for kept" {
+    let s: muster.app.State = on_project()
+    s.set.code.base = "mian"
+    tell(mut s, .Set(.Save))
+    let sent: Vec<muster.app.Tune> = tuned(s)
+    assert sent.len() == 1
+    let before: muster.wire.Desk = s.desk.clone()
+    tell(mut s, .Heard(.Tuned { what: .Failed { why: "There is no branch called mian.", what: sent[0].clone() } }))
+    tell(mut s, .Heard(.Fresh { desk: before }))
+    assert s.set.code.base == "mian" && s.unsaved() && s.notice.contains("mian")
+    // The same with how it looks, which the app shows before the server has answered.
+    let t: muster.app.State = on_project()
+    let as_it_is: muster.wire.Desk = t.desk.clone()
+    t.set.look.mark = "abc"
+    tell(mut t, .Set(.Save))
+    let asked_for: Vec<muster.app.Tune> = tuned(t)
+    assert asked_for.len() == 1
+    tell(mut t, .Heard(.Tuned { what: .Failed { why: "A mark is shorter.", what: asked_for[0].clone() } }))
+    tell(mut t, .Heard(.Fresh { desk: as_it_is }))
+    assert t.set.look.mark == "abc" && t.unsaved() && t.desk.projects[0].mark == ""
+}
+
+test "a project cannot lose its name" {
+    let s: muster.app.State = on_project()
+    tell(mut s, .Fill(.Set(.Name), "  "))
+    tell(mut s, .Set(.Save))
+    assert s.slot(.Name) == "Web" && tuned(s).len() == 0
+}
+
+test "commands without words are left out, and one without a name is called by its words" {
+    let s: muster.app.State = on_project()
+    tell(mut s, .Set(.AddAction))
+    tell(mut s, .Set(.AddAction))
+    tell(mut s, .Fill(.Set(.ActionCommand(1)), "npm test"))
+    tell(mut s, .Set(.Save))
+    let sent: Vec<muster.app.Tune> = tuned(s)
+    assert sent.len() == 1
+    assert sent[0] is .Code { ask, .. } && ask.actions.len() == 2 && ask.actions[1] == muster.wire.Action { name: "npm test", command: "npm test" }
+}
+
+test "only the keeper's changes to where a project works are sent" {
+    let s: muster.app.State = on_project()
+    s.desk.keeper = false
+    tell(mut s, .Fill(.Set(.Setup), "npm install"))
+    tell(mut s, .Set(.Save))
+    assert tuned(s).len() == 0
+}
+
+test "choosing a model on a project's page changes what its threads start with" {
+    let s: muster.app.State = on_project()
+    s.desk.models = [muster.wire.Model { id: "claude/opus", agent: "claude", name: "Opus" }]
+    tell(mut s, .ChooseModel("claude/opus"))
+    assert tuned(s)[0] is .Look { ask, .. } && ask.run.model == "claude/opus"
+    // New work there starts with it, and work elsewhere with what was used last.
+    s.desk.usual = muster.wire.Run { model: "claude/other", access: "edits" }
+    tell(mut s, .Go(.New))
+    s.into = 1
+    assert s.run_here().model == "claude/opus"
+    s.into = 2
+    assert s.run_here().model == "claude/other"
+}
+
+test "a folder for a new project gives it a name, and the way back is to that project" {
+    let s: muster.app.State = inbox([3])
+    tell(mut s, .Set(.NewProject))
+    tell(mut s, .Set(.Browse("")))
+    assert s.set.panel == .Folder && s.set.reading
+    tell(mut s, .Heard(.Tuned { what: .Places { places: muster.wire.Places { path: "/code/shop", repo: true } } }))
+    assert !s.set.reading
+    tell(mut s, .Set(.TakeFolder))
+    assert s.set.panel == .NewProject && s.slot(.NewName) == "shop"
+    s.jobs.clear()
+    tell(mut s, .Set(.MakeProject))
+    assert tuned(s)[0] is .AddProject { ask } && ask == muster.wire.AddProject { name: "shop", folder: "/code/shop" }
+    // Turned down, it is all there to be changed.
+    tell(mut s, .Heard(.Tuned { what: .Failed { why: "No.", what: .AddProject { ask: muster.wire.AddProject { name: "shop", folder: "/code/shop" } } } }))
+    assert s.set.panel == .NewProject && s.slot(.NewName) == "shop" && s.notice == "No."
+}
+
+test "another repository forgets the branch of the one before" {
+    let s: muster.app.State = on_project()
+    tell(mut s, .Set(.Browse("/code")))
+    s.jobs.clear()
+    tell(mut s, .Heard(.Tuned { what: .Places { places: muster.wire.Places { path: "/code/api", repo: true } } }))
+    tell(mut s, .Set(.TakeFolder))
+    assert tuned(s)[0] is .Code { ask, .. } && ask.folder == "/code/api" && ask.base == ""
+}
+
+test "an access key is gone once its sheet is closed" {
+    let s: muster.app.State = inbox([3])
+    tell(mut s, .Heard(.Tuned { what: .Key { name: "Tom", key: "abc" } }))
+    assert s.set.panel == .Key && s.set.key == "abc" && !s.keys_are_free()
+    tell(mut s, .Escape)
+    assert s.set.panel == .None && s.set.key == ""
+}
+
+test "what cannot be undone is asked about first" {
+    let s: muster.app.State = inbox([3])
+    tell(mut s, .Set(.Doubt(.DropDevice { id: 0 })))
+    assert tuned(s).len() == 0 && s.doubt_words().0 == "Sign out everywhere else?"
+    tell(mut s, .Set(.Sure))
+    assert tuned(s) == [muster.app.Tune.DropDevice { id: 0 }] && s.set.panel == .None
+}
+
+test "a thread gets another title, and an empty one changes nothing" {
+    let s: muster.app.State = inbox([3])
+    tell(mut s, .Set(.Rename(3)))
+    assert s.slot(.Title) == "Thread 3"
+    tell(mut s, .Fill(.Set(.Title), " Fix the till "))
+    tell(mut s, .Set(.Renamed))
+    assert s.jobs.len() == 1 && s.jobs[0] is .Do { deed: .Rename { thread: 3, title } } && title == "Fix the till"
+    assert s.card(3) is .Some(c) && c.title == "Fix the till"
+    s.jobs.clear()
+    tell(mut s, .Set(.Rename(3)))
+    tell(mut s, .Fill(.Set(.Title), " "))
+    tell(mut s, .Set(.Renamed))
+    assert s.jobs.len() == 0 && s.set.panel == .None
+}
+
+test "a teammate's handle follows their name until somebody writes one" {
+    let s: muster.app.State = inbox([3])
+    tell(mut s, .Set(.NewPerson))
+    tell(mut s, .Fill(.Set(.PersonName), "Ana Ortiz"))
+    assert s.slot(.PersonHandle) == "ana-ortiz"
+    tell(mut s, .Fill(.Set(.PersonHandle), "ana"))
+    tell(mut s, .Fill(.Set(.PersonName), "Ana Ortiz Ruiz"))
+    assert s.slot(.PersonHandle) == "ana"
+}
+
+test "a chosen colour goes before a project's turn" {
+    assert muster.app.hue_of(shop(4, "A")) == 4
+    let p: muster.wire.Project = shop(4, "A")
+    p.color = 2
+    assert muster.app.hue_of(p) == -2
+    for n in 1i64..muster.app.HUES + 1 { for m in 1i64..n { assert muster.app.hue(-n, true) != muster.app.hue(-m, true) } }
+}

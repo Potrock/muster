@@ -56,10 +56,11 @@ a shared inbox, a memory, a board, and room to run many at once.
 | --- | --- |
 | Inbox, threads, next steps, search, schedules | Works |
 | Native Mac app | Works |
-| iPhone app | Runs on a real iPhone Duo, with a server on a Mac reached through Tailscale. Folding was only tried in the simulator |
+| Projects and settings in the apps | Built on the Mac and the iPhone, not yet lived with |
+| iPhone app | Runs on a real iPhone Duo, folded and unfolded, with a server on a Mac reached through Tailscale |
 | Connecting a phone by scanning a code from the Mac | Built, not yet tried between a real Mac and iPhone |
-| One look for both apps, in `docs/LOOK.md` | The Mac's window glass was checked over a real desktop, the iPhone's in the simulator; not yet on a real iPhone |
-| Notifications on a closed iPhone, sent by the server | Works through Apple in the simulator, not yet tried on a real iPhone |
+| One look for both apps, in `docs/LOOK.md` | In use on a real Mac and a real iPhone Duo |
+| Notifications on a closed iPhone, sent by the server | Works on a real iPhone |
 | Claude Code, Codex and Antigravity on the server | Works |
 | Message board and tasks for people and agents | Works |
 | Signing agents in from the app | Built, not yet used for a real login |
@@ -76,12 +77,9 @@ In this order:
    Mac and the iPhone.
 3. **Terminal and ports, everywhere.** They work for folders on the server. Next are sandboxes, a server that is
    far away, and typing in a terminal from the iPhone.
-4. **Notifications.** Hear about what an agent did when the app is closed. The iPhone needs the server to send
-   these, because iOS seldom lets a closed app look for itself. That part works in the simulator, and has yet to
-   be proven on a real iPhone.
-5. **A server in one step.** Give the app a machine you can reach over SSH, and let it set up the rest. Phones
+4. **A server in one step.** Give the app a machine you can reach over SSH, and let it set up the rest. Phones
    reach it through Tailscale, which works today, so Muster does not need a network of its own.
-6. **More places to work.** A second sandbox provider, with AWS Lambda MicroVMs as the likely one, so that
+5. **More places to work.** A second sandbox provider, with AWS Lambda MicroVMs as the likely one, so that
    nothing depends on a single company.
 
 ## Not decided yet

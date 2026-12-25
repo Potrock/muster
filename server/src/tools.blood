@@ -134,18 +134,21 @@ priv fn run_tool(desk: Desk, call: Call) -> Outcome
         let title: str = input.field("title")?.as_str()?
         let prompt: str = input.field("prompt")?.as_str()?
         if desk.hops >= MAX_HOPS { fail .Invalid { why: "Agents have passed this along $MAX_HOPS times already. Leave the next move to a person." } }
+        // It goes on with what this thread works with, unless nobody chose that either.
+        let own: Pick = Pick { agent: desk.thread.agent.clone(), model: desk.thread.model.clone(), effort: desk.thread.effort.clone(), fast: desk.thread.fast }
+        let p: Pick = if own.model.len() > 0 { own } else { sql.tx_write(|mut tx: sql.Tx| -> Option<Pick> { unchosen(tx, desk.thread.project_id, desk.thread.owner_id, desk.thread.agent, false)? })? ?? own }
         let id: i64 = open_thread(Opening {
             project: desk.thread.project_id,
             owner: desk.thread.owner_id,
             title: title.clone(),
             prompt,
             private: desk.thread.audience == "owner",
-            agent: desk.thread.agent.clone(),
-            model: desk.thread.model.clone(),
-            effort: desk.thread.effort.clone(),
-            fast: desk.thread.fast,
+            agent: p.agent,
+            model: p.model,
+            effort: p.effort,
+            fast: p.fast,
             // What somebody allowed this thread is not for others. What they withheld is withheld there too.
-            access: if desk.thread.access == "ask" || desk.thread.access == "edits" { "ask" } else { "" },
+            access: if desk.thread.access == "ask" || desk.thread.access == "edits" { "ask" } else { p.access },
             from_thread: here,
             hops: desk.hops + 1,
         })?

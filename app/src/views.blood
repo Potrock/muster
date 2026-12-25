@@ -7,6 +7,10 @@ const INSET: f32 = 8.0
 const TITLE_H: f32 = 52.0
 /// The widest a column of reading gets.
 const COLUMN: f32 = 720.0
+/// The same for a conversation, for whoever wants it wide.
+const WIDE: f32 = 1040.0
+/// The smallest the window gets.
+pub const MIN_W: f32 = 880.0
 
 /// Where the composer sits on each page, for moving the keyboard to it.
 pub fn composer_id(page: Page) -> ui.Id {
@@ -36,7 +40,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         else {
             let room: f32 = size.w - SIDE_W - INSET
             v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                sidebar(mut v, l, s, size.h)
+                if is_settings(s.page) { settings_side(mut v, l, s) } else { sidebar(mut v, l, s, size.h) }
                 let panel: ui.StyleId = v.style(ui.Style {
                     bg: .Some(l.pane), radius: 12.0, corners: .Squircle, border_w: 1.0, border: .Some(l.line), clip_children: true,
                     shadow_blur: 14.0, shadow_dy: 2.0, shadow_alpha: if l.dark { 0.25 } else { 0.05 },
@@ -49,6 +53,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         }
         if s.snoozing != 0 { snooze_menu(mut v, l, s) }
         if s.choosing != .Nothing { chooser_sheet(mut v, l, s) }
+        if s.set.panel != .None { panel_sheet(mut v, l, s) }
         if s.pairing.on { pair_sheet(mut v, l, s) }
         if s.notice.len() > 0 && s.page != .SignIn { notice(mut v, l, s, size.w) }
     }
@@ -67,6 +72,8 @@ fn pages(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32, h: f
         .Agents => agents_page(mut v, l, s, panel, w),
         .Changes | .Diff | .Files | .Sheet => peek_page(mut v, l, s, panel, w, h),
         .Terminal | .Ports => place_page(mut v, l, s, panel, w, h),
+        .Settings => settings_page(mut v, l, s, panel, w),
+        .Project => project_page(mut v, l, s, panel, w),
         .SignIn | .Threads | .You => {},
     }
 }
@@ -83,8 +90,12 @@ fn shortcuts(mut v: ui.View<Msg>, s: State) {
     v.key(letter("4"), cmd, .Go(.Board))
     v.key(letter("5"), cmd, .Go(.Tasks))
     v.key(letter("6"), cmd, .Go(.Agents))
+    v.key(letter(","), cmd, if is_settings(s.page) { .Set(.Leave) } else { .Go(.Settings) })
+    v.key(letter("="), cmd, .Set(.Text(1)))
+    v.key(letter("-"), cmd, .Set(.Text(-1)))
+    v.key(letter("0"), cmd, .Set(.Text(0)))
     v.key(.Escape, ui.Mods {}, .Escape)
-    if !s.keys_are_free() || s.snoozing != 0 || s.choosing != .Nothing { return }
+    if !s.keys_are_free() || is_settings(s.page) || s.snoozing != 0 || s.choosing != .Nothing { return }
     let none: ui.Mods = ui.Mods {}
     let thread: i64 = s.subject()
     v.key(letter("j"), none, .Move(1))
@@ -102,6 +113,8 @@ fn shortcuts(mut v: ui.View<Msg>, s: State) {
     v.key(letter("h"), none, .SnoozeMenu(thread))
     let pinned: bool = s.card(thread) is .Some(c) && c.pinned
     v.key(letter("p"), none, .Mark(thread, if pinned { "unpin" } else { "pin" }))
+    v.key(letter("a"), none, .Mark(thread, if s.card(thread) is .Some(c) && c.archived { "restore" } else { "archive" }))
+    if s.page == .Thread { v.key(letter("t"), none, .Set(.Rename(thread))) }
     if s.page == .Inbox { v.key(.Enter, none, .Open(thread)) }
 }
 
@@ -126,12 +139,11 @@ fn sidebar(mut v: ui.View<Msg>, l: Look, s: State, h: f32) {
             place(mut v, l, "schedules", "Schedules", .Clock, s.page == .Schedules, 0, .Go(.Schedules))
             place(mut v, l, "board", "Board", .Board, s.page == .Board || (s.page == .Topic && s.back != .Tasks), 0, .Go(.Board))
             place(mut v, l, "tasks", "Tasks", .Tasks, s.page == .Tasks || (s.page == .Topic && s.back == .Tasks), 0, .Go(.Tasks))
-            place(mut v, l, "agents", "Agents", .Bolt, s.page == .Agents, 0, .Go(.Agents))
         }
         v.scroll("rest", ui.Box { h: .Fill }) { mut v =>
             v.col("in", ui.Box { pad: ui.Insets { top: 18.0, bottom: 12.0 }, gap: 18.0 }) { mut v =>
                 if s.on_board() { channel_list(mut v, l, s, inner); return }
-                projects(mut v, l, s, inner)
+                if !s.desk.prefs.by_project { projects(mut v, l, s, inner) }
                 v.col("threads", ui.Box { gap: 14.0 }) { mut v =>
                     v.row("scope", ui.Box { h: pt(28.0), align: .Center, style: v.style(ui.Style { bg: .Some(l.tint(0.06)), corners: .Capsule, pad: ui.Insets.all(2.0) }) }) { mut v =>
                         tab(mut v, l, "yours", "Yours", s.scope == .Yours, .Show(.Yours))
@@ -145,10 +157,14 @@ fn sidebar(mut v: ui.View<Msg>, l: Look, s: State, h: f32) {
         v.rect("rule", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
         v.row("me", ui.Box { h: pt(46.0), align: .Center, gap: 9.0, pad: ui.Insets { left: 8.0 } }) { mut v =>
             face(mut v, l, "face", s.desk.me.name, 24.0)
-            line(mut v, "name", s.desk.me.name, ROW, REGULAR, l.text, inner - 98.0 - button_width(mut v, "Sign out", .Quiet))
+            v.col("who", ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
+                line(mut v, "name", s.desk.me.name, ROW, MEDIUM, l.text, inner - 110.0)
+                let at: str = if s.desk.server.len() > 0 { s.desk.server.clone() } else { host_in(s.address) }
+                line(mut v, "at", at, TINY, REGULAR, l.faint, inner - 110.0)
+            }
             v.space()
             icon_button(mut v, l, "phone", "Connect a phone", .Phone, s.pairing.on, .Pair(.Open))
-            push_button(mut v, l, "out", "Sign out", "", .Quiet, .SignOut)
+            icon_button(mut v, l, "set", "Settings", .Gear, false, .Go(.Settings))
         }
     }
 }
@@ -186,38 +202,76 @@ fn projects(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
             words(mut v, "t", "Projects", LABEL, REGULAR, l.faint)
             v.space()
             v.row("add", ui.Box { w: pt(24.0), h: pt(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: .Some(l.tint(0.07)) }) }) { mut v =>
-                v.on_click(.ProjectForm(!s.project_form))
-                icon(mut v, "g", if s.project_form { .Close } else { .Plus }, 13.0, l.faint)
+                v.on_click(.Set(.NewProject))
+                icon(mut v, "g", .Plus, 13.0, l.faint)
             }
             v.describe(0, "Add a project")
         }
-        if s.project_form {
-            v.field("name", "Project name", s.project_name, ui.FieldSpec { h: pt(30.0), style: v.style(field_style(l, ROW, 30.0, s.project_name.len() == 0)) }) { move t => .Fill(.ProjectName, move t) }
-            v.on_key(.Enter, ui.Mods {}, .AddProject)
-        }
-        for p in s.desk.projects {
+        for p in s.projects() {
             let on: bool = s.project == p.id
-            v.row("p${p.id}", ui.Box { h: pt(28.0), align: .Center, gap: 10.0, style: v.style(l.chosen(on, 8.0)) }) { mut v =>
+            v.row("p${p.id}", ui.Box { h: pt(30.0), align: .Center, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets { left: 7.0, right: 2.0 }, ..l.chosen(on, 8.0) }) }) { mut v =>
                 v.on_click(.Filter(p.id))
-                chip(mut v, l, "chip", p.id, 9.0)
-                line(mut v, "t", p.name, ROW, if on { MEDIUM } else { REGULAR }, l.text, w - 60.0)
+                badge(mut v, l, "badge", p, 18.0)
+                line(mut v, "t", p.name, ROW, if on { MEDIUM } else { REGULAR }, l.text, w - (if on { 94.0 } else { 42.0 }))
+                if !on { return }
+                v.space()
+                small_button(mut v, l, "new", "New thread in ${p.name}", .Compose, .Set(.StartIn(p.id)))
+                small_button(mut v, l, "set", "Settings for ${p.name}", .Gear, .Set(.OpenProject(p.id)))
             }
+            v.describe(if on { ui.SELECTED } else { 0 }, "")
         }
+        if s.projects().len() == 0 { v.col("none", ui.Box { pad: ui.Insets.xy(9.0, 2.0) }) { mut v => plain(mut v, l, "t", "Add one to keep its threads together.", LABEL, 17.0, l.faint, w - 18.0) } }
+    }
+}
+
+/// A button within a row, for what is about that row alone.
+fn small_button(mut v: ui.View<Msg>, l: Look, key: str, name: str, glyph: Glyph, move msg: Msg) {
+    v.row(key, ui.Box { w: pt(24.0), h: pt(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, corners: .Squircle, hover_bg: .Some(l.tint(0.09)), pressed_bg: .Some(l.tint(0.14)) }) }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "g", glyph, 14.0, l.soft)
+    }
+    v.describe(0, name)
+}
+
+/// The threads of one project under its name, with the way to start another.
+fn project_threads(mut v: ui.View<Msg>, l: Look, s: State, p: muster.wire.Project, cards: [muster.wire.Card], w: f32) {
+    v.col("j${p.id}", ui.Box { gap: 1.0 }) { mut v =>
+        v.row("head", ui.Box { h: pt(30.0), align: .Center, gap: 8.0, style: v.style(ui.Style { radius: 8.0, corners: .Squircle, pad: ui.Insets { left: 7.0, right: 2.0 }, hover_bg: .Some(l.tint(0.04)) }) }) { mut v =>
+            v.on_click(.Set(.OpenProject(p.id)))
+            badge(mut v, l, "badge", p, 18.0)
+            line(mut v, "t", p.name, ROW, MEDIUM, l.text, w - 68.0)
+            v.space()
+            small_button(mut v, l, "new", "New thread in ${p.name}", .Compose, .Set(.StartIn(p.id)))
+        }
+        for c in cards { card_row(mut v, l, s, c, w) }
+        if cards.len() == 0 { v.row("none", ui.Box { h: pt(26.0), align: .Center, pad: ui.Insets { left: 33.0 } }) { mut v => words(mut v, "t", "No threads", LABEL, REGULAR, l.faint) } }
     }
 }
 
 fn roster(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
     let any: bool = false
-    for (name, cards) in s.roster() {
-        if cards.len() == 0 { continue }
+    let groups: Vec<(str, Vec<muster.wire.Card>)> = s.roster()
+    let shops: Vec<muster.wire.Project> = if s.desk.prefs.by_project && s.scope != .Archived { s.projects() } else { [] }
+    for i in 0..groups.len() {
+        // The first group is what is pinned, and then there is one for each project.
+        if i > 0 && i <= shops.len() { any = true; project_threads(mut v, l, s, shops[i - 1], groups[i].1, w); continue }
+        if groups[i].1.len() == 0 { continue }
         any = true
-        v.col("g$name", ui.Box { gap: 1.0 }) { mut v =>
-            heading(mut v, l, "head", name)
-            for c in cards { card_row(mut v, l, s, c, w) }
+        v.col("g${groups[i].0}", ui.Box { gap: 1.0 }) { mut v =>
+            heading(mut v, l, "head", groups[i].0)
+            for c in groups[i].1 { card_row(mut v, l, s, c, w) }
         }
     }
+    if s.desk.prefs.by_project && s.scope != .Archived {
+        v.row("add", ui.Box { h: pt(30.0), align: .Center, gap: 10.0, style: v.style(ui.Style { pad: ui.Insets { left: 9.0 }, ..l.chosen(false, 8.0) }) }) { mut v =>
+            v.on_click(.Set(.NewProject))
+            icon(mut v, "g", .Plus, 14.0, l.faint)
+            words(mut v, "t", "Add a project", ROW, REGULAR, l.soft)
+        }
+        return
+    }
     if !any {
-        let why: str = match s.scope { .Yours => "Threads you start or join show up here.", .Everyone => "Nobody has started a thread yet.", .Snoozed => "Nothing is snoozed." }
+        let why: str = match s.scope { .Yours => "Threads you start or join show up here.", .Everyone => "Nobody has started a thread yet.", .Snoozed => "Nothing is snoozed.", .Archived => "Nothing is archived." }
         v.col("none", ui.Box { pad: ui.Insets.xy(9.0, 2.0) }) { mut v => plain(mut v, l, "t", why, LABEL, 17.0, l.faint, w - 18.0) }
     }
 }
@@ -227,7 +281,7 @@ fn card_row(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, w: f32)
     let strong: bool = needs_you(c)
     v.row("t${c.id}", ui.Box { h: pt(30.0), align: .Center, gap: 9.0, style: v.style(l.chosen(on, 8.0)) }) { mut v =>
         v.on_click(.Open(c.id))
-        v.row("mark", ui.Box { w: pt(12.0), h: pt(12.0), align: .Center, justify: .Center }) { mut v => status_mark(mut v, l, c) }
+        v.row("mark", ui.Box { w: pt(12.0), h: pt(12.0), align: .Center, justify: .Center }) { mut v => status_mark(mut v, l, c, s.hue(c.project)) }
         let at: str = ago(s.now_ms, c.updated_ms)
         let taken: f32 = 49.0 + std.f32.ceil(v.measure_text(at, ui.Font.sized(TINY, REGULAR))) + (if c.private { 21.0 } else { 0.0 })
         line(mut v, "t", c.title, ROW, if strong { MEDIUM } else { REGULAR }, if strong || on { l.text } else { l.soft }, w - taken)
@@ -236,11 +290,12 @@ fn card_row(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, w: f32)
     }
 }
 
-pub fn status_mark(mut v: ui.View<Msg>, l: Look, c: muster.wire.Card) {
+/// `hue` is the colour of its project, from [[State.hue]].
+pub fn status_mark(mut v: ui.View<Msg>, l: Look, c: muster.wire.Card, hue: i64) {
     if busy(c) { spinner(mut v, "spin", 12.0, l.accent) }
     else if c.status == "waiting" { dot(mut v, "dot", 7.0, l.amber_dot) }
     else if c.unread && c.follows { dot(mut v, "dot", 7.0, l.accent) }
-    else { chip(mut v, l, "chip", c.project, 7.0) }
+    else { chip(mut v, l, "chip", hue, 7.0) }
 }
 
 pub fn dot(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color) {
@@ -290,7 +345,7 @@ fn composer(mut v: ui.View<Msg>, l: Look, s: State, key: str, hint: str, w: f32,
     v.col(key, ui.Box { w: pt(w), gap: 7.0, style: card }) { mut v =>
         // A press on the card itself is for the composer, not for what is under it.
         if afloat { v.on_click(.Focus) }
-        v.col("write", ui.Box { pad: ui.Insets { left: 9.0 } }) { mut v => draft_box(mut v, l, "composer", s.draft, hint, DRAFT, w - 34.0, least, DRAFT_MOST, .Send) }
+        v.col("write", ui.Box { pad: ui.Insets { left: 9.0 } }) { mut v => draft_box(mut v, l, "composer", s.draft, hint, DRAFT, w - 34.0, least, DRAFT_MOST, .Send, s.desk.prefs.send == "command") }
         v.row("tools", ui.Box { h: pt(30.0), align: .Center, gap: 2.0 }) { mut v =>
             tools(mut v)
             v.space()
@@ -450,7 +505,8 @@ fn menu_row(mut v: ui.View<Msg>, l: Look, key: str, label: str, key_cap: str, mo
 fn notice(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
     let page: f32 = w - SIDE_W - INSET
     let under: f32 = match s.page {
-        .Thread | .Topic => 28.0 + composer_height(mut v, s, column_width(page)),
+        .Thread => 28.0 + composer_height(mut v, s, s.reading_width(page)),
+        .Topic => 28.0 + composer_height(mut v, s, column_width(page)),
         .Inbox => if s.waiting().len() > 0 { 62.0 } else { 16.0 },
         _ => 16.0,
     }

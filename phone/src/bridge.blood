@@ -71,7 +71,8 @@ struct Wants {
     /// Whether to open the camera for a code.
     scan: bool,
     signed_in: bool,
-    dark: bool,
+    /// Light or dark for what iOS draws, or empty to go along with the device.
+    look: str,
     /// Where a finger that goes back starts, from the left, and -1 when Back leads nowhere.
     back: f64,
 }
@@ -121,7 +122,8 @@ pub fn muster_fit(handle: u64, room: [i32], scale_milli: u32, dark: bool, active
     if turned { keep_place(mut h) }
     change(mut h) { mut p, mut cmds => p.fit(next, mut cmds) }
     h.app.scale = scale_milli.to_f32() / 1000.0
-    h.app.s.dark = dark
+    h.app.s.device_dark = dark
+    h.app.s.settle_look()
     // The end of a thread moves up with the keyboard.
     if (raised || turned) && h.ended { h.app.s.to_end = true }
     if (raised || turned) && h.typing is .Some(_) { h.show_by_ns = SOON }
@@ -307,8 +309,11 @@ pub fn muster_wants(handle: u64, mut out: [u8]) -> u64 {
     defer { std.hot.box_put<Held>(handle, move h) }
     let s: muster.app.State = h.app.s
     let shown: Vec<Shown> = []
-    if !is_covered(s) {
+    let covered: bool = is_covered(s)
+    if !covered || s.set.panel != .None {
         for i in 0..FIELDS.len() {
+            // Of a page that waits under something nothing can be typed in.
+            if FIELDS[i].on_panel() != covered { continue }
             let .Some(r) = h.surface.window.rect_of(field_id(h.app, FIELDS[i])) else { continue }
             let (from, to): (f32, f32) = free(h, FIELDS[i])
             let text: str = h.app.text(FIELDS[i])
@@ -325,7 +330,7 @@ pub fn muster_wants(handle: u64, mut out: [u8]) -> u64 {
         copy: match s.wish { .Copy { text } => .Some(text.clone()), .Open { copy, .. } => if copy.len() > 0 { .Some(copy.clone()) } else { .None }, _ => .None },
         open: if s.wish is .Open { link, .. } { .Some(link.clone()) } else { .None },
         notes: [Note { link: link_of(a), title: a.title.clone(), body: muster.app.first_line(a.body) } for a in s.alerts],
-        badge: h.app.marks().len().to_i64(), marks, buzz: h.app.buzz, scan: h.app.scan, signed_in: s.page != .SignIn, dark: s.dark,
+        badge: h.app.marks().len().to_i64(), marks, buzz: h.app.buzz, scan: h.app.scan, signed_in: s.page != .SignIn, look: s.desk.prefs.look.clone(),
         back: if h.app.back_from() is .Some(x) { x.to_f64() } else { -1.0 },
     }
     let json: [u8] = std.json.encode<Wants>(wants)
@@ -346,9 +351,10 @@ pub fn muster_wants(handle: u64, mut out: [u8]) -> u64 {
 /// Between which heights nothing floats over the page that `field` is on.
 fn free(h: Held, field: Field) -> (f32, f32) {
     let p: Phone = h.app
+    if field.on_panel() { return if h.surface.window.rect_of(ui.key("phone").child("sheet").child("card").child("rest")) is .Some(r) { (r.y, r.y + r.h) } else { (0.0, p.room.h) } }
     let here: Place = p.place()
     let (list, main): (Frame, Frame) = p.room.panes()
-    let beside: bool = p.two() && (is_list(here) && field != .Composer || field == .Find || field == .ProjectName || field == .ChannelName || field == .WatchPrompt || (field == .Composer && (here.page == .Board || here.page == .Tasks)))
+    let beside: bool = p.two() && (is_list(here) && field != .Composer || field == .Find || field == .ChannelName || field == .WatchPrompt || (field == .Composer && (here.page == .Board || here.page == .Tasks)))
     let at: Place = if beside { p.beside() } else { here }
     let pen: Pen = p.pen(if beside { list } else { main }, at)
     // The answer in the inbox has a bar over it, though the inbox itself has none.
@@ -366,7 +372,9 @@ fn composer_top(h: Held) -> Option<f32> {
     if h.surface.window.rect_of(ui.key("phone").child("body").child(pane_key(h.app, h.app.place())).child("dock").child("composer")) is .Some(r) { .Some(r.y) } else { .None }
 }
 
-fn shown_has(list: [Shown], field: i64) -> bool { list.any({ x => x.field == field }) }
+/// Whether the field is there and some of it can be seen. iOS gives the keyboard to nothing else, and a
+/// sheet has no height yet when it is first drawn.
+fn shown_has(list: [Shown], field: i64) -> bool { list.any({ x => x.field == field && std.num.min(x.y + x.h, x.to) - std.num.max(x.y, x.from) >= 1.0 }) }
 fn place_of(field: Field) -> i64 {
     for i in 0..FIELDS.len() { if FIELDS[i] == field { return i.to_i64() } }
     -1
@@ -567,7 +575,14 @@ fn text_at(w: ui.Scene<muster.app.Msg>, i: u64) -> str {
 /// `saved` is what the keychain holds: an address and a session, or nothing. The first news comes from
 /// [[muster_work]] without jobs.
 @export("muster_line")
-pub fn muster_line() -> u64 { std.hot.box_new_shared<Net>(Net { line: muster.app.Line.new("") }) }
+pub fn muster_line() -> u64 { std.hot.box_new_shared<Net>(Net { line: phone_line() }) }
+
+/// The server lists where someone is signed in by this name.
+fn phone_line() -> muster.app.Line {
+    let l: muster.app.Line = muster.app.Line.new("")
+    l.device = "iPhone"
+    l
+}
 
 fn session_of(saved: str) -> Option<(str, str)> {
     let pair = saved.split_once("\n") catch { _ => return .None }

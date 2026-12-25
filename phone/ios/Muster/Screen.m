@@ -10,7 +10,16 @@ enum { Tick = 1, Resize, Move, Down, Up, Scroll };
 // What it answers.
 enum { WantsFrame = 1, WantsJobs = 2, WantsTend = 4, WantsClock = 8 };
 // The text fields, in the order Blood has them.
-enum { Composer, Address, Key, Find, Title, ProjectName, ChannelName, LabelText, WatchPrompt, LoginCode, FieldCount };
+enum {
+    Composer, Address, Key, Find, Title, ChannelName, LabelText, WatchPrompt, LoginCode,
+    NewName, FolderPath, ProjectName, ProjectMark, Base, Setup, PersonName, PersonHandle, ServerName, ThreadTitle, FindArchive,
+    ActionName0, ActionCommand0, ActionName1, ActionCommand1, ActionName2, ActionCommand2,
+    ActionName3, ActionCommand3, ActionName4, ActionCommand4, ActionName5, ActionCommand5, FieldCount
+};
+
+// The commands of a project take turns: a name, then what it runs.
+static BOOL isActionName(int i) { return i >= ActionName0 && i < FieldCount && (i - ActionName0) % 2 == 0; }
+static BOOL isActionCommand(int i) { return i > ActionName0 && i < FieldCount && (i - ActionName0) % 2 == 1; }
 
 static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
 
@@ -184,10 +193,12 @@ static __unsafe_unretained Screen *drawing;
     CGFloat w = floor(self.bounds.size.width), h = floor(self.bounds.size.height);
     if (w < 1 || h < 1) return NO;
     CALayer *edge = _edge.layer.presentationLayer ?: _edge.layer;
+    // The window may have been told to be light or dark. The scene around it still says what the device is.
+    UITraitCollection *device = self.window.windowScene.traitCollection ?: self.traitCollection;
     CGFloat scale = [UIFontMetrics.defaultMetrics scaledValueForValue:17 compatibleWithTraitCollection:self.traitCollection] / 17;
     UIEdgeInsets safe = self.safeAreaInsets;
     Room room = {{fixed(w), fixed(h), fixed(safe.top), fixed(safe.bottom), fixed(safe.left), fixed(safe.right), fixed(MAX(0, h - CGRectGetMaxY(edge.frame)))},
-                 (uint32_t)lrint(MIN(MAX(scale, 0.85), 1.6) * 1000), self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark};
+                 (uint32_t)lrint(MIN(MAX(scale, 0.85), 1.6) * 1000), device.userInterfaceStyle == UIUserInterfaceStyleDark};
     if (@available(iOS 27.1, *)) {
         BOOL rail = self.traitCollection.verticalBarEdge == UIVerticalBarEdgeTrailing;
         CGFloat clock = w, reach = 0;
@@ -486,19 +497,35 @@ static __unsafe_unretained Screen *drawing;
         field = text;
     } else {
         UITextField *line = [UITextField new];
-        NSString *labels[] = {@"", @"Server", @"Access key", @"Search", @"Name", @"Project name", @"Channel name", @"Label", @"What the agent should do", @"Code from the page"};
-        line.accessibilityLabel = labels[i];
+        NSString *labels[ActionName0] = {@"", @"Server", @"Access key", @"Search", @"Name", @"Channel name", @"Label", @"What the agent should do", @"Code from the page",
+            @"Project name", @"Folder on the server", @"Project name", @"Mark, an emoji or two letters", @"Branch to start from", @"Command to run in every new copy",
+            @"Full name", @"Short name", @"Server name", @"Thread title", @"Find an archived thread"};
+        line.accessibilityLabel = i < ActionName0 ? labels[i] : [NSString stringWithFormat:isActionName(i) ? @"Command %d, name" : @"Command %d, what it runs", (i - ActionName0) / 2 + 1];
         line.delegate = self;
         [line addTarget:self action:@selector(edited:) forControlEvents:UIControlEventEditingChanged];
-        line.returnKeyType = i == Address ? UIReturnKeyNext : i == Key ? UIReturnKeyGo : i == Find ? UIReturnKeySearch : UIReturnKeyDone;
+        BOOL leads = i == Address || i == PersonName || isActionName(i);
+        line.returnKeyType = leads ? UIReturnKeyNext : i == Key || i == FolderPath ? UIReturnKeyGo : i == Find || i == FindArchive ? UIReturnKeySearch : UIReturnKeyDone;
         if (i == Address) line.keyboardType = UIKeyboardTypeURL;
         if (i == Key) line.secureTextEntry = YES, line.textContentType = UITextContentTypePassword;
-        if (i == Address || i == Key || i == ChannelName || i == LabelText || i == LoginCode) {
+        // What a computer reads is typed as it is, and somebody's name is no word to correct.
+        BOOL plain = i == Address || i == Key || i == ChannelName || i == LabelText || i == LoginCode || i == FolderPath || i == Base || i == Setup || i == PersonHandle || isActionCommand(i);
+        if (plain) {
             line.autocapitalizationType = UITextAutocapitalizationTypeNone;
             line.autocorrectionType = UITextAutocorrectionTypeNo;
             line.spellCheckingType = UITextSpellCheckingTypeNo;
+            line.smartQuotesType = UITextSmartQuotesTypeNo;
+            line.smartDashesType = UITextSmartDashesTypeNo;
         }
-        if (i == Find) line.autocorrectionType = UITextAutocorrectionTypeNo;
+        if (i == FolderPath) {
+            // The end of a long path says where it is.
+            NSMutableDictionary *how = [line.defaultTextAttributes mutableCopy];
+            NSMutableParagraphStyle *cut = [how[NSParagraphStyleAttributeName] mutableCopy] ?: [NSMutableParagraphStyle new];
+            cut.lineBreakMode = NSLineBreakByTruncatingHead;
+            how[NSParagraphStyleAttributeName] = cut;
+            line.defaultTextAttributes = how;
+        }
+        if (i == PersonName) line.autocapitalizationType = UITextAutocapitalizationTypeWords;
+        if (i == Find || i == FindArchive || i == PersonName || i == ProjectMark) line.autocorrectionType = UITextAutocorrectionTypeNo;
         field = line;
     }
     field.tag = i;
@@ -523,6 +550,10 @@ static __unsafe_unretained Screen *drawing;
     CATransaction.disableActions = YES;
     [UIView performWithoutAnimation:^{ for (NSDictionary *f in wants[@"fields"]) [self place:f]; }];
     for (NSDictionary *f in wants[@"fields"]) shown[[f[@"field"] intValue]] = YES;
+    // Fields, glass and the keyboard are drawn by iOS and have to go along.
+    NSString *look = wants[@"look"];
+    UIUserInterfaceStyle style = [look isEqual:@"light"] ? UIUserInterfaceStyleLight : [look isEqual:@"dark"] ? UIUserInterfaceStyleDark : UIUserInterfaceStyleUnspecified;
+    if (self.window && self.window.overrideUserInterfaceStyle != style) self.window.overrideUserInterfaceStyle = style;
     int keys = [wants[@"keys"] intValue];
     if (keys >= 0 && keys < FieldCount && shown[keys]) [_fields[keys] becomeFirstResponder];
     for (int i = 0; i < FieldCount; i++) {

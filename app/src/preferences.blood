@@ -1,0 +1,693 @@
+/// Settings on the Mac: the list at the side, a page for each part of them, a page for every project, and
+/// what floats over those. [[SetState]] has what they show.
+namespace muster.app
+
+const SECTIONS: [(str, Section, str, Glyph); 10] = [
+    ("You", .General, "General", .Gear), ("You", .Look, "Appearance", .Look), ("You", .Alerts, "Notifications", .Bell), ("You", .Keys, "Shortcuts", .Keys), ("You", .Devices, "Devices", .Phone),
+    ("Work", .Projects, "Projects", .Folder), ("Work", .Archive, "Archive", .Archive),
+    ("Server", .Agents, "Agents", .Bolt), ("Server", .People, "People", .People), ("Server", .Server, "Server", .Server),
+]
+
+/// The column on these pages is narrower than one for reading: a name and its choice should be close.
+fn form_width(w: f32) -> f32 { if w - 64.0 > 660.0 { 660.0 } else { w - 64.0 } }
+
+fn settings_side(mut v: ui.View<Msg>, l: Look, s: State) {
+    v.col("side", ui.Box { w: pt(SIDE_W), h: .Fill, pad: ui.Insets { left: 10.0, right: 10.0, bottom: 10.0 } }) { mut v =>
+        v.spacer("top", pt(1.0), pt(TITLE_H))
+        v.row("back", ui.Box { h: pt(32.0), align: .Center, gap: 10.0, style: v.style(l.chosen(false, 8.0)) }) { mut v =>
+            v.on_click(.Set(.Leave))
+            icon(mut v, "g", .Left, 15.0, l.soft)
+            words(mut v, "t", "Back", ROW, MEDIUM, l.text)
+        }
+        v.scroll("rest", ui.Box { h: .Fill }) { mut v =>
+            v.col("in", ui.Box { pad: ui.Insets { top: 18.0, bottom: 12.0 }, gap: 18.0 }) { mut v =>
+                for name in ["You", "Work", "Server"] {
+                    v.col("g$name", ui.Box { gap: 1.0 }) { mut v =>
+                        heading(mut v, l, "head", name)
+                        for (part, section, label, glyph) in SECTIONS {
+                            if part != name { continue }
+                            let on: bool = if section == .Agents { s.page == .Agents } else { (s.page == .Settings && s.set.section == section) || (s.page == .Project && section == .Projects) }
+                            place(mut v, l, label, label, glyph, on, 0, if section == .Agents { .Go(.Agents) } else { .Set(.Show(section)) })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- the parts ----
+
+/// A few settings that belong together, on a card.
+fn group(mut v: ui.View<Msg>, l: Look, key: str, title: str, about: str, w: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: pt(w), gap: 9.0 }) { mut v =>
+        if title.len() > 0 {
+            v.col("head", ui.Box { gap: 3.0, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+                line(mut v, "t", title, ROW, SEMIBOLD, l.text, w - 4.0)
+                if about.len() > 0 { plain(mut v, l, "a", about, LABEL, 17.0, l.faint, w - 4.0) }
+            }
+        }
+        v.col("card", ui.Box { w: pt(w), style: v.style(ui.Style { bg: .Some(l.raised), border_w: 1.0, border: .Some(l.line), radius: 14.0, corners: .Squircle }) }) { mut v => body(mut v) }
+    }
+}
+
+/// One setting: its name and what it does, and at the end `tool`, which is `taken` wide.
+fn setting(mut v: ui.View<Msg>, l: Look, key: str, name: str, about: str, first: bool, w: f32, taken: f32, tool: |mut ui.View<Msg>| -> ()) {
+    let room: f32 = w - 32.0 - taken - (if taken > 0.0 { 16.0 } else { 0.0 })
+    v.col(key, ui.Box { w: pt(w) }) { mut v =>
+        if !first { v.row("rule", ui.Box { w: pt(w), pad: ui.Insets.xy(16.0, 0.0) }) { mut v => v.rect("r", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }) } }
+        v.row("in", ui.Box { w: pt(w), min_h: 54.0, align: .Center, pad: ui.Insets.xy(16.0, 11.0) }) { mut v =>
+            v.col("t", ui.Box { w: pt(room), gap: 3.0 }) { mut v =>
+                line(mut v, "t", name, ROW, MEDIUM, l.text, room)
+                if about.len() > 0 { plain(mut v, l, "a", about, LABEL, 17.0, l.faint, room) }
+            }
+            v.space()
+            tool(mut v)
+        }
+    }
+}
+
+/// One of a few choices on a track, all as wide.
+fn segments(mut v: ui.View<Msg>, l: Look, key: str, list: [Pick], w: f32) {
+    v.row(key, ui.Box { w: pt(w), h: pt(30.0), align: .Center, style: v.style(ui.Style { bg: .Some(l.tint(0.06)), corners: .Capsule, pad: ui.Insets.all(2.0) }) }) { mut v =>
+        for p in list { tab(mut v, l, p.key, p.name, p.on, p.msg.clone()) }
+    }
+}
+
+/// A box to type a setting in. Return does `enter`.
+fn entry_box(mut v: ui.View<Msg>, l: Look, s: State, key: str, slot: Slot, hint: str, w: f32, code: bool, enter: Msg) {
+    let blank_: bool = s.slot(slot).len() == 0
+    let style: ui.Style = field_style(l, ROW, 34.0, blank_)
+    if code && !blank_ { style.font = ui.Font.sized(LABEL, MONO); style.pad = ui.Insets.xy(12.0, 9.0) }
+    v.field(key, hint, s.slot(slot), ui.FieldSpec { w: pt(w), h: pt(34.0), style: v.style(style) }) { move t => .Fill(.Set(slot), move t) }
+    v.on_key(.Enter, ui.Mods {}, enter.clone())
+}
+
+fn settings_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32) {
+    let col: f32 = form_width(w)
+    let side: f32 = (w - col) / 2.0
+    let (title, about): (str, str) = match s.set.section {
+        .General | .Agents => ("General", "How conversations and threads behave for you, on every device."),
+        .Look => ("Appearance", "How Muster looks for you."),
+        .Alerts => ("Notifications", "What Muster tells you while you are somewhere else."),
+        .Projects => ("Projects", "What the work is about, and where it is done."),
+        .Devices => ("Devices", "Where you are signed in."),
+        .People => ("People", "Who works on this server."),
+        .Server => ("Server", s.address.clone()),
+        .Archive => ("Archive", "Threads that are out of the way. Any news brings one back."),
+        .Keys => ("Shortcuts", "Letters work whenever nothing is being written."),
+    }
+    let button: Option<(str, Msg)> = match s.set.section {
+        .Projects => .Some(("Add a project", .Set(.NewProject))),
+        .People => if s.set.known is .Some(k) && k.may { .Some(("Add someone", .Set(.NewPerson))) } else { .None },
+        .Devices => .Some(("Connect a phone", .Pair(.Open))),
+        _ => .None,
+    }
+    v.col("settings", ui.Box { w: pt(w), h: .Fill, style: panel }) { mut v =>
+        v.scroll("list-${s.set.section}", ui.Box { h: .Fill }) { mut v =>
+            v.col("in", ui.Box { w: pt(w), gap: 26.0, pad: ui.Insets { left: side, right: side, top: PAGE_TOP, bottom: 48.0 } }) { mut v =>
+                let taken: f32 = if button is .Some(b) { button_width(mut v, b.0, .Primary) + 12.0 } else { 0.0 }
+                page_head(mut v, l, title, about, col, taken) { mut v => if button is .Some(b) { push_button(mut v, l, "do", b.0, "", .Primary, b.1.clone()) } }
+                match s.set.section {
+                    .General | .Agents => general_part(mut v, l, s, col),
+                    .Look => look_part(mut v, l, s, col),
+                    .Alerts => alerts_part(mut v, l, s, col),
+                    .Projects => projects_part(mut v, l, s, col),
+                    .Archive => archive_part(mut v, l, s, col),
+                    .Keys => keys_part(mut v, l, col),
+                    .Devices | .People | .Server => {
+                        if s.set.old { blank(mut v, l, "old", .Server, "Not from here yet", "Your server is older than this app. Update it, and this page fills in.", col); return }
+                        let .Some(k) = s.set.known else { waiting_for(mut v, l, col); return }
+                        match s.set.section { .Devices => devices_part(mut v, l, s, k, col), .People => people_part(mut v, l, s, k, col), _ => server_part(mut v, l, s, k, col) }
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// These preferences with one thing about them changed.
+fn prefer(p: muster.wire.Prefs) -> Msg { .Set(.Prefs(p.clone())) }
+
+fn general_part(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let p: muster.wire.Prefs = s.desk.prefs
+    group(mut v, l, "talk", "Conversation", "", w) { mut v =>
+        setting(mut v, l, "send", "Send with", "The other one starts a new line.", true, w, 220.0) { mut v =>
+            segments(mut v, l, "s", [Pick { key: "r", name: "Return", on: p.send != "command", msg: prefer(muster.wire.Prefs { send: "", ..p.clone() }) }, Pick { key: "c", name: "⌘ Return", on: p.send == "command", msg: prefer(muster.wire.Prefs { send: "command", ..p.clone() }) }], 220.0)
+        }
+        setting(mut v, l, "open", "Show all of the work", "Keeps what an agent did open once it is done, instead of behind one line.", false, w, 38.0) { mut v =>
+            toggle(mut v, l, "switch", p.unfolded, "Show all of the work", prefer(muster.wire.Prefs { unfolded: !p.unfolded, ..p.clone() }))
+        }
+        setting(mut v, l, "wide", "Wide conversations", "Uses more of a large window for tables, code and long answers.", false, w, 38.0) { mut v =>
+            toggle(mut v, l, "switch", p.wide, "Wide conversations", prefer(muster.wire.Prefs { wide: !p.wide, ..p.clone() }))
+        }
+    }
+    group(mut v, l, "threads", "Threads", "", w) { mut v =>
+        setting(mut v, l, "by", "List them by", "By what they need puts questions first. By project keeps each project’s threads together.", true, w, 220.0) { mut v =>
+            segments(mut v, l, "s", [Pick { key: "n", name: "What they need", on: !p.by_project, msg: prefer(muster.wire.Prefs { by_project: false, ..p.clone() }) }, Pick { key: "p", name: "Project", on: p.by_project, msg: prefer(muster.wire.Prefs { by_project: true, ..p.clone() }) }], 220.0)
+        }
+        setting(mut v, l, "quiet", "Archive quiet threads", "Once nothing has happened for this long. Pinned and unread ones stay.", false, w, 268.0) { mut v =>
+            let list: Vec<Pick> = [Pick { key: "d$days", name: name.clone(), on: p.quiet_days == days, msg: prefer(muster.wire.Prefs { quiet_days: days, ..p.clone() }) } for (name, days) in QUIET]
+            segments(mut v, l, "s", list, 268.0)
+        }
+    }
+}
+
+const QUIET: [(str, i64); 4] = [("7 days", 7), ("14 days", 14), ("30 days", 30), ("Never", 0)]
+
+fn look_part(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let p: muster.wire.Prefs = s.desk.prefs
+    v.row("looks", ui.Box { w: pt(w), gap: 12.0 }) { mut v =>
+        let each: f32 = std.f32.floor((w - 24.0) / 3.0)
+        for (key, name) in [("", "Same as the Mac"), ("light", "Light"), ("dark", "Dark")] {
+            let on: bool = p.look == key
+            v.col("l$key", ui.Box { w: pt(each), gap: 9.0, align: .Center }) { mut v =>
+                v.on_click(prefer(muster.wire.Prefs { look: key.clone(), ..p.clone() }))
+                let frame: ui.Style = ui.Style { radius: 14.0, corners: .Squircle, border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { l.accent } else { l.rim }), clip_children: true }
+                v.row("window", ui.Box { w: pt(each), h: pt(112.0), style: v.style(frame) }) { mut v =>
+                    if key.len() > 0 { sample(mut v, key == "dark", each) } else { sample(mut v, false, each / 2.0); sample(mut v, true, each / 2.0) }
+                }
+                words(mut v, "t", name, ROW, if on { MEDIUM } else { REGULAR }, if on { l.text } else { l.soft })
+            }
+            v.describe(if on { ui.SELECTED } else { 0 }, name)
+        }
+    }
+    group(mut v, l, "text", "", "", w) { mut v =>
+        setting(mut v, l, "size", "Size", "Makes text and everything around it larger or smaller, on the Mac only.", true, w, 178.0) { mut v =>
+            v.row("s", ui.Box { w: pt(178.0), align: .Center, justify: .End, gap: 6.0 }) { mut v =>
+                if p.text != 0 { push_button(mut v, l, "usual", "Reset", "", .Quiet, .Set(.Text(0))) }
+                step_button(mut v, l, "less", "Smaller", "−", p.text > -2, .Set(.Text(-1)))
+                v.row("now", ui.Box { w: pt(42.0), justify: .Center }) { mut v => words(mut v, "t", "${100 + p.text * 8}%", ROW, MEDIUM, l.text) }
+                step_button(mut v, l, "more", "Larger", "+", p.text < 4, .Set(.Text(1)))
+            }
+        }
+    }
+}
+
+/// A round button for one step more or less.
+fn step_button(mut v: ui.View<Msg>, l: Look, key: str, name: str, sign: str, can: bool, move msg: Msg) {
+    v.row(key, ui.Box { w: pt(28.0), h: pt(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(l.tint(0.07)), hover_bg: .Some(l.tint(if can { 0.12 } else { 0.07 })) }) }) { mut v =>
+        if can { v.on_click(move msg) }
+        words(mut v, "t", sign, READ, MEDIUM, if can { l.text } else { l.faint })
+    }
+    v.describe(if can { 0 } else { ui.DISABLED }, name)
+}
+
+/// A window of the app, very small, as it looks light or dark.
+fn sample(mut v: ui.View<Msg>, dark: bool, w: f32) {
+    let l: Look = Look.of(dark, false)
+    v.row(if dark { "dark" } else { "light" }, ui.Box { w: pt(w), h: .Fill, style: v.style(ui.Style { bg: .Some(l.ground.0), pad: ui.Insets { left: 9.0, top: 12.0 } }) }) { mut v =>
+        v.col("side", ui.Box { w: pt(30.0), gap: 7.0 }) { mut v => for i in 0..4 { v.rect("r$i", ui.Box { w: pt(if i % 2 == 0 { 21.0 } else { 16.0 }), h: pt(4.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(l.faint.with_alpha(if dark { 0.12 } else { 0.35 })) }) }) } }
+        v.col("page", ui.Box { w: pt(w - 39.0), h: .Fill, gap: 8.0, style: v.style(ui.Style { bg: .Some(l.pane), radii: .Some(ui.CornerRadii { tl: 8.0, tr: 0.0, br: 0.0, bl: 0.0 }), pad: ui.Insets { left: 11.0, top: 12.0 } }) }) { mut v => for i in 0..4 { v.rect("r$i", ui.Box { w: pt(if i == 0 { 26.0 } else if i == 3 { 18.0 } else { (w - 39.0) * 0.62 }), h: pt(if i == 0 { 6.0 } else { 4.0 }), style: v.style(ui.Style { corners: .Capsule, bg: .Some(if i == 0 { l.text.with_alpha(if dark { 0.6 } else { 0.8 }) } else if i == 3 { l.accent } else { l.faint.with_alpha(if dark { 0.12 } else { 0.35 }) }) }) }) } }
+    }
+}
+
+const TELLING: [(str, str, str); 3] = [
+    ("", "Everything that needs you", "Questions, trouble, and work that is done."),
+    ("asks", "Only questions and trouble", "When an agent cannot go on without you, or stopped."),
+    ("off", "Nothing", "The number on the icon still counts what waits."),
+]
+
+fn alerts_part(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let p: muster.wire.Prefs = s.desk.prefs
+    group(mut v, l, "news", "", "", w) { mut v =>
+        for i in 0..TELLING.len() {
+            let on: bool = p.news == TELLING[i].0
+            setting(mut v, l, "n$i", TELLING[i].1, TELLING[i].2, i == 0, w, 20.0) { mut v => radio(mut v, l, "r", on) }
+            v.on_click(prefer(muster.wire.Prefs { news: TELLING[i].0.clone(), ..p.clone() }))
+            v.describe(if on { ui.SELECTED } else { 0 }, TELLING[i].1)
+        }
+    }
+    plain(mut v, l, "why", "This counts on all your devices. Snoozed threads stay quiet until they are back. Whether macOS shows notifications at all is set in System Settings.", LABEL, 17.0, l.faint, w)
+}
+
+/// The mark of the one that is chosen, in a list to choose from.
+fn radio(mut v: ui.View<Msg>, l: Look, key: str, on: bool) {
+    v.row(key, ui.Box { w: pt(18.0), h: pt(18.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, border_w: if on { 0.0 } else { 1.5 }, border: .Some(l.faint), bg: if on { .Some(l.accent) } else { .None } }) }) { mut v =>
+        if on { v.rect("d", ui.Box { w: pt(6.0), h: pt(6.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(l.on_accent) }) }) }
+    }
+}
+
+fn projects_part(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let open: Vec<muster.wire.Project> = s.projects()
+    if open.len() == 0 { blank(mut v, l, "none", .Folder, "No projects yet", "A project keeps the threads about one thing together. Give it a folder with code, and each thread works in a copy of its own.", w) }
+    else {
+        group(mut v, l, "open", "", "", w) { mut v => for i in 0..open.len() { project_line(mut v, l, s, open[i], i == 0, w) } }
+    }
+    let shut: Vec<muster.wire.Project> = [p.clone() for p in s.desk.projects if p.archived]
+    if shut.len() == 0 { return }
+    group(mut v, l, "shut", "Archived", "", w) { mut v =>
+        for i in 0..shut.len() {
+            let taken: f32 = button_width(mut v, "Restore", .Plain)
+            setting(mut v, l, "p${shut[i].id}", shut[i].name, "", i == 0, w, taken) { mut v => push_button(mut v, l, "back", "Restore", "", .Plain, .Set(.MarkProject(shut[i].id, "restore"))) }
+        }
+    }
+}
+
+fn project_line(mut v: ui.View<Msg>, l: Look, s: State, p: muster.wire.Project, first: bool, w: f32) {
+    let n: u64 = [c.id for c in s.desk.cards if c.project == p.id && !c.archived].len()
+    let at: str = if p.folder.len() > 0 { p.folder.clone() } else if p.code { "Has code" } else { "No code" }
+    v.col("p${p.id}", ui.Box { w: pt(w) }) { mut v =>
+        if !first { v.row("rule", ui.Box { w: pt(w), pad: ui.Insets { left: 60.0, right: 16.0 } }) { mut v => v.rect("r", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }) } }
+        v.row("in", ui.Box { w: pt(w), h: pt(60.0), align: .Center, gap: 14.0, style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0), radius: 14.0, corners: .Squircle, hover_bg: .Some(l.tint(0.03)) }) }) { mut v =>
+            v.on_click(.Set(.OpenProject(p.id)))
+            badge(mut v, l, "badge", p, 30.0)
+            v.col("t", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                line(mut v, "t", p.name, ROW, MEDIUM, l.text, w - 190.0)
+                line(mut v, "a", at, LABEL, REGULAR, l.faint, w - 190.0)
+            }
+            v.space()
+            words(mut v, "n", threads_of(n.to_i64()), LABEL, REGULAR, l.faint)
+            icon(mut v, "go", .Chevron, 13.0, l.faint)
+        }
+        v.describe(0, p.name)
+    }
+}
+
+fn archive_part(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let all: Vec<muster.wire.Card> = s.archive()
+    if all.len() == 0 && s.set.find_archive.trim().len() == 0 { blank(mut v, l, "none", .Archive, "Nothing is archived", "Threads come here when you archive them, or by themselves once they have been quiet for a while.", w); return }
+    entry_box(mut v, l, s, "find", .FindArchive, "Find a thread", w, false, .Again)
+    if all.len() == 0 { plain(mut v, l, "no", "No archived thread has that in its name.", ROW, 19.0, l.faint, w); return }
+    group(mut v, l, "all", "", "", w) { mut v =>
+        let button: f32 = button_width(mut v, "Restore", .Quiet)
+        for i in 0..std.num.min(all.len(), 200) {
+            let c: muster.wire.Card = all[i]
+            v.col("t${c.id}", ui.Box { w: pt(w) }) { mut v =>
+                if i > 0 { v.row("rule", ui.Box { w: pt(w), pad: ui.Insets.xy(16.0, 0.0) }) { mut v => v.rect("r", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }) } }
+                v.row("in", ui.Box { w: pt(w), h: pt(52.0), align: .Center, gap: 12.0, style: v.style(ui.Style { pad: ui.Insets { left: 16.0, right: 10.0 }, radius: 14.0, corners: .Squircle, hover_bg: .Some(l.tint(0.03)) }) }) { mut v =>
+                    v.on_click(.Open(c.id))
+                    chip(mut v, l, "chip", s.hue(c.project), 9.0)
+                    v.col("t", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                        line(mut v, "t", c.title, ROW, MEDIUM, l.text, w - 72.0 - button)
+                        v.row("sub", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v => let _ = facts(mut v, [Fact { key: "p", text: project_name(s, c.project), face: REGULAR, color: l.faint }, Fact { key: "at", text: ago(s.now_ms, c.updated_ms), face: REGULAR, color: l.faint, whole: true }], 8.0, w - 72.0 - button) }
+                    }
+                    v.space()
+                    push_button(mut v, l, "back", "Restore", "", .Quiet, .Mark(c.id, "restore"))
+                }
+            }
+        }
+    }
+}
+
+const SHORTCUTS: [(str, str, str); 17] = [
+    ("Anywhere", "⌘N", "New thread"), ("Anywhere", "⌘F", "Search"), ("Anywhere", "⌘1 to ⌘5", "Inbox, Search, Schedules, Board, Tasks"), ("Anywhere", "⌘,", "Settings"),
+    ("Anywhere", "⌘+  ⌘−  ⌘0", "Larger, smaller, usual size"), ("Anywhere", "Esc", "Leaves what is open, then the page"),
+    ("In the inbox and in threads", "J  K", "Next, previous"), ("In the inbox and in threads", "1 to 6", "Take a next step"), ("In the inbox and in threads", "R", "Reply"),
+    ("In the inbox and in threads", "Return", "Open the thread"), ("In the inbox and in threads", "E", "Done"), ("In the inbox and in threads", "U", "Mark as unread"),
+    ("In the inbox and in threads", "P", "Pin"), ("In the inbox and in threads", "H", "Snooze"), ("In the inbox and in threads", "A", "Archive"), ("In the inbox and in threads", "T", "Rename the open thread"),
+    ("While writing", "⇧ Return", "New line"),
+]
+
+fn keys_part(mut v: ui.View<Msg>, l: Look, w: f32) {
+    for title in ["Anywhere", "In the inbox and in threads", "While writing"] {
+        let list: Vec<(str, str)> = [(keys.clone(), does.clone()) for (part, keys, does) in SHORTCUTS if part == title]
+        group(mut v, l, "k$title", title, "", w) { mut v =>
+            for i in 0..list.len() {
+                v.col("s$i", ui.Box { w: pt(w) }) { mut v =>
+                    if i > 0 { v.row("rule", ui.Box { w: pt(w), pad: ui.Insets.xy(16.0, 0.0) }) { mut v => v.rect("r", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }) } }
+                    v.row("in", ui.Box { w: pt(w), h: pt(38.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                        words(mut v, "t", list[i].1, ROW, REGULAR, l.text)
+                        v.space()
+                        words(mut v, "k", list[i].0, LABEL, MEDIUM, l.soft)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// When somebody signed in, from what [[ago]] says.
+fn signed_in(when: str) -> str { if when == "now" { "Signed in just now" } else { "Signed in $when ago" } }
+
+fn devices_part(mut v: ui.View<Msg>, l: Look, s: State, k: muster.wire.Setup, w: f32) {
+    group(mut v, l, "all", "", "", w) { mut v =>
+        for i in 0..k.devices.len() {
+            let d: muster.wire.SignedIn = k.devices[i]
+            let name: str = if d.name.len() > 0 { d.name.clone() } else { "A device" }
+            let since: str = if d.since_ms > 0 { signed_in(ago(s.now_ms, d.since_ms)) } else { "Signed in a while ago" }
+            let about: str = if d.push { "$since, gets notifications" } else { since }
+            let word: str = "Sign out"
+            let taken: f32 = button_width(mut v, word, .Quiet)
+            setting(mut v, l, "d${d.id}", if d.here { "$name, this one" } else { name }, about, i == 0, w, taken) { mut v => push_button(mut v, l, "out", word, "", .Quiet, if d.here { .SignOut } else { .Set(.Doubt(.DropDevice { id: d.id })) }) }
+        }
+    }
+    if k.devices.len() > 1 { v.row("rest", ui.Box { w: pt(w) }) { mut v => push_button(mut v, l, "all", "Sign out everywhere else", "", .Plain, .Set(.Doubt(.DropDevice { id: 0 }))) } }
+}
+
+fn people_part(mut v: ui.View<Msg>, l: Look, s: State, k: muster.wire.Setup, w: f32) {
+    group(mut v, l, "all", "", "", w) { mut v =>
+        for i in 0..k.people.len() {
+            let p: muster.wire.Teammate = k.people[i]
+            let mine: bool = p.id == s.desk.me.id
+            let can: bool = k.may || mine
+            let taken: f32 = if can { button_width(mut v, "New access key", .Quiet) } else { 0.0 }
+            v.col("p${p.id}", ui.Box { w: pt(w) }) { mut v =>
+                if i > 0 { v.row("rule", ui.Box { w: pt(w), pad: ui.Insets { left: 58.0, right: 16.0 } }) { mut v => v.rect("r", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }) } }
+                v.row("in", ui.Box { w: pt(w), h: pt(58.0), align: .Center, gap: 12.0, pad: ui.Insets { left: 16.0, right: 10.0 } }) { mut v =>
+                    face(mut v, l, "face", p.name, 30.0)
+                    v.col("t", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                        line(mut v, "t", if mine { "${p.name}, you" } else { p.name }, ROW, MEDIUM, l.text, w - 80.0 - taken)
+                        line(mut v, "h", if p.keeper { "@${p.handle}, set this server up" } else { "@${p.handle}" }, LABEL, REGULAR, l.faint, w - 80.0 - taken)
+                    }
+                    v.space()
+                    if can { push_button(mut v, l, "key", "New access key", "", .Quiet, .Set(.Doubt(.NewKey { person: p.id, name: p.name.clone() }))) }
+                }
+            }
+        }
+    }
+    if !k.may { only_keeper(mut v, l, s, "add people or give them new keys", w) }
+}
+
+/// Who may, for somebody who may not.
+fn only_keeper(mut v: ui.View<Msg>, l: Look, s: State, what: str, w: f32) { plain(mut v, l, "keeper", "Only ${s.keeper_name()} can $what.", LABEL, 17.0, l.faint, w) }
+
+fn server_part(mut v: ui.View<Msg>, l: Look, s: State, k: muster.wire.Setup, w: f32) {
+    let ask: muster.wire.ServerLook = k.server
+    if k.may {
+        group(mut v, l, "set", "", "", w) { mut v =>
+            setting(mut v, l, "name", "Name", "What to call it in the apps.", true, w, 260.0) { mut v => entry_box(mut v, l, s, "f", .ServerName, "Muster", 260.0, false, .Set(.Save)) }
+            setting(mut v, l, "access", "Usual permission", "Where nobody chose anything else for a project or a thread.", false, w, 330.0) { mut v =>
+                let list: Vec<Pick> = []
+                for (grant, _) in GRANTS {
+                    list.push(Pick { key: grant.clone(), name: muster.wire.access_name(grant), on: ask.access == grant, msg: .Set(.Server(muster.wire.ServerLook { name: ask.name.clone(), access: grant.clone() })) })
+                    if grant == k.limit { break }
+                }
+                segments(mut v, l, "s", list, 330.0)
+            }
+        }
+    }
+    group(mut v, l, "facts", if k.may { "Set where it is started" } else { "" }, if k.may { "These are part of the command that starts the server, so an app cannot loosen them." } else { "" }, w) { mut v =>
+        if !k.may { told(mut v, l, "access", "Usual permission", muster.wire.access_name(ask.access), true, w) }
+        told(mut v, l, "limit", "Highest permission", muster.wire.access_name(k.limit), k.may, w)
+        told(mut v, l, "terminals", "Terminals", if k.terminals == "off" { "Nobody" } else if k.terminals == "everyone" { "Everyone" } else { "Only ${s.keeper_name()}" }, false, w)
+        told(mut v, l, "sandbox", "Sandbox around agents", if k.sandbox { "On" } else { "Off" }, false, w)
+        told(mut v, l, "push", "Notifications on iPhone", if k.push { "On" } else { "Off" }, false, w)
+        told(mut v, l, "open", "Answers other computers", if k.open { "Yes" } else { "No, only this one" }, false, w)
+    }
+    if !k.may { only_keeper(mut v, l, s, "change these", w) }
+}
+
+/// A setting that is only shown.
+fn told(mut v: ui.View<Msg>, l: Look, key: str, name: str, value: str, first: bool, w: f32) {
+    let taken: f32 = std.num.min(wide(mut v, value, ROW, REGULAR), w * 0.5)
+    setting(mut v, l, key, name, "", first, w, taken) { mut v => line(mut v, "v", value, ROW, REGULAR, l.soft, taken) }
+}
+
+// ---- a project ----
+
+fn project_page(mut v: ui.View<Msg>, l: Look, s: State, panel: ui.StyleId, w: f32) {
+    let col: f32 = form_width(w)
+    let side: f32 = (w - col) / 2.0
+    v.col("project", ui.Box { w: pt(w), h: .Fill, style: panel }) { mut v =>
+        let .Some(p) = s.project_of(s.set.project) else { waiting_for(mut v, l, w); return }
+        // What it is about to look like, while that is being changed.
+        let now: muster.wire.Project = p.clone()
+        now.color = s.set.look.color
+        now.mark = s.set.look.mark.clone()
+        v.scroll("list${p.id}", ui.Box { h: .Fill }) { mut v =>
+            v.col("in", ui.Box { w: pt(w), gap: 26.0, pad: ui.Insets { left: side, right: side, top: PAGE_TOP, bottom: 48.0 } }) { mut v =>
+                let unsaved: bool = s.unsaved()
+                let taken: f32 = if unsaved { button_width(mut v, "Undo", .Quiet) + button_width(mut v, "Save", .Primary) + 16.0 } else { button_width(mut v, "New thread", .Plain) + 12.0 }
+                v.row("head", ui.Box { w: pt(col), h: pt(44.0), align: .Center, gap: 14.0 }) { mut v =>
+                    badge(mut v, l, "badge", now, 40.0)
+                    v.col("t", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                        line(mut v, "t", if s.set.look.name.trim().len() > 0 { s.set.look.name } else { p.name }, TITLE, SEMIBOLD, l.text, col - 60.0 - taken)
+                        let n: u64 = [c.id for c in s.desk.cards if c.project == p.id && !c.archived].len()
+                        words(mut v, "n", if p.archived { "Archived" } else { threads_of(n.to_i64()) }, LABEL, REGULAR, l.faint)
+                    }
+                    v.space()
+                    if unsaved {
+                        push_button(mut v, l, "undo", "Undo", "", .Quiet, .Set(.Undo))
+                        push_button(mut v, l, "save", "Save", "", .Primary, .Set(.Save))
+                    } else if !p.archived { push_button(mut v, l, "new", "New thread", "", .Plain, .Set(.StartIn(p.id))) }
+                }
+                project_look(mut v, l, s, col)
+                project_start(mut v, l, s, col)
+                if s.is_keeper() { project_code(mut v, l, s, col); project_actions(mut v, l, s, col) }
+                else { v.col("closed", ui.Box { gap: 6.0 }) { mut v => plain(mut v, l, "t", "${if p.code { "Its threads work in copies of a code folder on the server." } else { "It has no code folder yet, so its threads start empty." }} Only ${s.keeper_name()} can change where it works and what runs there.", LABEL, 17.0, l.faint, col) } }
+                group(mut v, l, "end", "", "", col) { mut v =>
+                    let word: str = if p.archived { "Restore" } else { "Archive" }
+                    let msg: Msg = if p.archived { .Set(.MarkProject(p.id, "restore")) } else { .Set(.Doubt(.MarkProject { project: p.id, mark: "archive" })) }
+                    setting(mut v, l, "a", if p.archived { "Bring this project back" } else { "Archive this project" }, "Its threads leave the lists and its schedules stop. Nothing is deleted.", true, col, button_width(mut v, word, .Plain)) { mut v => push_button(mut v, l, "b", word, "", .Plain, msg.clone()) }
+                }
+            }
+        }
+    }
+}
+
+fn project_look(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let look: muster.wire.ProjectLook = s.set.look
+    group(mut v, l, "look", "", "", w) { mut v =>
+        setting(mut v, l, "name", "Name", "", true, w, 300.0) { mut v => entry_box(mut v, l, s, "f", .Name, "Name", 300.0, false, .Set(.Save)) }
+        setting(mut v, l, "color", "Colour", "", false, w, 300.0) { mut v =>
+            v.row("all", ui.Box { w: pt(300.0), align: .Center, justify: .End, gap: 7.0 }) { mut v =>
+                for n in 1i64..HUES + 1 {
+                    let on: bool = look.color == n
+                    v.row("c$n", ui.Box { w: pt(28.0), h: pt(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, border_w: 2.0, border: .Some(if on { hue(-n, l.dark) } else { ui.Color.clear() }) }) }) { mut v =>
+                        // Pressing the chosen one leaves it to the app again.
+                        v.on_click(.Set(.Look(muster.wire.ProjectLook { color: if on { 0 } else { n }, ..look.clone() })))
+                        v.rect("d", ui.Box { w: pt(18.0), h: pt(18.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(hue(-n, l.dark)) }) })
+                    }
+                    v.describe(if on { ui.SELECTED } else { 0 }, "Colour $n")
+                }
+            }
+        }
+        setting(mut v, l, "mark", "Mark", "An emoji or up to two letters.", false, w, 72.0) { mut v => entry_box(mut v, l, s, "f", .Mark, "None", 72.0, false, .Set(.Save)) }
+    }
+}
+
+/// A button that shows what is chosen and opens the list to choose from.
+fn chosen_button(mut v: ui.View<Msg>, l: Look, key: str, name: str, text: str, most: f32, move msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: pt(30.0), align: .Center, gap: 7.0, style: v.style(ui.Style { corners: .Capsule, pad: ui.Insets { left: 13.0, right: 10.0 }, bg: .Some(l.tint(0.07)), hover_bg: .Some(l.tint(0.11)) }) }) { mut v =>
+        v.on_click(move msg)
+        let _ = facts(mut v, [Fact { key: "t", text: text.clone(), face: MEDIUM, color: l.text, size: ROW }], 0.0, most - 42.0)
+        icon(mut v, "g", .Down, 12.0, l.faint)
+    }
+    v.describe(0, name)
+}
+
+fn project_start(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let run: muster.wire.Run = s.set.look.run
+    let look: muster.wire.ProjectLook = s.set.look
+    group(mut v, l, "start", "New threads start with", "", w) { mut v =>
+        setting(mut v, l, "model", "Model", "", true, w, 320.0) { mut v =>
+            v.row("r", ui.Box { w: pt(320.0), align: .Center, justify: .End, gap: 4.0 }) { mut v =>
+                if run.model.len() > 0 { push_button(mut v, l, "no", "Reset", "", .Quiet, .Set(.Look(muster.wire.ProjectLook { run: muster.wire.Run { access: run.access.clone() }, ..look.clone() }))) }
+                let text: str = if run.model.len() == 0 { "What each person used last" } else if run.effort.len() > 0 { "${s.model_name(run, "")}, ${muster.wire.effort_name(run.effort)}" } else { s.model_name(run, "") }
+                chosen_button(mut v, l, "b", "Model", text, 240.0, .Choosing(.Model))
+            }
+        }
+        setting(mut v, l, "access", "Permission", "", false, w, 320.0) { mut v =>
+            v.row("r", ui.Box { w: pt(320.0), align: .Center, justify: .End, gap: 4.0 }) { mut v =>
+                if run.access.len() > 0 { push_button(mut v, l, "no", "Reset", "", .Quiet, .Set(.Look(muster.wire.ProjectLook { run: muster.wire.Run { access: "", ..run.clone() }, ..look.clone() }))) }
+                chosen_button(mut v, l, "b", "Permission", if run.access.len() > 0 { muster.wire.access_name(run.access) } else { "Server’s usual, ${lower_first(muster.wire.access_name(s.desk.usual.access))}" }, 240.0, .Choosing(.Access))
+            }
+        }
+    }
+}
+
+fn lower_first(text: str) -> str { let end: u64 = text.floor_char_boundary(1); if end == 0 { text.clone() } else { "${std.text.ascii_lower_str(text[0..end].clone())}${text[end..].clone()}" } }
+
+fn project_code(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let code: muster.wire.ProjectCode = s.set.code
+    group(mut v, l, "code", "Code", "Every thread works in a copy of its own, on a branch of its own, so that they never get in each other’s way.", w) { mut v =>
+        let pick: str = if code.folder.len() > 0 { "Change" } else { "Choose a folder" }
+        let taken: f32 = button_width(mut v, pick, .Plain) + (if code.folder.len() > 0 { button_width(mut v, "Remove", .Quiet) + 4.0 } else { 0.0 })
+        setting(mut v, l, "folder", "Folder", if code.folder.len() > 0 { code.folder } else { "None, so threads start in an empty one." }, true, w, taken) { mut v =>
+            v.row("r", ui.Box { w: pt(taken), align: .Center, justify: .End, gap: 4.0 }) { mut v =>
+                if code.folder.len() > 0 { push_button(mut v, l, "no", "Remove", "", .Quiet, .Set(.NoFolder)) }
+                push_button(mut v, l, "pick", pick, "", .Plain, .Set(.Browse(code.folder.clone())))
+            }
+        }
+        if code.folder.len() == 0 { return }
+        setting(mut v, l, "base", "Start from", "A branch. Empty is the one that is checked out.", false, w, 260.0) { mut v => entry_box(mut v, l, s, "f", .Base, "Checked out", 260.0, true, .Set(.Save)) }
+        if s.set.places is .Some(at) && at.path == code.folder && at.branches.len() > 1 {
+            v.row("near", ui.Box { w: pt(w), pad: ui.Insets { left: 6.0, right: 12.0, bottom: 10.0 } }) { mut v =>
+                let list: Vec<Pick> = [Pick { key: "b$b", name: b.clone(), on: code.base == b, msg: .Set(.Code(muster.wire.ProjectCode { base: b.clone(), ..code.clone() })) } for b in at.branches[0..std.num.min(at.branches.len(), 6)]]
+                choices(mut v, l, "all", "", list, w - 18.0)
+            }
+        }
+        setting(mut v, l, "fresh", "Get the newest first", "Fetches that branch from origin before each new thread.", false, w, 38.0) { mut v =>
+            toggle(mut v, l, "switch", code.fresh, "Get the newest first", .Set(.Code(muster.wire.ProjectCode { fresh: !code.fresh, ..code.clone() })))
+        }
+        setting(mut v, l, "setup", "Setup command", "Runs once in every new copy, before the agent begins.", false, w, 300.0) { mut v => entry_box(mut v, l, s, "f", .Setup, "Such as npm install", 300.0, true, .Set(.Save)) }
+    }
+}
+
+fn project_actions(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    let acts: Vec<muster.wire.Action> = s.set.code.actions
+    group(mut v, l, "acts", "Commands", "One press runs them in a terminal of the thread that is open.", w) { mut v =>
+        for i in 0..acts.len() {
+            let n: i64 = i.to_i64()
+            v.row("a$i", ui.Box { w: pt(w), h: pt(50.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 12.0, right: 10.0 } }) { mut v =>
+                entry_box(mut v, l, s, "n", .ActionName(n), "Name", 170.0, false, .Set(.Save))
+                entry_box(mut v, l, s, "c", .ActionCommand(n), "Command", w - 238.0, true, .Set(.Save))
+                icon_button(mut v, l, "x", "Remove", .Close, false, .Set(.DropAction(n)))
+            }
+        }
+        v.row("add", ui.Box { w: pt(w), h: pt(46.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => push_button(mut v, l, "b", "Add a command", "", .Quiet, .Set(.AddAction)) }
+    }
+}
+
+// ---- what floats over the page ----
+
+/// The first box to type in on what floats over the page.
+pub fn panel_field(p: Panel) -> Option<ui.Id> {
+    let card: ui.Id = ui.key("window").child("over").child("card")
+    match p { .NewProject => .Some(card.child("name")), .NewPerson => .Some(card.child("name")), .Rename => .Some(card.child("title")), _ => .None }
+}
+
+fn panel_sheet(mut v: ui.View<Msg>, l: Look, s: State) {
+    if s.set.panel == .More { more_menu(mut v, l, s); return }
+    let w: f32 = if s.set.panel == .Folder { 560.0 } else { 440.0 }
+    let whole: f32 = match s.set.panel { .Folder => 520.0, .NewProject | .NewPerson => 290.0, _ => 210.0 }
+    let veil: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, if l.dark { 0.4 } else { 0.12 })), fade_enter: true })
+    v.col("over", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: SIDE_W, top: std.f32.floor(std.num.max(v.vp().h - whole, 40.0) * 0.40) }, style: veil }) { mut v =>
+        v.on_click(.Set(.Close))
+        v.key(.Escape, ui.Mods {}, .Escape)
+        let card: ui.StyleId = v.style(ui.Style { pad: ui.Insets.all(22.0), blocks_input: true, bg: .Some(l.dense()), ..l.sheet(20.0) })
+        v.col("card", ui.Box { w: pt(w), gap: 14.0, style: card }) { mut v =>
+            v.on_click(.Again)
+            let in_: f32 = w - 44.0
+            match s.set.panel {
+                .NewProject => new_project(mut v, l, s, in_),
+                .Folder => folder_list(mut v, l, s, in_),
+                .NewPerson => new_person(mut v, l, s, in_),
+                .Key => key_words(mut v, l, s, in_),
+                .Doubt => {
+                    let (title, about, yes): (str, str, str) = s.doubt_words()
+                    sheet_head(mut v, l, title, about, in_)
+                    sheet_foot(mut v, l, "Cancel", yes, true, .Set(.Sure), in_)
+                },
+                .Rename => {
+                    sheet_head(mut v, l, "Rename this thread", "", in_)
+                    entry_box(mut v, l, s, "title", .Title, "Title", in_, false, .Set(.Renamed))
+                    sheet_foot(mut v, l, "Cancel", "Rename", s.set.title.trim().len() > 0, .Set(.Renamed), in_)
+                },
+                .None | .More => {},
+            }
+        }
+    }
+}
+
+fn sheet_head(mut v: ui.View<Msg>, l: Look, title: str, about: str, w: f32) {
+    v.col("head", ui.Box { w: pt(w), gap: 6.0 }) { mut v =>
+        plain_bold(mut v, "t", title, l.text, w)
+        if about.len() > 0 { plain(mut v, l, "a", about, ROW, 19.0, l.soft, w) }
+    }
+}
+
+/// A title that goes on in a second line when it has to.
+fn plain_bold(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, w: f32) {
+    let lines: Vec<Span> = break_lines(mut v, text, ui.Font.sized(TITLE, SEMIBOLD), w)
+    v.col(key, ui.Box { w: pt(w) }) { mut v => for i in 0..lines.len() { v.row_ix(i, ui.Box { h: pt(23.0), align: .Center }) { mut v => line(mut v, "t", text[lines[i].from..lines[i].to].trim(), TITLE, SEMIBOLD, color, w) } } }
+}
+
+fn sheet_foot(mut v: ui.View<Msg>, l: Look, no: str, yes: str, ready: bool, move msg: Msg, w: f32) {
+    v.row("foot", ui.Box { w: pt(w), justify: .End, gap: 6.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+        if no.len() > 0 { push_button(mut v, l, "no", no, "", .Quiet, .Set(.Close)) }
+        push_button(mut v, l, "yes", yes, "", if ready { .Primary } else { .Plain }, if ready { move msg } else { .Again })
+        if !ready { v.describe(ui.DISABLED, yes) }
+    }
+}
+
+fn new_project(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    sheet_head(mut v, l, "Add a project", "It keeps the threads about one thing together.", w)
+    entry_box(mut v, l, s, "name", .NewName, "Name", w, false, .Set(.MakeProject))
+    if s.is_keeper() {
+        let chosen: bool = s.set.new_folder.len() > 0
+        v.row("folder", ui.Box { w: pt(w), h: pt(52.0), align: .Center, gap: 11.0, style: v.style(ui.Style { radius: 12.0, corners: .Squircle, bg: .Some(l.sunken), hover_bg: .Some(l.tint(if l.dark { 0.08 } else { 0.1 })), pad: ui.Insets { left: 14.0, right: 8.0 } }) }) { mut v =>
+            v.on_click(.Set(.Browse(s.set.new_folder.clone())))
+            icon(mut v, "g", .Folder, 17.0, l.soft)
+            v.col("t", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                line(mut v, "t", if chosen { folder_name(s.set.new_folder) } else { "Choose a folder with code" }, ROW, MEDIUM, l.text, w - 100.0)
+                line(mut v, "a", if chosen { s.set.new_folder } else { "Not needed for work without code" }, LABEL, REGULAR, l.faint, w - 100.0)
+            }
+            v.space()
+            if chosen { icon_button(mut v, l, "x", "Without a folder", .Close, false, .Set(.NoFolder)) } else { icon(mut v, "go", .Chevron, 14.0, l.faint); v.spacer("gap", pt(6.0), pt(1.0)) }
+        }
+    } else { plain(mut v, l, "keeper", "Only ${s.keeper_name()} can give it a folder with code.", LABEL, 17.0, l.faint, w) }
+    sheet_foot(mut v, l, "Cancel", "Add project", s.set.new_name.trim().len() > 0 || s.set.new_folder.len() > 0, .Set(.MakeProject), w)
+}
+
+fn folder_list(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    sheet_head(mut v, l, "Choose a folder", "On the server. It should be a git repository.", w)
+    entry_box(mut v, l, s, "path", .FolderPath, "Path", w, true, .Set(.Browse(s.set.path.clone())))
+    let here: bool = s.set.places is .Some(_)
+    v.scroll("list-${if s.set.places is .Some(at) { at.path.clone() } else { "" }}", ui.Box { w: pt(w), h: pt(290.0) }) { mut v =>
+        v.col("in", ui.Box { w: pt(w), gap: 1.0 }) { mut v =>
+            let .Some(at) = s.set.places else { waiting_for(mut v, l, w); return }
+            if at.up.len() > 0 { folder_row(mut v, l, "up", .Back, "Up to ${if folder_name(at.up).len() > 0 { folder_name(at.up) } else { "/" }}", false, w, at.up) }
+            for i in 0..at.items.len() { folder_row(mut v, l, "f$i", .Folder, at.items[i].name, at.items[i].repo, w, if at.path == "/" { "/${at.items[i].name}" } else { "${at.path}/${at.items[i].name}" }) }
+            if at.items.len() == 0 && at.note.len() == 0 { v.row("none", ui.Box { h: pt(34.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => words(mut v, "t", "No folders in here.", ROW, REGULAR, l.faint) } }
+            if at.note.len() > 0 { v.col("note", ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v => plain(mut v, l, "t", at.note, LABEL, 17.0, l.faint, w - 20.0) } }
+        }
+    }
+    let repo: bool = s.set.places is .Some(at) && at.repo
+    if here && !repo { plain(mut v, l, "why", "This one is not a git repository.", LABEL, 17.0, l.faint, w) }
+    sheet_foot(mut v, l, "Cancel", "Use this folder", repo && !s.set.reading, .Set(.TakeFolder), w)
+}
+
+fn folder_row(mut v: ui.View<Msg>, l: Look, key: str, glyph: Glyph, name: str, repo: bool, w: f32, path: str) {
+    v.row(key, ui.Box { w: pt(w), h: pt(34.0), align: .Center, gap: 10.0, style: v.style(l.chosen(false, 9.0)) }) { mut v =>
+        v.on_click(.Set(.Browse(path.clone())))
+        icon(mut v, "g", glyph, 16.0, if repo { l.accent } else { l.soft })
+        line(mut v, "t", name, ROW, if repo { MEDIUM } else { REGULAR }, l.text, w - 130.0)
+        v.space()
+        if repo { words(mut v, "r", "repository", LABEL, REGULAR, l.faint) }
+    }
+}
+
+fn new_person(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    sheet_head(mut v, l, "Add someone", "They get an access key, which you pass on to them.", w)
+    entry_box(mut v, l, s, "name", .PersonName, "Name", w, false, .Set(.MakePerson))
+    entry_box(mut v, l, s, "handle", .PersonHandle, "Handle, such as ana", w, false, .Set(.MakePerson))
+    sheet_foot(mut v, l, "Cancel", "Add", s.set.person_name.trim().len() > 0 && s.set.person_handle.trim().len() > 0, .Set(.MakePerson), w)
+}
+
+fn key_words(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
+    sheet_head(mut v, l, "Access key for ${s.set.key_for}", "Pass it on where only they can read it. It is shown this once, and gets whoever has it onto the server.", w)
+    v.col("key", ui.Box { w: pt(w), style: v.style(ui.Style { pad: ui.Insets.xy(14.0, 12.0), ..l.quote(12.0) }) }) { mut v =>
+        let font: ui.Font = ui.Font.sized(ROW, MONO)
+        let each: u64 = std.num.max(((w - 28.0) / std.num.max(v.measure_text("0", font), 1.0)).to_u64(), 8)
+        let at: u64 = 0
+        while at < s.set.key.len() { let to: u64 = s.set.key.floor_char_boundary(std.num.min(at + each, s.set.key.len())); if to <= at { break }; words(mut v, "k$at", s.set.key[at..to].clone(), ROW, MONO, l.text); at = to }
+    }
+    v.row("foot", ui.Box { w: pt(w), justify: .End, gap: 6.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+        push_button(mut v, l, "no", "Done", "", .Quiet, .Set(.Close))
+        push_button(mut v, l, "copy", "Copy", "", .Primary, .CopyText(s.set.key.clone()))
+    }
+}
+
+/// What can be done with the thread that is open, under the button at the end of its head.
+fn more_menu(mut v: ui.View<Msg>, l: Look, s: State) {
+    let .Some(c) = s.card(s.set.renaming) else { return }
+    let id: i64 = c.id
+    v.col("more", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { top: 58.0, right: INSET + 14.0 }, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.on_click(.Set(.Close))
+        v.key(.Escape, ui.Mods {}, .Escape)
+        let card: ui.StyleId = v.style(ui.Style { pad: ui.Insets.all(6.0), blocks_input: true, bg: .Some(l.dense()), fade_enter: true, ..l.sheet(16.0) })
+        v.col("card", ui.Box { w: pt(250.0), gap: 1.0, style: card }) { mut v =>
+            v.on_click(.Again)
+            menu_row(mut v, l, "name", "Rename", "T", .Set(.Rename(id)))
+            menu_row(mut v, l, "snooze", "Snooze", "H", .SnoozeMenu(id))
+            menu_row(mut v, l, "unread", "Mark as unread", "U", .Mark(id, "unread"))
+            menu_row(mut v, l, "archive", if c.archived { "Restore" } else { "Archive" }, "A", .Mark(id, if c.archived { "restore" } else { "archive" }))
+            v.rect("rule", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
+            if s.project_of(c.project) is .Some(p) {
+                if s.desk.terminals { for i in 0..p.actions.len() { run_row(mut v, l, "r$i", p.actions[i]) } }
+                menu_row(mut v, l, "project", "Project settings", "", .Set(.OpenProject(p.id)))
+            }
+        }
+    }
+}
+
+fn run_row(mut v: ui.View<Msg>, l: Look, key: str, a: muster.wire.Action) {
+    v.row(key, ui.Box { h: pt(34.0), align: .Center, gap: 9.0, style: v.style(ui.Style { radius: 12.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 0.0), hover_bg: .Some(l.tint(0.06)) }) }) { mut v =>
+        v.on_click(.Place(.Do(a.command.clone())))
+        icon(mut v, "g", .Terminal, 14.0, l.soft)
+        line(mut v, "t", a.name, ROW, REGULAR, l.text, 190.0)
+    }
+    v.describe(0, "Run ${a.name}")
+}

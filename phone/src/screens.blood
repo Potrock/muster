@@ -9,10 +9,11 @@ pub fn field_id(p: Phone, field: Field) -> ui.Id {
         .Address | .Key => if p.room.signs_in_halves() { "form" } else { "signin" },
         .Find => "search",
         .Title => "schedules",
-        .ProjectName => "you",
+        .Of { slot: _ } => pane_key(p, here),
         .ChannelName => "board",
         .WatchPrompt => pane_key(p, p.beside()),
     }
+    if field.on_panel() { return ui.key("phone").child("sheet").child("card").child("rest").child("in").child(slot_key(field)).child(INK) }
     let page: ui.Id = ui.key("phone").child("body").child(on)
     let column: ui.Id = if here.page == .SignIn && on == "signin" { page.child("list").child("in").child("column") } else { page.child("list").child("column") }
     let docked: bool = here.page == .Thread || here.page == .Topic || here.page == .Board || here.page == .Inbox
@@ -22,7 +23,7 @@ pub fn field_id(p: Phone, field: Field) -> ui.Id {
         .Key => column.child("key"),
         .Find => column.child("find"),
         .Title => column.child("title"),
-        .ProjectName => column.child("project-name"),
+        .Of { slot } => slot_box(column, slot),
         .ChannelName => column.child("channel-name"),
         .LabelText => column.child("label"),
         .WatchPrompt => column.child("prompt"),
@@ -51,6 +52,8 @@ pub fn pane_key(p: Phone, at: Place) -> str {
         .Diff => "diff",
         .Files => "files",
         .Sheet => "sheet",
+        .Settings => "set-${section_name(at.section)}",
+        .Project => "project${at.project}",
         // Only the Mac has these.
         .Terminal | .Ports => "place",
     }
@@ -63,7 +66,7 @@ pub fn scroll_id(p: Phone) -> ui.Id {
 }
 
 /// Whether something lies over the page, so nothing can be typed in it.
-pub fn is_covered(s: muster.app.State) -> bool { s.snoozing != 0 || s.post_menu != 0 || s.choosing != .Nothing }
+pub fn is_covered(s: muster.app.State) -> bool { s.snoozing != 0 || s.post_menu != 0 || s.choosing != .Nothing || s.set.panel != .None }
 
 pub fn screen(ph: Phone, mut v: ui.View<muster.app.Msg>) {
     let s: muster.app.State = ph.s
@@ -75,6 +78,8 @@ pub fn screen(ph: Phone, mut v: ui.View<muster.app.Msg>) {
     let p: Pen = ph.pen(main, here)
     // Down there is where hands are when the phone stands like a laptop.
     let low: Pen = if split == .Above { ph.pen(list, here) } else { p }
+    // The keyboard comes up there as well, and what is typed then moves over the hinge.
+    let high: Pen = Pen { live: ph.live, ..if ph.room.keyboard > ph.room.bottom { p } else { low } }
     let ground: ui.StyleId = v.style(ui.Style { bg: .Some(if two { p.on_ground().l.panel } else { l.panel }) })
     v.stack("phone", ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
         v.stack("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -92,7 +97,7 @@ pub fn screen(ph: Phone, mut v: ui.View<muster.app.Msg>) {
             } else { pane(mut v, p, pane_key(ph, here)) { mut v => show(mut v, p, ph, here) } }
         }
         if s.page != .SignIn && !two && ph.room.on_edge() && ph.room.keyboard <= ph.room.bottom { rail(mut v, p, ph) }
-        if s.choosing == .Model { model_sheet(mut v, low, s) } else if s.choosing == .Access { access_sheet(mut v, low, s) } else if s.snoozing != 0 { snooze_sheet(mut v, low, s) } else if s.post_menu == MENU { pages_menu(mut v, ph.pen(list, ph.beside()).on_ground(), s, ph.section()) } else if s.post_menu < 0 { page_sheet(mut v, low, s) } else if s.post_menu > 0 { post_sheet(mut v, low, s) }
+        if s.set.panel != .None { panel(mut v, high, ph) } else if s.choosing == .Model { model_sheet(mut v, low, s) } else if s.choosing == .Access { access_sheet(mut v, low, s) } else if s.snoozing != 0 { snooze_sheet(mut v, low, s) } else if s.post_menu == MENU { pages_menu(mut v, ph.pen(list, ph.beside()).on_ground(), s, ph.section()) } else if s.post_menu < 0 { page_sheet(mut v, low, s) } else if s.post_menu > 0 { post_sheet(mut v, low, s) }
         if s.notice.len() > 0 && s.page != .SignIn { notice(mut v, p, s.notice) }
     }
 }
@@ -129,6 +134,8 @@ fn show(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, at: Place) {
         .Topic => topic(mut v, p, ph),
         .Tasks => tasks(mut v, p, ph),
         .Agents => agents_page(mut v, p, ph),
+        .Settings => settings(mut v, p, ph),
+        .Project => project_page(mut v, p, ph),
         .Changes => changes(mut v, p, ph),
         .Diff => diff(mut v, p, ph),
         .Files => files(mut v, p, ph),
@@ -235,7 +242,7 @@ fn badge(mut v: ui.View<muster.app.Msg>, key: str, n: u64) {
 pub fn sheet(mut v: ui.View<muster.app.Msg>, p: Pen, name: str, sub: str, move away: muster.app.Msg, body: |mut ui.View<muster.app.Msg>| -> ()) {
     let l: muster.app.Look = p.l
     let shade: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, if l.dark { 0.5 } else { 0.25 })), fade_enter: true })
-    v.col("sheet", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: p.x + (p.w - p.dock_w()) / 2.0, bottom: p.under + p.tabs_up() }, style: shade }) { mut v =>
+    v.col("sheet", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: p.x + (p.w - p.dock_w()) / 2.0, bottom: p.under + p.sheet_up() }, style: shade }) { mut v =>
         v.on_click(move away)
         let paper: ui.Style = ui.Style { blocks_input: true, pad: ui.Insets.all(8.0), ..l.sheet(28.0) }
         v.col("card", ui.Box { w: muster.app.pt(p.dock_w()), gap: 2.0, style: v.style(ui.Style { bg: .Some(l.dense()), ..paper }) }) { mut v =>
@@ -250,8 +257,11 @@ pub fn sheet(mut v: ui.View<muster.app.Msg>, p: Pen, name: str, sub: str, move a
     }
 }
 
+/// How far a sheet floats above the bottom of its page: where the bar does, or right over the keyboard.
+pub fn Pen.sheet_up(p: Pen) -> f32 { if p.keyboard > p.bottom { p.keyboard + 8.0 } else { p.tabs_up() } }
+
 /// How much a sheet has room for under its name.
-pub fn Pen.sheet_room(p: Pen) -> f32 { p.h - p.top - p.tabs_up() - p.z(17.0 + 13.5) * 1.3 - 52.0 }
+pub fn Pen.sheet_room(p: Pen) -> f32 { p.h - p.top - p.sheet_up() - p.z(17.0 + 13.5) * 1.3 - 52.0 }
 
 pub fn choice(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, label: str, glyph: muster.app.Glyph, ink: ui.Color, move msg: muster.app.Msg) {
     v.row(key, ui.Box { w: muster.app.pt(p.dock_w() - 16.0), h: muster.app.pt(p.z(50.0)), align: .Center, gap: 13.0, style: v.style(ui.Style { radius: 16.0, corners: .Squircle, pad: ui.Insets.xy(14.0, 0.0), pressed_bg: .Some(p.l.tint(0.1)) }) }) { mut v =>
@@ -297,8 +307,10 @@ fn page_sheet(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) {
             choice(mut v, p, "files", "Files", .Folder, ink, .Peek(.Folder { path: "" }))
         }
         choice(mut v, p, "pin", if c.pinned { "Unpin" } else { "Pin" }, .Pin, ink, .Mark(c.id, if c.pinned { "unpin" } else { "pin" }))
+        choice(mut v, p, "rename", "Rename", .Compose, ink, .Set(.Rename(c.id)))
         choice(mut v, p, "snooze", if c.snoozed { "Change snooze" } else { "Snooze" }, .Snooze, ink, .SnoozeMenu(c.id))
         choice(mut v, p, "unread", "Mark as unread", .Inbox, ink, .Mark(c.id, "unread"))
+        choice(mut v, p, "archive", if c.archived { "Restore" } else { "Archive" }, .Archive, ink, .Mark(c.id, if c.archived { "restore" } else { "archive" }))
         if muster.app.busy(c) || c.status == "waiting" { choice(mut v, p, "stop", "Stop the agent", .Stop, p.l.red, .Mark(c.id, "stop")) }
     }
 }
@@ -400,7 +412,7 @@ fn waits_row(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, c: muster.wire.C
     let word: str = if s.item(c.id) is .Some(i) { if i.approvals.len() > 0 { i.approvals[0].title.clone() } else { i.word.clone() } } else { "${muster.app.project_name(s, c.project)}, ${c.owner}" }
     let lit: bool = p.two && c.id == (if s.page == .Inbox { s.picked } else if s.page == .Thread { s.open } else { 0 })
     let waits: bool = muster.app.needs_you(c)
-    row_lit(mut v, p, "w${c.id}", c.title, muster.app.first_line(word), muster.app.ago(s.now_ms, c.updated_ms), waits, lit, if waits { .Pick(c.id) } else { .Open(c.id) }) { mut v => muster.app.status_mark(mut v, p.l, c) }
+    row_lit(mut v, p, "w${c.id}", c.title, muster.app.first_line(word), muster.app.ago(s.now_ms, c.updated_ms), waits, lit, if waits { .Pick(c.id) } else { .Open(c.id) }) { mut v => muster.app.status_mark(mut v, p.l, c, s.hue(c.project)) }
 }
 
 /// Two lines on a card: a title and what there is to say about it, after a mark.
@@ -439,7 +451,7 @@ fn picked(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State, c: muster
     let w: f32 = p.col() - 32.0
     v.col("picked", ui.Box { w: muster.app.pt(p.col()), gap: 13.0, style: v.style(ui.Style { shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: if l.dark { 0.25 } else { 0.06 }, ..card(p) }) }) { mut v =>
         v.row("head", ui.Box { w: muster.app.pt(w), h: muster.app.pt(30.0), align: .Center, gap: 8.0 }) { mut v =>
-            muster.app.chip(mut v, l, "chip", c.project, 10.0)
+            muster.app.chip(mut v, l, "chip", s.hue(c.project), 10.0)
             muster.app.line(mut v, "where", "${muster.app.project_name(s, c.project)}, ${c.owner}, ${muster.app.ago(s.now_ms, c.updated_ms)}", p.z(13.5), muster.app.REGULAR, l.soft, w - 2.0 * TOUCH - 26.0)
             v.space()
             round(mut v, p, "snooze", "Snooze", .Snooze, false, .SnoozeMenu(c.id))
@@ -549,23 +561,29 @@ fn threads(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
     page(mut v, p, p.top + 14.0, p.below(true), 12.0) { mut v =>
         title(mut v, p, "Threads", "") { mut v => root_tools(mut v, p, s, .Threads) }
         segments(mut v, p, "scope", [Chip { key: "yours", label: "Yours", on: s.scope == .Yours, msg: .Show(.Yours) }, Chip { key: "all", label: "Everyone", on: s.scope == .Everyone, msg: .Show(.Everyone) }, Chip { key: "later", label: "Snoozed", on: s.scope == .Snoozed, msg: .Show(.Snoozed) }], p.col())
-        if s.desk.projects.len() > 1 {
-            let list: Vec<Chip> = [Chip { key: "p${j.id}", label: j.name.clone(), on: s.project == j.id, msg: .Filter(j.id), project: j.id } for j in s.desk.projects]
+        if s.projects().len() > 1 {
+            let list: Vec<Chip> = [Chip { key: "p${j.id}", label: j.name.clone(), on: s.project == j.id, msg: .Filter(j.id), project: muster.app.hue_of(j) } for j in s.projects()]
             chips(mut v, p, "projects", list, p.col())
         }
         let any: bool = false
-        for (name, cards) in s.roster() {
+        let roster: Vec<(str, Vec<muster.wire.Card>)> = s.roster()
+        for g in 0..roster.len() {
+            let name: str = roster[g].0.clone()
+            let cards: [muster.wire.Card] = roster[g].1
             if cards.len() == 0 { continue }
             any = true
-            v.col("g$name", ui.Box { w: muster.app.pt(p.col()), gap: 8.0 }) { mut v =>
+            v.col("g$g", ui.Box { w: muster.app.pt(p.col()), gap: 8.0 }) { mut v =>
                 heading(mut v, p, "h", name)
                 for c in cards {
-                    let sub: str = "${muster.app.project_name(s, c.project)}, ${c.owner}${if c.private { ", only you" } else { "" }}"
-                    row_lit(mut v, p, "t${c.id}", c.title, sub, muster.app.ago(s.now_ms, c.updated_ms), muster.app.needs_you(c), ph.is_open(Place { page: .Thread, thread: c.id }), .Open(c.id)) { mut v => muster.app.status_mark(mut v, p.l, c) }
+                    // Under its project's own heading a thread need not name it again.
+                    let sub: str = "${if s.desk.prefs.by_project && g > 0 { "" } else { "${muster.app.project_name(s, c.project)}, " }}${c.owner}${if c.private { ", only you" } else { "" }}"
+                    row_lit(mut v, p, "t${c.id}", c.title, sub, muster.app.ago(s.now_ms, c.updated_ms), muster.app.needs_you(c), ph.is_open(Place { page: .Thread, thread: c.id }), .Open(c.id)) { mut v => muster.app.status_mark(mut v, p.l, c, s.hue(c.project)) }
                 }
             }
         }
-        if !any { say(mut v, p, "none", match s.scope { .Yours => "Threads you start or join show up here.", .Everyone => "Nobody has started a thread yet.", .Snoozed => "Nothing is snoozed." }, 15.5, p.l.faint, p.col()) }
+        if !any { say(mut v, p, "none", match s.scope { .Yours => "Threads you start or join show up here.", .Everyone => "Nobody has started a thread yet.", .Snoozed => "Nothing is snoozed.", .Archived => "Nothing is archived." }, 15.5, p.l.faint, p.col()) }
+        let away: i64 = [c.id for c in s.desk.cards if c.archived].len().to_i64()
+        if away > 0 { row_lit(mut v, p, "archive", "Archive", muster.app.count(away, "thread"), "", false, ph.is_open(Place { page: .Settings, section: .Archive }), .Set(.Show(.Archive))) { mut v => muster.app.icon(mut v, "g", .Archive, 17.0, p.l.soft) } }
     }
 }
 
@@ -725,8 +743,9 @@ fn new_thread(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
 /// Where new work goes, and what does it.
 fn picker(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) {
     heading(mut v, p, "l-project", "Project")
-    if s.desk.projects.len() == 0 { button(mut v, p, "add", "Add a project first", .Plain, p.col(), .Go(.You)) }
-    let list: Vec<Chip> = [Chip { key: "p${j.id}", label: j.name.clone(), on: s.into == j.id, msg: .ChooseProject(j.id), project: j.id } for j in s.desk.projects]
+    if s.projects().len() == 0 { button(mut v, p, "add", "Add a project first", .Plain, p.col(), .Set(.NewProject)) }
+    let list: Vec<Chip> = [Chip { key: "p${j.id}", label: j.name.clone(), on: s.into == j.id, msg: .ChooseProject(j.id), project: muster.app.hue_of(j) } for j in s.projects()]
+    if list.len() > 0 && s.page == .New { list.push(Chip { key: "add", label: "New project", on: false, msg: .Set(.NewProject), glyph: .Some(.Plus) }) }
     chips(mut v, p, "into", list, p.col())
     run_chips(mut v, p, s)
 }
@@ -795,39 +814,5 @@ fn schedule(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State, a: must
             button(mut v, p, "run", "Run now", .Quiet, (w - 8.0) / 2.0, .MarkSchedule(a.id, "run"))
             button(mut v, p, "on", if a.enabled { "Pause" } else { "Resume" }, if a.enabled { .Quiet } else { .Primary }, (w - 8.0) / 2.0, .MarkSchedule(a.id, if a.enabled { "pause" } else { "resume" }))
         }
-    }
-}
-
-// ---- you ----
-
-fn you(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
-    let s: muster.app.State = ph.s
-    let l: muster.app.Look = p.l
-    page(mut v, p, p.top + 14.0, p.below(true), 12.0) { mut v =>
-        v.row("me", ui.Box { w: muster.app.pt(p.col()), align: .Center, gap: 14.0, pad: ui.Insets { top: 6.0, bottom: 10.0 } }) { mut v =>
-            muster.app.face(mut v, l, "face", s.desk.me.name, 56.0)
-            v.col("t", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
-                muster.app.line(mut v, "n", s.desk.me.name, p.z(22.0), muster.app.SEMIBOLD, l.text, p.col() - 72.0)
-                muster.app.line(mut v, "a", if s.offline { "Offline, ${s.address}" } else { s.address }, p.z(14.0), muster.app.REGULAR, if s.offline { l.amber } else { l.soft }, p.col() - 72.0)
-            }
-        }
-        let active: i64 = [a.id for a in s.desk.schedules if a.enabled].len().to_i64()
-        row_lit(mut v, p, "schedules", "Schedules", if active > 0 { "$active running" } else { "Work that repeats" }, "", false, p.two && (ph.place().page == .You || ph.place().page == .Schedules), .Go(.Schedules)) { mut v => muster.app.icon(mut v, "g", .Clock, 17.0, l.soft) }
-        row(mut v, p, "search", "Search", "Everything said and done", "", false, .Go(.Search)) { mut v => muster.app.icon(mut v, "g", .Search, 17.0, l.soft) }
-        row_lit(mut v, p, "agents", "Agents", "Who is signed in on the server", "", false, ph.is_open(Place { page: .Agents }), .Go(.Agents)) { mut v => muster.app.icon(mut v, "g", .Bolt, 17.0, l.soft) }
-        heading(mut v, p, "l-projects", "Projects")
-        for j in s.desk.projects {
-            let n: i64 = [c.id for c in s.desk.cards if c.project == j.id].len().to_i64()
-            row(mut v, p, "p${j.id}", j.name, if s.project == j.id { "Showing only this one" } else { muster.app.count(n, "thread") }, "", s.project == j.id, .Filter(j.id)) { mut v => muster.app.chip(mut v, l, "c", j.id, 13.0) }
-        }
-        if s.project_form {
-            entry(mut v, p, ph, "project-name", .ProjectName, "Project name", p.col())
-            v.row("do", ui.Box { gap: 8.0 }) { mut v =>
-                button(mut v, p, "no", "Cancel", .Plain, (p.col() - 8.0) / 2.0, .ProjectForm(false))
-                button(mut v, p, "yes", "Add project", .Primary, (p.col() - 8.0) / 2.0, .AddProject)
-            }
-        } else { button(mut v, p, "add", "Add a project", .Plain, p.col(), .ProjectForm(true)) }
-        v.spacer("gap", muster.app.pt(1.0), muster.app.pt(12.0))
-        button(mut v, p, "out", "Sign out", .Quiet, p.col(), .SignOut)
     }
 }

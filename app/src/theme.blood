@@ -160,6 +160,16 @@ pub fn shade(name: str, dark: bool) -> ui.Color {
     tone(n, dark)
 }
 
+/// The colours a project can be given, counted from 1.
+pub const HUES: i64 = 8
+
+/// The colour for a [[hue_of]] a project: below zero one that was chosen, or else its turn.
+pub fn hue(n: i64, dark: bool) -> ui.Color {
+    if n == -7 { return rgb(if dark { 0xB79CFF } else { 0x7A55D6 }) }
+    if n == -8 { return rgb(if dark { 0xA9AFB8 } else { 0x69707A }) }
+    tone(if n < 0 { (-n - 1).to_u64() } else { n.to_u64() }, dark)
+}
+
 /// One of six colours. Projects take them in turn, so the first six all differ.
 pub fn tone(n: u64, dark: bool) -> ui.Color {
     match n % 6 {
@@ -179,13 +189,27 @@ pub fn face(mut v: ui.View<Msg>, l: Look, key: str, name: str, size: f32) {
     let dish: ui.StyleId = v.style(ui.Style { corners: .Circle, bg: .Some(tone.with_alpha(if l.dark { 0.16 } else { 0.24 })) })
     v.row(key, ui.Box { w: pt(size), h: pt(size), align: .Center, justify: .Center, style: dish }) { mut v =>
         words(mut v, "i", initials(name), size * 0.4, SEMIBOLD, l.text)
+        // The name is next to it.
+        v.decorative()
     }
     v.decorative()
 }
 
-/// A project's coloured square.
+/// A project's coloured square. `project` is what [[State.hue]] says of it.
 pub fn chip(mut v: ui.View<Msg>, l: Look, key: str, project: i64, size: f32) {
-    v.rect(key, ui.Box { w: pt(size), h: pt(size), style: v.style(ui.Style { radius: size * 0.32, corners: .Squircle, bg: .Some(tone(project.to_u64(), l.dark)) }) })
+    v.rect(key, ui.Box { w: pt(size), h: pt(size), style: v.style(ui.Style { radius: size * 0.32, corners: .Squircle, bg: .Some(hue(project, l.dark)) }) })
+}
+
+/// A project as a small tile: its emoji or letters on a breath of its colour, or the colour alone.
+pub fn badge(mut v: ui.View<Msg>, l: Look, key: str, p: muster.wire.Project, size: f32) {
+    let tile: ui.Color = hue(hue_of(p), l.dark)
+    let bare: bool = p.mark.trim().len() == 0
+    let style: ui.Style = ui.Style { radius: size * 0.3, corners: .Squircle, bg: if bare { .None } else { .Some(tile.with_alpha(if l.dark { 0.10 } else { 0.18 })) } }
+    v.row(key, ui.Box { w: pt(size), h: pt(size), align: .Center, justify: .Center, style: v.style(style) }) { mut v =>
+        if bare { chip(mut v, l, "chip", hue_of(p), std.f32.round(size * 0.52)) } else { words(mut v, "mark", p.mark.trim(), std.f32.round(size * 0.56), SEMIBOLD, l.text) }
+        v.decorative()
+    }
+    v.decorative()
 }
 
 @derive(Copy)

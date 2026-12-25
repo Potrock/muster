@@ -66,10 +66,15 @@ pub service Api {
     @http.headers(pass: "Authorization")
     fn snooze(id: i64, pass: str, ask: Snooze) -> () fails { http.Answered }
 
-    /// `mark` is one of `read`, `unread`, `pin`, `unpin`, `stop` and `retry`.
+    /// `mark` is one of `read`, `unread`, `pin`, `unpin`, `archive`, `restore`, `stop` and `retry`.
     @http.post(path: "/threads/{id}/marks/{mark}")
     @http.headers(pass: "Authorization")
     fn mark(id: i64, mark: str, pass: str) -> () fails { http.Answered }
+
+    /// Gives a thread another title.
+    @http.post(path: "/threads/{id}/title")
+    @http.headers(pass: "Authorization")
+    fn rename(id: i64, pass: str, ask: Words) -> () fails { http.Answered }
 
     /// Changes what works on a thread, from its next turn on.
     @http.post(path: "/threads/{id}/run")

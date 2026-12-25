@@ -81,7 +81,7 @@ fn button_width(mut v: ui.View<Msg>, label: str, weight: Weight) -> f32 { wide(m
 
 // ---- choices ----
 
-/// One of a few things to choose from. `project` is 0 when it has no colour of its own.
+/// One of a few things to choose from. `project` is its colour as [[State.hue]] says it, or 0 for none.
 struct Pick { key: str, name: str, on: bool, msg: Msg, project: i64 = 0 }
 
 /// Things to choose one of, with a word before them. They go on in a next row when there are many.
@@ -91,7 +91,7 @@ fn choices(mut v: ui.View<Msg>, l: Look, key: str, label: str, list: [Pick], w: 
     let around: f32 = 24.0
     let widths: Vec<f32> = []
     for c in list {
-        let side: f32 = around + (if c.project > 0 { 17.0 } else { 0.0 })
+        let side: f32 = around + (if c.project != 0 { 17.0 } else { 0.0 })
         let want: f32 = wide(mut v, c.name, ROW, MEDIUM) + side
         widths.push(if want > w - before { w - before } else { want })
     }

@@ -392,13 +392,23 @@ priv fn keep_terminals(s: Settings, yard: std.sync.Shared<std.sync.Mutex<Yard>>,
     }
 }
 
+/// What this server lets people choose from.
+priv fn terms_of(s: Settings) -> Terms {
+    Terms { agents: s.office.agents.clone(), access: s.office.access, limit: s.office.limit, push: s.apns is .Some(_), terminals: s.grounds.trust }
+}
+
+priv fn home_of(env: [str]) -> str {
+    for v in env { if v.starts_with("HOME=/") { return v[5..].clone() } }
+    "/"
+}
+
 /// Serves until it is asked to stop, which is true, or until the port or the database cannot be used.
-priv fn serve(s: Settings, hall: std.sync.Mutex<Vec<Door>>, hatch: std.sync.Shared<std.sync.Mutex<Hatch>>, yard: std.sync.Shared<std.sync.Mutex<Yard>>) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+priv fn serve(s: Settings, hall: std.sync.Mutex<Vec<Door>>, hatch: std.sync.Shared<std.sync.Mutex<Hatch>>, yard: std.sync.Shared<std.sync.Mutex<Yard>>) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } {
     let options: http.ServeOptions = serve_options()
     if s.everywhere { options.addr = http.ANY_ADDR }
     loop {
         try {
-            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Catalogue(s.connectors.clone()), Front(Terms { agents: s.office.agents.clone(), access: s.office.access, limit: s.office.limit, push: s.apns is .Some(_), terminals: s.grounds.trust }), muster.wire.Api.Http.App, WithTools, Porch(hall), WithDoors, WithLooks(hatch), Switch(yard, s.grounds.trust), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Catalogue(s.connectors.clone()), Front(terms_of(s)), Study(Premises { terms: terms_of(s), lookout: Lookout.of(s.office, ""), home: home_of(s.office.env), sandbox: s.office.sandboxes is .Some(_), open: s.everywhere }), muster.wire.Api.Http.App, WithTools, Porch(hall), WithDoors, WithSettings, WithLooks(hatch), Switch(yard, s.grounds.trust), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                 settle_disk()?
                 let listener: std.os.Fd = http.listen_on(options.addr, s.port)?
                 let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.from_listener(move listener, .Tcp { addr: options.addr, port: s.port }, http.ServerConfig { addr: options.addr, port: s.port, config: options.config, max_conns: options.max_conns, drain_ms: options.drain_ms })
@@ -418,7 +428,7 @@ priv fn serve(s: Settings, hall: std.sync.Mutex<Vec<Door>>, hatch: std.sync.Shar
 }
 
 /// The same, and lets [[keep_terminals]] go after it.
-priv fn serve_and_close(s: Settings, hall: std.sync.Mutex<Vec<Door>>, hatch: std.sync.Shared<std.sync.Mutex<Hatch>>, yard: std.sync.Shared<std.sync.Mutex<Yard>>) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+priv fn serve_and_close(s: Settings, hall: std.sync.Mutex<Vec<Door>>, hatch: std.sync.Shared<std.sync.Mutex<Hatch>>, yard: std.sync.Shared<std.sync.Mutex<Yard>>) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } {
     defer close_yard(yard)
     serve(s, hall, hatch, yard)
 }
@@ -437,18 +447,8 @@ priv fn usage() -> u8 needs { std.sys.Stdio } {
     2
 }
 
-/// The top folder of the git repository at `path`.
-priv fn repository_at(path: str) -> str needs { std.sys.Process } fails { Refused } {
-    let cmd: std.sys.Command = std.sys.command("git")
-    for a in ["-C", path.clone(), "rev-parse", "--show-toplevel"] { std.sys.arg(mut cmd, a) }
-    std.sys.timeout(mut cmd, 10_000_000_000)
-    let top: str = try { std.sys.decode_utf8_lossy(std.sys.run_bytes(cmd, 4_000)?.stdout).trim().clone() } catch { std.sys.IoError { .. } => "" }
-    if !top.starts_with("/") { fail .Invalid { why: "$path is not a git repository." } }
-    top
-}
-
 /// The commands that change the database and exit.
-priv fn manage(args: [str]) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { sql.Error, Refused, std.os.Errno, std.sys.IoError } {
+priv fn manage(args: [str]) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { sql.Error, Refused, std.os.Errno, std.sys.IoError } {
     if args.len() < 3 { return usage() }
     let rest: Vec<str> = args[3..args.len()].to_vec()
     let name: str = std.text.join(rest, " ")
@@ -459,7 +459,7 @@ priv fn manage(args: [str]) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Random,
     } else if args[0] == "project" && args[1] == "add" {
         let _ = add_project(args[2], name)?
     } else if args[0] == "project" && args[1] == "folder" {
-        set_project_folder(args[2], if name.len() == 0 { "" } else { repository_at(name)? })?
+        set_project_folder(args[2], if name.len() == 0 { "" } else { repository_at(Lookout { work: "", rooms: "", env: crew_environment()? }, name, now_ms() + 10_000)? })?
     } else { return usage() }
     0
 }

@@ -23,6 +23,8 @@ fn mac_scene(name: str, shape: str, dark: bool) -> muster.app.State {
         "models-none" => "models",
         "changes-wait" => "changes",
         "folder-empty" => "files",
+        "rename" | "more" => "thread",
+        "by-project" => "inbox",
         _ => name.clone(),
     }
     let s: muster.app.State = scene(base, dark)
@@ -33,7 +35,7 @@ fn mac_scene(name: str, shape: str, dark: bool) -> muster.app.State {
         "nothing-snoozed" => s.scope = .Snoozed,
         "offline" => { s.offline = true; s.notice = "The server did not answer. Your words are still here, so you can send them again in a moment." },
         "first" => { s.desk.projects = []; s.desk.cards = []; s.desk.inbox = []; s.desk.schedules = []; s.page = .New; s.into = 0 },
-        "forms" => { s.project_form = true; s.project_name = "Warehouse" },
+        "forms" => { s.set.panel = .NewProject; s.set.new_name = "Warehouse"; s.set.for_new = true },
         "typed" => { s.draft = muster.app.Draft.new("Open the pull request, but leave the refund email to me."); s.draft.focused = true },
         "search-none" => { s.find = "kubernetes"; s.found_for = "kubernetes"; s.found = [] },
         "search-new" => { s.find = ""; s.found_for = ""; s.found = [] },
@@ -51,6 +53,7 @@ fn mac_scene(name: str, shape: str, dark: bool) -> muster.app.State {
         "folder-empty" => { s.peek.folder = "api/orders/migrations"; s.peek.folders = [muster.wire.Folder { path: "api/orders/migrations", items: [] }] },
         _ => {},
     }
+    if SETTINGS.any({ n => n == name }) { set_scene(mut s, name) }
     if shape.contains("long") { lengthen(mut s) }
     s
 }
