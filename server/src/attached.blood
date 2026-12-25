@@ -1,0 +1,194 @@
+/// Pictures people attach to what they say.
+///
+/// They come in pieces, so that no request has to be large, and lie in a folder of their own that no agent
+/// works in. The event with the words says which ones belong to it. An agent gets copies in its thread's
+/// folder, just before it is told about them.
+namespace muster
+
+/// The most pictures that go along with one message.
+const MOST_ATTACHED: u64 = 8
+/// Where the copies are in a thread's folder.
+const ATTACHED: str = ".attachments"
+/// How long a picture that nobody sent is kept.
+const UNSENT_MS: i64 = 86_400_000
+
+const NOT_WHOLE: str = "The picture did not arrive in one piece. Attach it again."
+const NOT_ATTACHED: str = "A picture is not on the server any more. Attach it again."
+
+@derive(sql.Row, Eq, Show)
+struct WithPictures { detail: str }
+
+priv fn refused(why: str) -> Refused { Refused.Invalid { why: why.clone() } }
+
+/// Whether `id` is what [[take_piece]] called a picture of `member`'s. Nothing else ever becomes part of a path.
+fn is_theirs(id: str, member: i64) -> bool {
+    let own: str = "$member-"
+    if !id.starts_with(own) || id.len() != own.len() + 16 { return false }
+    for i in own.len()..id.len() { let b: u8 = id.byte(i); if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false } }
+    true
+}
+
+/// Takes in one piece of a picture. The first has no id yet and is answered with one; the last makes the
+/// picture ready to be sent.
+pub fn take_piece(kept: str, member: i64, piece: muster.wire.Piece) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { Refused, std.sys.IoError, std.os.Errno }
+{
+    if kept.len() == 0 { fail refused("This server does not take pictures.") }
+    let bytes: Vec<u8> = std.enc.base64_decode_vec(piece.data, .Standard) catch { _ => fail refused(NOT_WHOLE) }
+    if bytes.len() == 0 { fail refused(NOT_WHOLE) }
+    let id: str = piece.id.clone()
+    if id.len() == 0 {
+        if piece.from != 0 { fail refused(NOT_WHOLE) }
+        id = "$member-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+        std.sys.Fs.make_dir_all(kept)?
+        std.sys.Fs.write("$kept/$id.part", [])?
+    } else if !is_theirs(id, member) { fail refused(NOT_WHOLE) }
+    let part: str = "$kept/$id.part"
+    if !std.sys.Fs.exists(part)? || std.sys.Fs.lstat(part)?.len.to_i64() != piece.from { fail refused(NOT_WHOLE) }
+    if piece.from.to_u64() + bytes.len() > MOST_SENT { std.sys.Fs.remove(part)?; fail refused("The picture is too large to send.") }
+    let fd: std.os.Fd = std.sys.Fs.open(part, .Append)?
+    let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    if wrote is .Err(e) { fail e }
+    if !piece.last { return id }
+    let whole: Vec<u8> = std.sys.Fs.read(part)?
+    let end: str = match image.probe(whole, image.Caps.default()) {
+        .Some(h) if h.format == .Png => "png",
+        .Some(h) if h.format == .Jpeg => "jpg",
+        _ => { std.sys.Fs.remove(part)?; fail refused("This is not a picture that Muster can send.") },
+    }
+    std.sys.Fs.rename(part, "$kept/$id.$end")?
+    id
+}
+
+/// The file of the picture `id`, or nothing when it is not there.
+priv fn kept_file(kept: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    for end in ["png", "jpg"] { if std.sys.Fs.exists("$kept/$id.$end") ?? false { return .Some("$kept/$id.$end") } }
+    .None
+}
+
+/// What the event of a message says about the pictures `ids`, or empty without any. They have to be `member`'s own.
+pub fn attach(kept: str, member: i64, ids: [str]) -> str needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    if ids.len() == 0 { return "" }
+    if ids.len() > MOST_ATTACHED { fail refused("Attach up to $MOST_ATTACHED pictures to one message.") }
+    let out: Vec<muster.wire.Attached> = []
+    for id in ids {
+        if out.any({ a => a.id == id }) { continue }
+        if !is_theirs(id, member) { fail refused(NOT_ATTACHED) }
+        let file: str = kept_file(kept, id) ?? fail refused(NOT_ATTACHED)
+        let h: image.Header = image.probe(std.sys.Fs.read(file)?, image.Caps.default()) ?? fail refused(NOT_ATTACHED)
+        let name: str = "picture-${id[id.len() - 16..]}.${if file.ends_with(".png") { "png" } else { "jpg" }}"
+        out.push(muster.wire.Attached { id: id.clone(), path: "$ATTACHED/$name", w: h.w.to_i64(), h: h.h.to_i64() })
+    }
+    std.json.encode(out)
+}
+
+/// How a message that is nothing but pictures is called.
+fn pictures_named(n: u64) -> str { if n == 1 { "A picture" } else { "$n pictures" } }
+
+/// What the agent is told about the pictures of a message.
+fn attached_words(e: Event) -> str {
+    let list: Vec<muster.wire.Attached> = muster.wire.attached(e.kind, e.detail)
+    if list.len() == 0 { return "" }
+    let files: str = std.text.join(["${a.path} (${a.w} by ${a.h})" for a in list], ", ")
+    "[${if list.len() == 1 { "A picture is" } else { "${list.len()} pictures are" }} attached to this message, in your folder: $files. Open ${if list.len() == 1 { "it" } else { "them" }} to see what ${e.who} means.]"
+}
+
+/// The words of an event, with its pictures.
+fn body_and_pictures(e: Event) -> str {
+    let more: str = attached_words(e)
+    if more.len() == 0 { e.body.clone() } else if e.body.len() == 0 { more } else { "${e.body}\n$more" }
+}
+
+/// Everything that has been attached in a thread.
+fn attached_in(thread: i64) -> Vec<muster.wire.Attached> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<muster.wire.Attached> = []
+    for e in sql"SELECT detail FROM events WHERE thread_id = $thread AND kind IN ('message', 'note') AND detail != '' ORDER BY id".query_as<WithPictures>()? {
+        for a in muster.wire.attached("message", e.detail) { out.push(a.clone()) }
+    }
+    out
+}
+
+/// Puts what was attached in the thread into the folder its agent works in, as far as it is not there.
+/// Git does not see it, so it is no change and in no commit.
+priv fn lay_out(office: Office, thread: i64, folder: str, place: Option<Place>)
+    needs { sql.Db, std.sys.Fs, std.sys.Process, Hands } fails { sql.Error, std.sys.IoError, Blocked, Adrift }
+{
+    let list: Vec<muster.wire.Attached> = attached_in(thread)?
+    if list.len() == 0 { return }
+    let .Some(kept_awake) = place else { let _ = copy_out(office.kept, folder, list)?; return }
+    let there: Place = kept_awake.clone()
+    let have: Vec<str> = run_awake(mut there, script("ls work/$ATTACHED 2>/dev/null; exit 0", [], 20_000))?.output.split("\n")
+    let missing: Vec<muster.wire.Attached> = [a.clone() for a in list if !have.any({ n => "$ATTACHED/${n.trim()}" == a.path })]
+    if missing.len() == 0 { return }
+    let crate_at: str = "${office.work}/pictures-$thread"
+    defer { std.sys.Fs.remove_tree(crate_at) ?? () }
+    std.sys.Fs.make_dir_all("$crate_at/work")?
+    if !copy_out(office.kept, "$crate_at/work", missing)? { return }
+    let packed: Ran = at_home("tar -czf \"$$1/pictures.tgz\" -C \"$$1\" work", [crate_at.clone()], office.env, 1_000)?
+    if packed.exit != 0 { fail stuck("Muster could not pack the pictures.") }
+    Hands.put(there, std.sys.Fs.read("$crate_at/pictures.tgz")?)?
+}
+
+/// Copies pictures into `folder`. Returns whether any were there to be copied.
+priv fn copy_out(kept: str, folder: str, list: [muster.wire.Attached]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let to: str = "$folder/$ATTACHED"
+    // An agent may have put something else here, such as a link to another place.
+    if std.sys.Fs.exists(to)? && !(std.sys.Fs.lstat(to)?.kind is .Dir) { std.sys.Fs.remove(to)? }
+    std.sys.Fs.make_dir_all(to)?
+    std.sys.Fs.write_atomic("$to/.gitignore", "*\n")?
+    let any: bool = false
+    for a in list {
+        let .Some(from) = kept_file(kept, a.id) else { continue }
+        any = true
+        let at: str = "$folder/${a.path}"
+        if std.sys.Fs.exists(at)? { let st: std.sys.Stat = std.sys.Fs.lstat(at)?; if st.kind is .File && st.len == std.sys.Fs.lstat(from)?.len { continue } }
+        std.sys.Fs.write_atomic(at, std.sys.Fs.read(from)?)?
+    }
+    any
+}
+
+/// Does [[lay_out]], and says what to tell the agent when it did not work. The words are worth passing on in any case.
+priv fn lay_out_or_say(office: Office, thread: i64, folder: str, place: Option<Place>) -> str
+    needs { sql.Db, std.sys.Fs, std.sys.Process, Hands } fails { sql.Error }
+{
+    let why: str = try { lay_out(office, thread, folder, place)?; "" } catch {
+        std.sys.IoError { kind, .. } => "$kind",
+        Blocked { why } => why,
+        Adrift.Asleep => "The sandbox is asleep.",
+        Adrift.Trouble { why } => why,
+        _ => ?,
+    }
+    if why.len() == 0 { "" } else { "[Muster] The attached pictures could not be put in your folder, so say that you have not seen them. The reason: ${one_line(why, 300)}" }
+}
+
+/// The picture attached to thread `thread` that is called `path`, from where nobody can have changed it.
+priv fn attached_bytes(kept: str, thread: i64, path: str) -> Option<Vec<u8>> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if !path.starts_with("$ATTACHED/") { return .None }
+    let .Some(a) = attached_in(thread)?.find({ a => a.path == path }) else { return .None }
+    let .Some(file) = kept_file(kept, a.id) else { return .None }
+    (try std.sys.Fs.read(file)).ok()
+}
+
+/// Removes pictures that were attached and never sent. Returns how many.
+pub fn sweep_attached(kept: str) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(kept)? { return 0 }
+    let old: Vec<str> = []
+    for f in std.sys.Fs.list(kept)? {
+        let st: std.sys.Stat = std.sys.Fs.lstat("$kept/${f.name}")?
+        if st.kind is .File && now_ms() - st.modified.ns / 1_000_000 > UNSENT_MS { old.push(f.name.clone()) }
+    }
+    if old.len() == 0 { return 0 }
+    let sent: Set<str> = Set.new<str>()
+    for e in sql"SELECT detail FROM events WHERE kind IN ('message', 'note') AND detail != ''".query_as<WithPictures>()? {
+        for a in muster.wire.attached("message", e.detail) { let _ = sent.insert(a.id.clone()) }
+    }
+    let n: u64 = 0
+    for name in old {
+        let id: str = (name.split_once(".") catch { _ => continue }).before.clone()
+        if sent.contains(id) { continue }
+        std.sys.Fs.remove("$kept/$name")?
+        n += 1
+    }
+    n
+}

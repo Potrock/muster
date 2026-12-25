@@ -256,13 +256,16 @@ pub fn field_style(l: Look, size: f32, height: f32, blank: bool) -> ui.Style {
 }
 
 const DRAFT_MOST: u64 = 10
+/// How large a picture in the composer is.
+const CLIP: f32 = 60.0
 /// The size of what is being written. It is read back once it is sent, at the same size.
 const DRAFT: f32 = READ
 
 /// How tall a composer `w` wide is with what is written in it now.
 fn composer_height(mut v: ui.View<Msg>, s: State, w: f32) -> f32 {
     let n: u64 = break_lines(mut v, "${s.draft.text()}${s.draft.marked}", ui.Font.sized(DRAFT, REGULAR), w - 34.0).len()
-    58.0 + DRAFT_LEAD * (if n < 1 { 1u64 } else if n > DRAFT_MOST { DRAFT_MOST } else { n }).to_f32()
+    let above: f32 = s.strip_tall(w - 34.0, CLIP)
+    (if above > 0.0 { above + 11.0 } else { 0.0 }) + 58.0 + DRAFT_LEAD * (if n < 1 { 1u64 } else if n > DRAFT_MOST { DRAFT_MOST } else { n }).to_f32()
 }
 
 /// How far something goes out before it reaches what floats over it.
@@ -290,11 +293,16 @@ fn composer(mut v: ui.View<Msg>, l: Look, s: State, key: str, hint: str, w: f32,
     v.col(key, ui.Box { w: pt(w), gap: 7.0, style: card }) { mut v =>
         // A press on the card itself is for the composer, not for what is under it.
         if afloat { v.on_click(.Focus) }
+        if s.has_strip() { v.col("over", ui.Box { pad: ui.Insets { left: 9.0, bottom: 4.0 } }) { mut v => strip(mut v, l, s, w - 34.0, CLIP) } }
         v.col("write", ui.Box { pad: ui.Insets { left: 9.0 } }) { mut v => draft_box(mut v, l, "composer", s.draft, hint, DRAFT, w - 34.0, least, DRAFT_MOST, .Send) }
         v.row("tools", ui.Box { h: pt(30.0), align: .Center, gap: 2.0 }) { mut v =>
+            if s.can_attach() {
+                icon_tool(mut v, l, "attach", .Picture, .Attach)
+                v.describe(0, "Add pictures")
+            }
             tools(mut v)
             v.space()
-            let ready: bool = !s.draft.is_blank()
+            let ready: bool = s.is_ready()
             let fill: ui.Color = if ready { l.accent } else { l.tint(0.08) }
             v.row("send", ui.Box { w: pt(30.0), h: pt(30.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(fill), hover_bg: .Some(if ready { l.accent.with_alpha(0.85) } else { fill }) }) }) { mut v =>
                 v.on_click(.Send)
@@ -310,6 +318,14 @@ fn audience(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
     if s.to_agent { run_tools(mut v, l, s, w < 600.0) }
     pill(mut v, l, "agent", "Agent", .Bolt, s.to_agent, .ToAgent(true))
     pill(mut v, l, "note", "Team note", .Note, !s.to_agent, .ToAgent(false))
+}
+
+/// A button in the composer's row that is only a sign.
+priv fn icon_tool(mut v: ui.View<Msg>, l: Look, key: str, glyph: Glyph, move msg: Msg) {
+    v.row(key, ui.Box { w: pt(30.0), h: pt(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Capsule, hover_bg: .Some(l.tint(0.045)), pressed_bg: .Some(l.tint(0.12)) }) }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "g", glyph, 16.0, l.soft)
+    }
 }
 
 fn pill(mut v: ui.View<Msg>, l: Look, key: str, name: str, glyph: Glyph, on: bool, move msg: Msg) {

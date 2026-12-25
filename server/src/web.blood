@@ -302,7 +302,7 @@ priv fn move_task(v: Voice, id: i64, ask: muster.wire.TaskMove) needs { sql.Db, 
 }
 
 /// Does one deed. Returns the id of what it made, or 0.
-priv fn carry_out(me: i64, deed: Deed, terms: Terms) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+priv fn carry_out(me: i64, deed: Deed, terms: Terms) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused, std.sys.IoError } {
     let v: Voice = Voice { member: me }
     match deed {
         .AddTopic { ask } => {
@@ -321,7 +321,7 @@ priv fn carry_out(me: i64, deed: Deed, terms: Terms) -> i64 needs { sql.Db, std.
         .DropWatch { watch } => unwatch(watch)?,
         .Open { ask } => {
             let p: Pick = terms.pick(ask.run, ask.agent)?
-            let id: i64 = open_thread(Opening { project: ask.project, owner: me, title: "", prompt: ask.prompt.clone(), private: ask.private, agent: p.agent, model: p.model, effort: p.effort, fast: p.fast, access: p.access })?
+            let id: i64 = open_thread(Opening { project: ask.project, owner: me, title: "", prompt: ask.prompt.clone(), detail: attach(terms.kept, me, ask.pictures)?, private: ask.private, agent: p.agent, model: p.model, effort: p.effort, fast: p.fast, access: p.access })?
             remember_run(me, ask.run)?
             return id
         },
@@ -331,7 +331,7 @@ priv fn carry_out(me: i64, deed: Deed, terms: Terms) -> i64 needs { sql.Db, std.
         },
         .AddProject { ask } => return add_project(ask.slug.trim(), ask.name)?,
         .AddSchedule { ask } => return add_automation(me, ask.project, ask.title, ask.prompt, ask.every_min, if ask.first_ms > 0 { ask.first_ms } else { now_ms() }, terms.pick(ask.run, ask.agent)?)?,
-        .Say { thread, ask } => say(me, thread, ask.body, ask.to_agent)?,
+        .Say { thread, ask } => say(me, thread, ask.body, ask.to_agent, attach(terms.kept, me, ask.pictures)?)?,
         .Step { thread, ask } => take_step(me, thread, ask.turn, ask.position)?,
         .Snooze { thread, minutes } => snooze(me, thread, minutes)?,
         .Decide { approval, ask } => decide(me, approval, ask.approve, ask.reason, ask.choice)?,
@@ -355,12 +355,13 @@ priv fn carry_out(me: i64, deed: Deed, terms: Terms) -> i64 needs { sql.Db, std.
 }
 
 /// [[carry_out]] for whoever `pass` belongs to, with refusals turned into answers.
-priv fn act(pass: str, deed: Deed, terms: Terms) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { http.Answered } {
+priv fn act(pass: str, deed: Deed, terms: Terms) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { http.Answered } {
     try { carry_out(asker(pass)?.id, deed, terms)? } catch {
         Refused.SignedOut => fail signed_out(),
         Refused.Missing => fail missing(),
         Refused.TooLate => fail too_late(),
         Refused.Invalid { why } => fail no(400, why),
+        std.sys.IoError { kind, .. } => fail trouble("a deed", "$kind"),
         e => fail trouble("a deed", "$e"),
     }
 }
@@ -371,7 +372,7 @@ priv fn reader(pass: str) -> Member needs { sql.Db, std.sys.Clock, std.sys.Stdio
     who ?? fail signed_out()
 }
 
-pub layer Front(move terms: Terms): muster.wire.Api needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub layer Front(move terms: Terms): muster.wire.Api needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
     fn sign_in(ask: muster.wire.SignIn) -> muster.wire.Session fails { http.Answered } {
         let session: Option<str> = try { muster.sign_in(ask.key)? } catch {
             std.os.Errno { .. } => fail trouble("sign in", "no random bytes"),
@@ -442,6 +443,16 @@ pub layer Front(move terms: Terms): muster.wire.Api needs { sql.Db, std.sys.Cloc
             found.push(muster.wire.Found { thread: h.thread_id, title: h.title.clone(), who: h.who.clone(), kind: h.kind.clone(), text: clip(h.body, 600), at_ms: h.at_ms })
         }
         muster.wire.Results { found }
+    }
+
+    fn attach(pass: str, ask: muster.wire.Piece) -> muster.wire.Kept fails { http.Answered } {
+        let me: Member = reader(pass)?
+        muster.wire.Kept { id: try { take_piece(terms.kept, me.id, ask)? } catch {
+            Refused.Invalid { why } => fail no(400, why),
+            std.sys.IoError { kind, .. } => { log_event("error", "could not keep a picture", [("error", "$kind")]); fail no(500, "Muster has no room for this picture: $kind.") },
+            std.os.Errno { .. } => fail trouble("a picture", "no random bytes"),
+            _ => fail missing(),
+        } }
     }
 
     fn open(pass: str, ask: muster.wire.NewThread) -> muster.wire.Made fails { http.Answered } {

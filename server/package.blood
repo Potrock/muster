@@ -6,6 +6,8 @@ Package {
     deps: [
         Dep { name: "muster.wire", source: .Path { path: "../wire" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        // Makes pictures small enough for a phone.
+        Dep { name: "image", source: .Blood }
         // Apple's push service wants its tokens signed with a P-256 key.
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         // A terminal in a thread's folder: the shell's end of it, and what is on its screen.

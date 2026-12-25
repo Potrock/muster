@@ -1,0 +1,139 @@
+/// Pictures in a thread: which are found, that they are asked for one at a time, and that what holds them stays small.
+namespace muster.app.tests
+
+fn picture(path: str, words: str) -> str { "![$words]($path)" }
+
+/// Thread 3, open, where the agent said each of these, from event 11 on.
+fn gallery_of(bodies: [str]) -> muster.app.State {
+    let s: muster.app.State = inbox([3])
+    tell(mut s, .Open(3))
+    tell(mut s, .Heard(.Fresh { desk: spoken(bodies) }))
+    s
+}
+
+fn spoken(bodies: [str]) -> muster.wire.Desk {
+    let d: muster.wire.Desk = desk_with(3, tally(0))
+    d.thread[0].entries = [muster.wire.Entry { id: 11 + i.to_i64(), kind: "finish", who: "Agent", body: bodies[i].clone(), detail: "", amount: 0, at_ms: 0 } for i in 0..bodies.len()]
+    d
+}
+
+fn wanted(entry: i64, path: str) -> muster.app.Ask { muster.app.Ask { thread: 3, what: "picture", path: path.clone(), entry } }
+
+fn shot(path: str, w: u64, h: u64) -> muster.app.Shot { muster.app.Shot { path: path.clone(), w, h, file: [1], dots: [9, 9, 9, 255] } }
+
+/// What a window would do with what arrived, which calls its pictures 1, 2, 3 and so on.
+fn hang(mut s: muster.app.State, from: u32) -> u64 {
+    let n: u64 = 0
+    for d in s.arrivals() { s.placed(d, ui.ImageId { raw: from + n.to_u32() }); n += 1 }
+    n
+}
+
+test "a picture is a block of its own between the words around it, and one from the web stays a link" {
+    let b: Vec<muster.app.Block> = muster.app.blocks("Before ![the *new* icon](out/icon.png) after.\n\n![](a/b%20c.JPG)\n\n- one\n\n  ![in a list](x.svg)")
+    assert [x.shape for x in b] == [muster.app.Shape.Para, .Picture, .Para, .Picture, .Para, .Picture]
+    assert b[1].text == "the new icon" && b[1].picture == "out/icon.png" && muster.app.bare(b[2]) == "after."
+    assert b[3].picture == "a/b%20c.JPG" && b[3].text.len() > 0
+    assert b[5].nest.len() == 1
+    let far: Vec<muster.app.Block> = muster.app.blocks("![logo](https://example.com/logo.png) and ![notes](notes.txt)")
+    assert [x.shape for x in far] == [muster.app.Shape.Para]
+    assert muster.app.pictures_in("`![no](a.png)` ![yes](b.png) ![yes](b.png)") == ["b.png"]
+}
+
+test "only files that are pictures by their name are asked for, and never anything from elsewhere" {
+    for p in ["a.png", "./out/A.PNG", "/tmp/x.jpeg", "file:///tmp/x.svg", "a.webp"] { assert muster.app.is_picture(p) }
+    for p in ["https://example.com/a.png", "ftp://x/a.png", "data:image/png;base64,AAAA.png", "a.txt", "png", ""] { assert !muster.app.is_picture(p) }
+}
+
+test "the newest picture is asked for first, and the next one only when it has come" {
+    let s: muster.app.State = gallery_of([picture("a.png", "a"), picture("b.png", "b")])
+    assert asked(mut s) == ["picture b.png"]
+    tell(mut s, .Heard(.Fresh { desk: spoken([picture("a.png", "a"), picture("b.png", "b")]) }))
+    assert asked(mut s).len() == 0
+    // A server that needs longer is asked again about the same one.
+    tell(mut s, .Heard(.Sighted { ask: wanted(12, "b.png"), sight: muster.wire.Sight { ticket: 4 } }))
+    assert asked(mut s) == ["picture b.png #4"]
+    tell(mut s, .Heard(.Painted { ask: wanted(12, "b.png"), shot: shot("b.png", 1, 1) }))
+    assert asked(mut s) == ["picture a.png"]
+    assert s.is_hanging() && hang(mut s, 1) == 1 && !s.is_hanging()
+    assert s.frames(12)[0].1.image.raw == 1 && s.frames(11)[0].1.w == 0.0
+}
+
+test "what cannot be shown says why, and is asked for again when pressed" {
+    let s: muster.app.State = gallery_of([picture("a.png", "a")])
+    let _ = asked(mut s)
+    tell(mut s, .Heard(.Painted { ask: wanted(11, "a.png"), shot: muster.app.Shot { why: "It is not there any more." } }))
+    assert s.frames(11)[0].1.why == "It is not there any more." && !s.is_hanging()
+    tell(mut s, .Enlarge(11, "a.png"))
+    assert asked(mut s) == ["picture a.png"] && s.frames(11)[0].1.why == ""
+    // A press while it is on its way asks for nothing more.
+    tell(mut s, .Enlarge(11, "a.png"))
+    assert asked(mut s).len() == 0
+}
+
+test "the pictures of a thread go when another one is opened, and late ones are not taken in" {
+    let s: muster.app.State = gallery_of([picture("a.png", "a")])
+    tell(mut s, .Heard(.Painted { ask: wanted(11, "a.png"), shot: shot("a.png", 1, 1) }))
+    let _ = hang(mut s, 7)
+    tell(mut s, .Open(4))
+    assert s.is_hanging() && [x.raw for x in s.gallery.worn] == [7u32] && s.gallery.all.len() == 0
+    tell(mut s, .Heard(.Painted { ask: wanted(11, "a.png"), shot: shot("a.png", 1, 1) }))
+    assert s.gallery.all.len() == 0
+}
+
+test "a long thread asks for its newest pictures and leaves the rest until they are pressed" {
+    let s: muster.app.State = gallery_of([picture("p$i.png", "p") for i in 0..60])
+    assert s.gallery.all.filter({ p => p.state == .Settled }).len() == 20
+    assert s.frames(11)[0].1.why.len() > 0 && s.frames(70)[0].1.why == ""
+    // Those that would take too much memory wait as well, but one that somebody presses is shown.
+    for i in 0..5 { tell(mut s, .Heard(.Painted { ask: wanted(70 - i.to_i64(), "p${59 - i}.png"), shot: shot("p.png", 5_000, 2_000) })) }
+    assert s.frames(67)[0].1.w > 0.0 && s.frames(66)[0].1.w == 0.0 && s.frames(66)[0].1.why.len() > 0
+    let _ = hang(mut s, 1)
+    tell(mut s, .Enlarge(11, "p0.png"))
+    for p in mut s.gallery.all { if p.state == .Asked { p.state = .Settled } }
+    tell(mut s, .Heard(.Painted { ask: wanted(11, "p0.png"), shot: shot("p0.png", 5_000, 2_000) }))
+    assert s.frames(11)[0].1.w > 0.0 && s.gallery.worn.len() == 1
+}
+
+test "a new window gets every picture again" {
+    let s: muster.app.State = gallery_of([picture("a.png", "a")])
+    tell(mut s, .Heard(.Painted { ask: wanted(11, "a.png"), shot: shot("a.png", 1, 1) }))
+    // It had not been handed over yet, so it goes to the new one.
+    s.hang_anew()
+    assert s.is_hanging() && hang(mut s, 3) == 1
+    let _ = asked(mut s)
+    s.hang_anew()
+    assert !s.is_hanging() && asked(mut s) == ["picture a.png"]
+}
+
+test "a picture keeps its shape, fits its column and is not made larger than it is" {
+    let f: muster.app.Frame = muster.app.Frame { w: 1000.0, h: 500.0 }
+    assert muster.app.hung_size(f, 400.0, 600.0) == (400.0, 200.0)
+    assert muster.app.hung_size(f, 2000.0, 100.0) == (200.0, 100.0)
+    assert muster.app.hung_size(muster.app.Frame { w: 32.0, h: 32.0 }, 400.0, 600.0) == (32.0, 32.0)
+}
+
+test "a picture file in Files is shown as a picture, and pressing one in a message leads there" {
+    let s: muster.app.State = gallery_of([picture("./out/a.png", "a")])
+    let _ = asked(mut s)
+    tell(mut s, .Heard(.Painted { ask: wanted(11, "./out/a.png"), shot: shot("out/a.png", 1, 1) }))
+    tell(mut s, .Enlarge(11, "./out/a.png"))
+    assert s.peek.file == "out/a.png"
+    assert asked(mut s).contains("picture out/a.png")
+}
+
+/// A server from before there were pictures.
+layer Older: muster.wire.Looks {
+    fn look(_thread: i64, what: str, _pass: str, _path: str, _was: str, _ticket: i64) -> muster.wire.Sight fails { http.Answered } {
+        if what != "file" { fail http.Answered { answer: http.Response.problem_json(404, http.ProblemDetails { status: .Some(404), detail: "It is gone, or it is private to someone else." }) } }
+        muster.wire.Sight { ready: true }
+    }
+}
+
+test "an older server is said to need an update, and a damaged picture does no harm" {
+    provide { Older, muster.wire.Looks.Http.App, http.Call.Loopback } {
+        let line: muster.app.Line = muster.app.Line.new("http://muster.test")
+        let out: Vec<muster.app.News> = muster.app.handle(mut line, .Peer { ask: wanted(11, "a.png") })
+        assert match out[0] { .Painted { shot, .. } => shot.why.contains("has to be updated"), _ => false }
+    }
+    for data in ["", "%%%", "AAAA"] { assert muster.app.Shot.of(muster.wire.Sight { ready: true, pictures: [muster.wire.Picture { path: "a.png", w: 1, h: 1, data: data.clone() }] }).why.contains("damaged") }
+}

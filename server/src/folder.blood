@@ -98,8 +98,8 @@ fn read_tree(bytes: [u8]) -> Vec<(muster.wire.Leaf, str)> {
     out
 }
 
-/// The first part of a file inside `root`, and how long the file is.
-priv fn read_inside(root: str, path: str) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { Unseen } {
+/// The first `most` bytes of a file inside `root`, and how long the file is.
+priv fn read_inside(root: str, path: str, most: u64) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { Unseen } {
     let at: str = walk_to(root, path)?
     let gone: str = "It is not there any more."
     try {
@@ -112,8 +112,8 @@ priv fn read_inside(root: str, path: str) -> (Vec<u8>, u64) needs { std.sys.Fs }
         let again: std.sys.Stat = std.sys.Fs.stat(walk_to(root, path)?)?
         if again.inode != st.inode || again.dev != st.dev { fail unseen("It changed while Muster was looking at it. Try again.") }
         let text: std.bytes.Bytes = std.bytes.Bytes.new()
-        while text.len() < MOST_TEXT {
-            let n: u64 = std.sys.Fs.read_at(fd, text.len(), MOST_TEXT - text.len(), mut text)?
+        while text.len() < most {
+            let n: u64 = std.sys.Fs.read_at(fd, text.len(), most - text.len(), mut text)?
             if n == 0 { break }
         }
         (std.bytes.Bytes.into_vec(move text), st.len)
@@ -139,26 +139,31 @@ fn sheet(path: str, bytes: [u8], size: u64) -> muster.wire.Sheet {
     muster.wire.Sheet { path: path.clone(), note: if cut { "This file is too long to show all of it. Here is how it begins." } else { "" }, lines }
 }
 
-/// One file's text, as it is now.
-pub fn sheet_of(l: Lookout, thread: i64, project: str, path: str, until_ms: i64) -> muster.wire.Sheet
+/// The first `most` bytes of the thread's file `name`, as it is now, and how long the file is.
+fn bytes_of(l: Lookout, thread: i64, project: str, name: str, most: u64, until_ms: i64) -> (Vec<u8>, u64)
     needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error, Unseen }
 {
-    let name: str = inner_path(path)?
     if is_hidden(name) { fail unseen(HIDDEN) }
     match l.ground(thread, project, until_ms)? {
-        .Copy { folder, .. } | .Plain { folder, .. } => {
-            let (bytes, size): (Vec<u8>, u64) = read_inside(folder, name)?
-            sheet(name, bytes, size)
-        },
+        .Copy { folder, .. } | .Plain { folder, .. } => read_inside(folder, name, most)?,
         .Commits { tip, .. } => {
             let r: Room = l.room(thread, "look", project, "", tip.len() == 64, until_ms)?
             let found: Vec<(muster.wire.Leaf, str)> = read_tree(r.git(["ls-tree", "-z", "-l", tip.clone(), "--", name.clone()], 100_000)?.out)
             if found.len() != 1 { fail unseen("It is not in the commits that are here.") }
             if found[0].0.kind == "folder" { fail unseen("This is a folder.") }
             if found[0].0.kind == "link" { fail unseen("This is a link to another place. Muster does not follow links.") }
-            let said: Said = r.git(["cat-file", "blob", found[0].1.clone()], MOST_TEXT)?
+            let said: Said = r.git(["cat-file", "blob", found[0].1.clone()], most)?
             if !said.ok { fail unseen("Muster could not read this file.") }
-            sheet(name, said.out, found[0].0.size.to_u64())
+            (said.out.clone(), found[0].0.size.to_u64())
         },
     }
+}
+
+/// One file's text.
+pub fn sheet_of(l: Lookout, thread: i64, project: str, path: str, until_ms: i64) -> muster.wire.Sheet
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error, Unseen }
+{
+    let name: str = inner_path(path)?
+    let (bytes, size): (Vec<u8>, u64) = bytes_of(l, thread, project, name, MOST_TEXT, until_ms)?
+    sheet(name, bytes, size)
 }

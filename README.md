@@ -183,7 +183,26 @@ the table above that the server has, which is told what the thread's log says.
 
 A thread says how many files its agent changed, and how many lines came and went. Press that to see them:
 each file with its changes line by line, and what stayed the same folded away. **Files** shows everything
-in the thread's folder, as plain text to read. Paths and the branch's name can be copied.
+in the thread's folder: pictures as pictures, the rest as plain text to read. Paths and the branch's name can
+be copied.
+
+An agent shows a picture in what it says by writing `![what it shows](path/to/picture.png)`, with a file from its
+folder: PNG, JPEG, GIF (the first image), WebP, BMP or SVG. Press it to see it large; on the iPhone you can zoom,
+share and save it. A picture is as it is now, not as it was when the agent wrote about it. A large one is made
+smaller for the way, to 3 MB. SVG files are drawn by macOS, so a server on Linux says that it cannot show them.
+Muster never fetches a picture from the web: it stays a link.
+
+You can show an agent something too. Press the picture button under what you write: on the iPhone it opens your
+photos or the camera, on the Mac a window to choose files. Or paste a screenshot, and on the Mac copied files as
+well. A message takes up to 8 pictures, and can do without words.
+
+- **The agent gets them as files** in `.attachments` in its thread's folder, and is told their names. Git does
+  not see that folder, so they never end up in a commit.
+- **A picture is made ready on your device:** upright, at most 2048 dots on its longer side and 3 MB. Where and
+  with what it was taken is removed. Screenshots stay PNG while they are small enough; the rest becomes JPEG.
+- **Whoever can see the thread can see its pictures.** The server keeps them in `attachments` in the data folder,
+  and removes what was attached but not sent after a day.
+- The board and schedules take words only, and so does a server from before this. The app says so.
 
 - **Everything counts since the branch began**, committed or not, new files too, whichever command made
   them. Files that Git ignores do not count, but you can read them.

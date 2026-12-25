@@ -2,7 +2,7 @@
 namespace muster.pictures
 
 /// The screens that show it, on the Mac and on the phone.
-pub const ANSWERS: [str; 7] = ["answer", "answer-marks", "answer-links", "answer-wide", "answer-half", "answer-draft", "inbox-answer"]
+pub const ANSWERS: [str; 11] = ["attach", "attach-new", "attach-sending", "answer", "answer-picture", "answer-marks", "answer-links", "answer-wide", "answer-half", "answer-draft", "inbox-answer"]
 
 const COMPARED: str = """
 ## Where the time goes
@@ -105,12 +105,86 @@ The numbers for each region:
 | us-east | 91,
 """
 
+const PICTURED: str = """
+The import is back to normal. This is the last day, hour by hour:
+
+![Rows loaded in each hour of the last day](out/rows.png)
+
+The shop on a phone, before and after:
+
+![The shop on a phone](out/phone.png)
+
+![The old checkout](out/old.png)
+
+![](out/late.png)
+"""
+
+/// Bars that grow, as a picture of `w` by `h` dots.
+fn bars(w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h { for x in 0..w {
+        let n: u64 = x * 12 / w
+        let tall: u64 = h / 8 + (n * 7 % 12) * h / 18
+        let on: bool = x * 12 % w > w / 8 && x * 12 % w < w - w / 8 && h - y < tall && h - y > h / 20
+        out.push(if on { 32 } else { 238 })
+        out.push(if on { (110 + n * 9).to_u8() } else { 242 })
+        out.push(if on { 128 } else { 240 })
+        out.push(255)
+    } }
+    out
+}
+
+/// The pictures of that answer: two that are there, one that is gone and one on its way.
+fn hung(entry: i64) -> muster.app.Gallery {
+    muster.app.Gallery { thread: 1, all: [
+        muster.app.Painting { entry, path: "out/rows.png", at: "out/rows.png", frame: muster.app.Frame { w: 1200.0, h: 520.0 }, dots: bars(1200, 520), state: .Settled },
+        muster.app.Painting { entry, path: "out/phone.png", at: "out/phone.png", frame: muster.app.Frame { w: 390.0, h: 844.0 }, dots: bars(390, 844), state: .Settled },
+        muster.app.Painting { entry, path: "out/old.png", frame: muster.app.Frame { why: "It is not there any more." }, state: .Settled },
+        muster.app.Painting { entry, path: "out/late.png", state: .Asked },
+    ] }
+}
+
 /// A reply with short lines, a long one and a path that is wider than the composer of a phone.
 const DRAFT: str = "Yes, build it tonight. Two things first:\n\n- keep the old index until the counts match, and tell me when they do not\n- log to /var/log/storefront/import/2026-12-24/prices_sku_region.concurrently.log\n\nThen merge it."
 
+/// Some of those pictures in what is being written, and others on their way.
+fn clips(slot: i64, n: u64) -> Vec<muster.app.Clip> { [muster.app.Clip { id: i.to_i64() + 1, slot, side: 180 + i * 20, dots: bars(180 + i * 20, 180 + i * 20) } for i in 0..n] }
+
+fn attached(list: [(str, i64, i64)]) -> str { std.json.encode<Vec<muster.wire.Attached>>([muster.wire.Attached { id: "", path: ".attachments/${x.0}", w: x.1, h: x.2 } for x in list]) }
+
+/// People showing something to each other and to the agent: one picture with words, three without, and a note.
+fn exchange() -> muster.wire.Thread {
+    muster.wire.Thread { id: 1, turn: 3, steps: [], approvals: [], since_ms: 0, doing: "", entries: [
+        event(1, "message", "Mira Okafor", "The total is cut off on my phone. Can you make it fit?", attached([("phone.png", 390, 844)]), 0, 9),
+        event(5, "finish", "Agent", "It fits now. The total moves to a line of its own when the screen is narrower than 400 points.", "", 94_000, 7),
+        event(6, "message", "Mira Okafor", "", attached([("rows.png", 1200, 520), ("phone.png", 390, 844), ("late.png", 900, 900)]), 0, 5),
+        event(7, "note", "Tomás Rey", "This is how it looked before.", attached([("old.png", 1100, 620)]), 0, 4),
+    ] }
+}
+
+/// The pictures of that exchange, as far as they have come.
+fn exchanged() -> muster.app.Gallery {
+    let g: muster.app.Gallery = muster.app.Gallery { thread: 1 }
+    for p in hung(6).all { if p.path != "out/old.png" { g.all.push(muster.app.Painting { path: p.path.replace("out/", ".attachments/"), ..p.clone() }) } }
+    g.all.push(muster.app.Painting { entry: 1, path: ".attachments/phone.png", frame: muster.app.Frame { w: 390.0, h: 844.0 }, dots: bars(390, 844), state: .Settled })
+    g.all.push(muster.app.Painting { entry: 7, path: ".attachments/old.png", frame: muster.app.Frame { why: "It is not there any more." }, state: .Settled })
+    g
+}
+
+/// The app with pictures in a message: sent ones, some that are being added, or the first of a new thread.
+fn show_attached(mut s: muster.app.State, name: str) {
+    if name == "attach-new" { s.page = .New; s.writing_to = 0; s.draft = muster.app.Draft.new("Make the checkout look like this."); s.clips = clips(0, 6); s.coming = 2; return }
+    s.page = .Thread
+    s.open = 1
+    s.thread = .Some(exchange())
+    s.gallery = exchanged()
+    if name == "attach" { s.clips = clips(1, 2); s.draft = muster.app.Draft.new("And these two?"); s.draft.focused = true }
+    if name == "attach-sending" { s.sending = [1] }
+}
+
 /// One of the answers above, as the end of a turn.
 fn answered(name: str) -> muster.wire.Thread {
-    let body: str = match name { "answer-marks" => MARKS, "answer-links" => LINKS, "answer-wide" => WIDE, "answer-half" => HALF, _ => COMPARED }
+    let body: str = match name { "answer-marks" => MARKS, "answer-links" => LINKS, "answer-wide" => WIDE, "answer-half" => HALF, "answer-picture" => PICTURED, _ => COMPARED }
     muster.wire.Thread {
         id: 1, turn: 3, steps: [], approvals: [], since_ms: 0, doing: "",
         entries: [event(1, "message", "Mira Okafor", "Why did last night’s import take six hours?", "", 0, 9), event(5, "finish", "Agent", body.trim(), "", 94_000, 4)],
@@ -123,5 +197,6 @@ fn show_answer(mut s: muster.app.State, name: str) {
     s.page = .Thread
     s.open = 1
     s.thread = .Some(answered(name))
+    if name == "answer-picture" { s.gallery = hung(5) }
     if name == "answer-draft" { s.draft = muster.app.Draft.new(DRAFT); s.draft.focused = true }
 }

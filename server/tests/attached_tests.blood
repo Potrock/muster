@@ -1,0 +1,170 @@
+/// Pictures that people attach: how they arrive, who may send them, and that the agent gets them.
+namespace muster.tests
+
+/// Sends `file` the way the app does, `size` bytes at a time.
+fn send_file(kept: str, member: i64, file: [u8], size: u64) -> str needs { std.sys.Fs, std.sys.Random } fails { muster.Refused, std.sys.IoError, std.os.Errno } {
+    let id: str = ""
+    let from: u64 = 0
+    while from < file.len() {
+        let to: u64 = std.num.min<u64>(from + size, file.len())
+        id = muster.take_piece(kept, member, muster.wire.Piece { id, from: from.to_i64(), data: std.enc.base64_str(file[from..to], .Standard), last: to == file.len() })?
+        from = to
+    }
+    id
+}
+
+/// Why a picture was turned down.
+fn turned_down(kept: str, member: i64, p: muster.wire.Piece) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    try { let _ = muster.take_piece(kept, member, p)?; "" } catch { muster.Refused.Invalid { why } => why, muster.Refused.SignedOut | muster.Refused.Missing | muster.Refused.TooLate => "missing", _ => ? }
+}
+
+fn why_unsent(kept: str, member: i64, ids: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { muster.attach(kept, member, ids)? } catch { muster.Refused.Invalid { why } => why, muster.Refused.SignedOut | muster.Refused.Missing | muster.Refused.TooLate => "missing", _ => ? }
+}
+
+test "a picture arrives in pieces and is whole at the end, and only its owner can send it" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("muster-attached") { root =>
+            let kept: str = "$root/kept"
+            let file: Vec<u8> = plate(60, 40, true)?
+            let id: str = send_file(kept, 1, file, 1_000)?
+            assert std.sys.Fs.read("$kept/$id.png")? == file
+            assert !std.sys.Fs.exists("$kept/$id.part")?
+            let list: Vec<muster.wire.Attached> = muster.wire.attached("message", muster.attach(kept, 1, [id.clone(), id.clone()])?)
+            assert list.len() == 1 && list[0].w == 60 && list[0].h == 40 && list[0].path.starts_with(".attachments/picture-") && list[0].path.ends_with(".png")
+            assert why_unsent(kept, 2, [id.clone()])?.contains("Attach it again")
+            assert why_unsent(kept, 11, [id.clone()])?.contains("Attach it again")
+            for odd in ["", "1-", "1-../../../etc/hosts", "1-0123456789abcdeg", "1-0123456789ABCDEF", "1-0123456789abcdef"] { assert why_unsent(kept, 1, [odd.clone()])?.contains("Attach it again") }
+            assert why_unsent(kept, 1, [id.clone() for _ in 0..9])?.contains("up to 8")
+            assert muster.attach(kept, 1, [])? == ""
+        }?
+    }
+}
+
+test "a piece that does not fit, a file that is no picture and one that is too large are turned down" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("muster-attached") { root =>
+            let kept: str = "$root/kept"
+            let some: str = std.enc.base64_str(plate(30, 30, true)?[0..500], .Standard)
+            let id: str = muster.take_piece(kept, 1, muster.wire.Piece { data: some.clone() })?
+            // Again, too far on, somebody else's, one nobody began, and one that would be another file.
+            assert turned_down(kept, 1, muster.wire.Piece { id: id.clone(), from: 0, data: some.clone() })?.contains("one piece")
+            assert turned_down(kept, 1, muster.wire.Piece { id: id.clone(), from: 900, data: some.clone() })?.contains("one piece")
+            assert turned_down(kept, 2, muster.wire.Piece { id: id.clone(), from: 500, data: some.clone() })?.contains("one piece")
+            assert turned_down(kept, 1, muster.wire.Piece { id: "1-0123456789abcdef", from: 0, data: some.clone() })?.contains("one piece")
+            assert turned_down(kept, 1, muster.wire.Piece { id: "../x", from: 0, data: some.clone() })?.contains("one piece")
+            assert turned_down(kept, 1, muster.wire.Piece { data: "not base64!" })?.contains("one piece")
+            assert turned_down(kept, 1, muster.wire.Piece { data: std.enc.base64_str("hello there", .Standard), last: true })?.contains("not a picture")
+            assert turned_down(kept, 1, muster.wire.Piece { data: std.enc.base64_str([7u8 for _ in 0..3_000_001], .Standard) })?.contains("too large")
+            assert turned_down("", 1, muster.wire.Piece { data: some.clone() })?.contains("does not take")
+            // Only the one that was begun properly is still there.
+            assert std.sys.Fs.list(kept)?.len() == 1
+        }?
+    }
+}
+
+test "a message with pictures reaches the agent with the files in its folder, and Git does not see them" {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } {
+        std.test.with_temp_dir("muster-attached") { root =>
+            let c: Crew = crew()?
+            set_stage(root)?
+            let o: muster.Office = office(root, 1_000)
+            o.kept = "$root/kept"
+            let file: Vec<u8> = plate(60, 40, true)?
+            let first: str = muster.attach(o.kept, c.ana, [send_file(o.kept, c.ana, file, 5_000)?])?
+            // Nothing but a picture is a message too.
+            let t: i64 = muster.open_thread(muster.Opening { project: c.project, owner: c.ana, title: "", prompt: "  ", detail: first.clone(), agent: "claude" })?
+            assert muster.thread_by_id(t)?.title == "A picture"
+            assert attend_next(o)?
+            let folder: str = "$root/work/thread-$t"
+            let one: muster.wire.Attached = muster.wire.attached("message", first)[0].clone()
+            assert std.sys.Fs.read("$folder/${one.path}")? == file
+            assert std.sys.Fs.read_text("$root/prompts")?.contains("A picture is attached to this message, in your folder: ${one.path} (60 by 40)")
+            assert git(folder, "git init -q . 2>/dev/null; git status --porcelain")?.trim() == ""
+
+            // A second message, after the agent put a link where the pictures go and changed the first.
+            std.sys.Fs.make_dir_all("$root/elsewhere")?
+            shell("rm -r $folder/.attachments && ln -s $root/elsewhere $folder/.attachments", root)?
+            let more: str = muster.attach(o.kept, c.ana, [send_file(o.kept, c.ana, plate(5, 5, false)?, 5_000)?, send_file(o.kept, c.ana, plate(6, 6, false)?, 5_000)?])?
+            muster.say(c.ana, t, "Compare these", true, more)?
+            assert attend_next(o)?
+            let told: str = std.sys.Fs.read_text("$root/prompts")?
+            assert told.contains("Compare these") && told.contains("2 pictures are attached to this message")
+            assert std.sys.Fs.list("$root/elsewhere")?.len() == 0
+            for a in muster.wire.attached("message", more) { assert std.sys.Fs.exists("$folder/${a.path}")? }
+            assert std.sys.Fs.read("$folder/${one.path}")? == file
+
+            // People see what was sent, whatever is in the folder, and only in its own thread.
+            std.sys.Fs.write("$folder/${one.path}", plate(9, 9, false)?)?
+            let l: muster.Lookout = muster.Lookout.of(o, "$root/looks")
+            l.muster = ""
+            let p: muster.wire.Picture = muster.picture_of(l, t, "", one.path, soon())?
+            assert p.w == 60 && p.h == 40
+            std.sys.Fs.remove_tree(folder)?
+            assert muster.picture_of(l, t, "", one.path, soon())?.w == 60
+            let other: i64 = asked_of_claude(c, "Something else")?
+            assert try { let _ = muster.picture_of(l, other, "", one.path, soon())?; false } catch { muster.Unseen.Unseen { .. } => true, _ => ? }
+        }?
+    }
+}
+
+test "in a sandbox the pictures go to the agent's folder there, once" {
+    provide { std.sys.Host, sql.sqlite.Memory, News } {
+        std.test.with_temp_dir("muster-attached") { root =>
+            provide { Folder(root) } {
+                let c: Crew = crew()?
+                set_stage(root)?
+                let o: muster.Office = away_office(root)
+                o.kept = "$root/kept"
+                let file: Vec<u8> = plate(60, 40, true)?
+                let detail: str = muster.attach(o.kept, c.ana, [send_file(o.kept, c.ana, file, 5_000)?])?
+                let t: i64 = muster.open_thread(muster.Opening { project: c.project, owner: c.ana, title: "", prompt: "What is this?", detail: detail.clone(), agent: "claude" })?
+                assert attend_next(o)?
+                let at: str = "$root/box/work/${muster.wire.attached("message", detail)[0].path}"
+                assert std.sys.Fs.read(at)? == file
+                let made: std.sys.Stat = std.sys.Fs.lstat(at)?
+                muster.say(c.ana, t, "And now?", true)?
+                assert attend_next(o)?
+                assert std.sys.Fs.lstat(at)?.changed == made.changed
+                assert !std.sys.Fs.exists("$root/work/pictures-$t")?
+            }
+        }?
+    }
+}
+
+test "pictures go up and out over the API, and a message without words needs one" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("muster-attached") { root =>
+            provide { std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")], kept: "$root/kept" }), muster.wire.Api.Http.App, http.Call.Loopback } {
+                let c: Crew = crew()?
+                let (ana, ben): (str, str) = (pass_for("ana")?, pass_for("ben")?)
+                let data: str = std.enc.base64_str(plate(12, 8, false)?, .Standard)
+                let id: str = api().attach(ana, muster.wire.Piece { data: data.clone(), last: true })?.id
+                let made: muster.wire.Made = api().open(ana, muster.wire.NewThread { project: c.project, prompt: "", pictures: [id.clone()] })?
+                api().say(made.id, ana, muster.wire.Say { body: "", to_agent: false, pictures: [id.clone()] })?
+                let list: Vec<muster.wire.Entry> = api().desk(ana, made.id)?.thread[0].entries.clone()
+                assert [muster.wire.attached(e.kind, e.detail).len() for e in list] == [1, 1] && list[0].body == "" && list[1].kind == "note"
+                assert try { api().say(made.id, ana, muster.wire.Say { body: " " })?; 200 } catch { e => refusal(e).0 } == 400
+                assert try { api().say(made.id, ben, muster.wire.Say { body: "Mine", pictures: [id.clone()] })?; 200 } catch { e => refusal(e).0 } == 400
+                assert try { let _ = api().attach("", muster.wire.Piece { data: data.clone(), last: true })?; 200 } catch { e => refusal(e).0 } == 401
+            }
+        }?
+    }
+}
+
+test "what was attached and never sent goes after a day, and what was sent stays" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-attached") { root =>
+            let c: Crew = crew()?
+            let kept: str = "$root/kept"
+            assert muster.sweep_attached(kept)? == 0
+            let (sent, unsent, new): (str, str, str) = (send_file(kept, c.ana, plate(4, 4, false)?, 9_000)?, send_file(kept, c.ana, plate(5, 4, false)?, 9_000)?, send_file(kept, c.ana, plate(6, 4, false)?, 9_000)?)
+            let half: str = muster.take_piece(kept, c.ana, muster.wire.Piece { data: "AAAA" })?
+            let t: i64 = asked_of_claude(c, "Look")?
+            muster.say(c.ana, t, "", true, muster.attach(kept, c.ana, [sent.clone()])?)?
+            shell("cd $kept && touch -t 202001010000 $sent.png $unsent.png $half.part", root)?
+            assert muster.sweep_attached(kept)? == 2
+            assert std.sys.Fs.exists("$kept/$sent.png")? && std.sys.Fs.exists("$kept/$new.png")? && !std.sys.Fs.exists("$kept/$unsent.png")?
+        }?
+    }
+}

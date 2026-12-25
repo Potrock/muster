@@ -6,7 +6,7 @@ fn turned_away(key: str) -> (u16, str) needs { http.Call } {
 }
 
 test "a code lets one phone in as whoever made it, and the Mac hears of it" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.Http.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.Fs.Empty, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.Http.App, http.Call.Loopback } {
         let _ = crew()?
         let ana: str = pass_for("ana")?
         assert api().invited(ana)? == muster.wire.Invite {}
@@ -27,7 +27,7 @@ test "a code lets one phone in as whoever made it, and the Mac hears of it" {
 }
 
 test "a code stops working when it is old, replaced, taken back, or its member gets a new key" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.Http.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.Fs.Empty, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.Http.App, http.Call.Loopback } {
         let c: Crew = crew()?
         let ana: str = pass_for("ana")?
         let first: str = api().invite(ana)?.code
@@ -52,7 +52,7 @@ test "a code stops working when it is old, replaced, taken back, or its member g
 }
 
 test "only somebody who is signed in can make a code, see it or take it back" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.Http.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.Fs.Empty, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.Http.App, http.Call.Loopback } {
         let _ = crew()?
         for pass in ["", "Bearer ", "Bearer nope"] {
             assert (try { let _ = api().invite(pass)?; 200 } catch { e => refusal(e).0 }) == 401

@@ -57,10 +57,18 @@ pub enum Msg {
     ProjectForm(bool),
     AddProject,
     CopyText(str),
+    /// Asks for pictures to go with the message, or takes in the ones that were chosen, or takes one out.
+    Attach,
+    Attached(Vec<Clip>),
+    Detach(i64),
+    /// So many more pictures are being fetched, or fewer when it is negative.
+    Coming(i64),
     /// Opens a page that an agent wrote the address of.
     Visit(str),
     /// Looks into the open thread's folder.
     Peek(Glance),
+    /// Shows a picture large, by the event that has it and its file. One that is not there yet is asked for again.
+    Enlarge(i64, str),
     /// Shows a channel of the board, or everything under one when it ends in `/`, or all of them when empty.
     Channel(str),
     OpenTopic(i64),
@@ -115,10 +123,16 @@ pub struct State {
     pub unfolded: Vec<i64> = [],
     /// What is known of the open thread's folder.
     pub peek: Peek = Peek {},
+    pub gallery: Gallery = Gallery {},
     pub draft: Draft = Draft.new(""),
     /// Unsent words for threads other than the one being written to. 0 is the new thread.
     pub kept: Vec<(i64, str)> = [],
     pub writing_to: i64 = 0,
+    /// The pictures of every unsent message, how many are still being fetched, and the drafts that are being sent with some.
+    pub clips: Vec<Clip> = [],
+    pub last_clip: i64 = 0,
+    pub coming: i64 = 0,
+    pub sending: Vec<i64> = [],
     pub to_agent: bool = true,
     pub into: i64 = 0,
     pub private: bool = false,
@@ -407,10 +421,12 @@ priv fn State.neighbour(s: State, by: i64) -> i64 {
 
 priv fn State.send(mut s: State) {
     let body: str = s.draft.text().trim().clone()
-    if body.len() == 0 { return }
+    if body.len() == 0 && !s.can_attach() || !s.is_ready() { return }
+    // What went wrong the last time is no longer news.
+    s.notice = ""
     if s.page == .New {
         if s.into == 0 { s.notice = "Choose a project first."; return }
-        s.do(.Open { ask: muster.wire.NewThread { project: s.into, prompt: body, private: s.private, run: s.run_here() } })
+        s.do(.Open { ask: muster.wire.NewThread { project: s.into, prompt: body, private: s.private, run: s.run_here() }, clips: s.take_clips(0) })
         s.run = muster.wire.Run {}
     } else if s.page == .Schedules {
         if s.into == 0 { s.notice = "Choose a project first."; return }
@@ -428,7 +444,7 @@ priv fn State.send(mut s: State) {
     } else {
         let thread: i64 = s.subject()
         if thread == 0 { return }
-        s.do(.Say { thread, ask: muster.wire.Say { body, to_agent: s.to_agent } })
+        s.do(.Say { thread, ask: muster.wire.Say { body, to_agent: s.to_agent }, clips: s.take_clips(thread) })
         s.to_end = true
     }
     let focused: bool = s.draft.focused
@@ -471,23 +487,29 @@ priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
         .SignedOut { why } => { s.pairing = Pairing {}; s.move_place("", ""); s.peek = Peek {}; s.keep = .Some(""); s.starting = false; s.signing_in = false; s.notice = why; s.turn_to(.SignIn); s.desk = nothing(); s.thread = .None; s.open = 0 },
         .Offline { yes } => s.offline = yes,
         .Sighted { ask, sight } => s.sighted(ask, move sight),
+        .Painted { ask, shot } => s.painted(ask, move shot),
         .Dark { yes } => s.dark = yes,
         .Doors { logins } => s.hear_doors(logins),
         .Pair { what } => s.hear_pair(move what),
+        .Sent { slot } => s.sent(slot),
         .Found { text, found } => if text == s.find.trim() { s.found = found; s.found_for = text },
         .Opened { thread } => { s.turn_to(.Thread); s.draft.focused = false; s.keep_typing = true; s.open = thread; s.writing_to = thread; s.thread = .None; s.unfolded = []; s.to_end = true; },
         .Refused { why, deed } => {
             s.notice = why
             match deed {
-                .Open { ask } => s.run = ask.run.clone(),
+                .Open { ask, .. } => s.run = ask.run.clone(),
                 .AddSchedule { ask } => s.run = ask.run.clone(),
                 .ChooseRun { thread, was, .. } => s.set_run(thread, was),
                 .Door { what: .Begin, .. } => s.doors.entering = "",
                 _ => {},
             }
             // Give the words back rather than losing them.
-            let words: str = match deed { .Say { ask, .. } => ask.body.clone(), .Open { ask } => ask.prompt.clone(), .AddSchedule { ask } => ask.prompt.clone(), .Board { what: .Post { ask } } => ask.body.clone(), .Board { what: .Reply { body, .. } } => body.clone(), .Board { what: .Edit { body, .. } } => body.clone(), _ => "" }
-            if words.len() > 0 && s.draft.is_blank() { let on: bool = s.draft.focused; s.draft = Draft.new(words); s.draft.focused = on }
+            let words: str = match deed { .Say { ask, .. } => ask.body.clone(), .Open { ask, .. } => ask.prompt.clone(), .AddSchedule { ask } => ask.prompt.clone(), .Board { what: .Post { ask } } => ask.body.clone(), .Board { what: .Reply { body, .. } } => body.clone(), .Board { what: .Edit { body, .. } } => body.clone(), _ => "" }
+            // A message goes back to where it was written, which may not be on screen any more.
+            let from: i64 = match deed { .Say { thread, .. } => thread, .Open { .. } => 0, _ => s.writing_to }
+            match deed { .Say { clips, .. } => s.give_back(clips), .Open { clips, .. } => s.give_back(clips), _ => {} }
+            if from != s.writing_to { if words.len() > 0 && !s.kept.any({ k => k.0 == from }) { s.kept.push((from, words)) } }
+            else if words.len() > 0 && s.draft.is_blank() { let on: bool = s.draft.focused; s.draft = Draft.new(words); s.draft.focused = on }
         },
         .Seen { view, board } => {
             let here: bool = match s.page { .Board => !view.tasks && view.topic == 0 && view.channel == s.channel, .Tasks => view.tasks && view.channel == s.channel, .Topic => view.topic == s.topic, _ => false }
@@ -522,6 +544,7 @@ priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
             if s.page == .Thread && s.active && s.card(s.open) is .Some(c) && c.unread && c.follows { s.do(.Mark { thread: s.open, mark: "read" }) }
             s.read_board()
             s.keep_looking()
+            s.hang_all()
             if first && s.page == .Inbox { cmds.focus(ui.Id.none()) }
         },
     }
@@ -573,7 +596,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             },
         },
         .Send => {
-            let blank: bool = s.draft.is_blank()
+            let blank: bool = !s.is_ready()
             s.send()
             // The next thread in the inbox answers to number keys right away.
             if !blank && s.page == .Inbox { cmds.focus(ui.Id.none()) }
@@ -684,8 +707,13 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.watch_form = false
         },
         .CopyText(text) => s.wish = .Copy { text },
+        .Attach => if s.can_attach() { if s.clips_here() < MOST_CLIPS { s.wish = .Pictures } else { s.notice = "A message can have up to $MOST_CLIPS pictures." } },
+        .Attached(list) => s.attach(move list),
+        .Detach(id) => s.detach(id),
+        .Coming(n) => s.coming = std.num.max(0, s.coming + n),
         .Visit(link) => if address(link) is .Some(page) { s.wish = .Open { link: page, copy: "" } },
         .Peek(what) => s.glance(move what),
+        .Enlarge(entry, path) => s.enlarge(entry, path),
         .SignIn => if s.key.trim().len() > 0 && !s.signing_in { s.signing_in = true; s.notice = ""; s.jobs.push(.SignIn { address: s.address.clone(), key: s.key.clone() }) },
         .SignOut => {
             s.jobs.push(.SignOut)
@@ -693,6 +721,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             // Whoever signs in next must not find this member's unsent words or searches.
             s.draft = Draft.new("")
             s.kept = []
+            s.drop_clips()
             s.writing_to = 0
             s.find = ""
             s.found = []

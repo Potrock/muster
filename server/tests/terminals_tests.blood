@@ -13,7 +13,7 @@ test "only the first member may, unless the settings say otherwise" {
 }
 
 test "the app is told whether this member may open one" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")], terminals: .First }), muster.wire.Api.Http.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.Fs.Empty, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")], terminals: .First }), muster.wire.Api.Http.App, http.Call.Loopback } {
         let _ = crew()?
         assert api().desk(pass_for("ana")?, 0)?.terminals
         assert !api().desk(pass_for("ben")?, 0)?.terminals

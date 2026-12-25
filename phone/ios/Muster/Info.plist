@@ -17,7 +17,8 @@
   <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
   <key>UIBackgroundModes</key><array><string>fetch</string></array>
   <key>BGTaskSchedulerPermittedIdentifiers</key><array><string>app.muster.news</string></array>
-  <key>NSCameraUsageDescription</key><string>Muster reads the code your Mac shows, to connect this iPhone.</string>
+  <key>NSPhotoLibraryAddUsageDescription</key><string>Muster saves a picture to your photos when you choose Save Image.</string>
+  <key>NSCameraUsageDescription</key><string>Muster reads the code your Mac shows, to connect this iPhone, and takes the photos you add to a message.</string>
   <key>CFBundleURLTypes</key>
   <array><dict>
     <key>CFBundleURLName</key><string>app.muster.join</string>

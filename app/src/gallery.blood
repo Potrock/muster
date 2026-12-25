@@ -1,0 +1,299 @@
+/// The pictures of the open thread: which there are, asking the server for them one at a time, and drawing them.
+///
+/// They are only ever held here, for as long as their thread is open. What draws the window keeps a copy for
+/// itself, so every picture is handed to it once and has to be given back.
+namespace muster.app
+
+/// What is known of a picture where it is shown. The size is in dots, and 0 until it is there.
+@derive(Eq, Show)
+pub struct Frame {
+    pub w: f32 = 0.0,
+    pub h: f32 = 0.0,
+    pub image: ui.ImageId = ui.ImageId.none(),
+    /// Why it cannot be seen, in a sentence.
+    pub why: str = "",
+}
+
+/// A picture that arrived: the file, and what is in it, four bytes a dot.
+pub struct Shot { pub path: str = "", pub w: u64 = 0, pub h: u64 = 0, pub file: Vec<u8> = [], pub dots: Vec<u8> = [], pub why: str = "" }
+
+/// One place where a picture is shown: an event of the thread, or [[ON_PAGE]] for the page that shows a file.
+pub struct Painting {
+    pub entry: i64,
+    /// Where it is, in the agent's words and in the server's.
+    pub path: str,
+    pub at: str = "",
+    pub frame: Frame = Frame {},
+    pub file: Vec<u8> = [],
+    /// What is in it, until the window has taken it over.
+    pub dots: Vec<u8> = [],
+    pub state: Wait = .Waits,
+    /// Somebody asked for this one, so it stays when others have to go.
+    pub kept: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Wait { Waits, Asked, Settled }
+
+pub struct Gallery {
+    pub thread: i64 = 0,
+    pub all: Vec<Painting> = [],
+    /// What the window can let go of.
+    pub worn: Vec<ui.ImageId> = [],
+}
+
+pub const ON_PAGE: i64 = -1
+/// How many pictures of a thread are asked for, the newest first, and how many dots are held. That is 160 MB.
+const MOST_HUNG: u64 = 40
+const MOST_DOTS: f32 = 40_000_000.0
+const NO_ROOM: str = "There is no room to show this picture."
+const PUT_AWAY: str = "Press to load this older picture."
+
+/// Whether a file is a picture by its name, and in the thread's folder as far as can be told from here. Nothing is ever fetched from elsewhere.
+pub fn is_picture(path: str) -> bool {
+    let p: str = std.text.ascii_lower_str(path.trim())
+    if p.contains("://") && !p.starts_with("file://") || p.starts_with("data:") { return false }
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"].any({ e => p.ends_with(e) })
+}
+
+/// The files of the pictures that a message shows.
+pub fn pictures_in(source: str) -> Vec<str> {
+    if !source.contains("![") { return [] }
+    let out: Vec<str> = []
+    for b in blocks(source) { if b.shape == .Picture && !out.contains(b.picture) { out.push(b.picture.clone()) } }
+    out
+}
+
+/// What is known of the pictures of an event.
+pub fn State.frames(s: State, entry: i64) -> Vec<(str, Frame)> { [(p.path.clone(), p.frame.clone()) for p in s.gallery.all if p.entry == entry] }
+
+fn frame_in(frames: [(str, Frame)], path: str) -> Frame {
+    for (at, f) in frames { if at == path { return f.clone() } }
+    Frame {}
+}
+
+priv fn Gallery.find(g: Gallery, entry: i64, path: str) -> Option<u64> {
+    for i in 0..g.all.len() { if g.all[i].entry == entry && g.all[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// Takes one down.
+priv fn Gallery.drop(mut g: Gallery, i: u64) {
+    if !g.all[i].frame.image.is_none() { g.worn.push(g.all[i].frame.image) }
+    let _ = g.all.remove(i) catch { NotFound => return }
+}
+
+/// Leaves nothing of a thread that is not open any more.
+priv fn State.clear_walls(mut s: State) {
+    if s.gallery.thread == s.open { return }
+    while s.gallery.all.len() > 0 { s.gallery.drop(s.gallery.all.len() - 1) }
+    s.gallery.thread = s.open
+}
+
+/// Finds the pictures in the open thread, and asks for them.
+fn State.hang_all(mut s: State) {
+    s.clear_walls()
+    let .Some(t) = s.thread else { return }
+    if t.id != s.open { return }
+    let i: u64 = t.entries.len()
+    while i > 0 {
+        i -= 1
+        let e: muster.wire.Entry = t.entries[i]
+        for path in if e.kind == "finish" || e.kind == "reply" { pictures_in(e.body) } else { [a.path.clone() for a in muster.wire.attached(e.kind, e.detail)] } {
+            if s.gallery.find(t.entries[i].id, path) is .Some(_) { continue }
+            let far: bool = s.gallery.all.len() >= MOST_HUNG
+            s.gallery.all.push(Painting { entry: t.entries[i].id, path: path.clone(), frame: Frame { why: if far { PUT_AWAY } else { "" } }, state: if far { .Settled } else { .Waits } })
+        }
+    }
+    s.ask_next()
+}
+
+/// Asks for one picture at a time, so that what a person does never waits behind all of them.
+priv fn State.ask_next(mut s: State) {
+    if s.gallery.all.any({ p => p.state == .Asked }) { return }
+    let next: Option<u64> = .None
+    for i in 0..s.gallery.all.len() {
+        let p: Painting = s.gallery.all[i]
+        if p.state == .Waits && (next is .None || p.kept) { next = .Some(i); if p.kept { break } }
+    }
+    let .Some(i) = next else { return }
+    s.gallery.all[i].state = .Asked
+    s.jobs.push(.Peer { ask: Ask { thread: s.open, what: "picture", path: s.gallery.all[i].path.clone(), entry: s.gallery.all[i].entry } })
+}
+
+/// Asks for the picture that a page shows. What was there stays until the new one comes.
+fn State.ask_page(mut s: State, path: str) {
+    s.clear_walls()
+    let i: u64 = s.gallery.all.len()
+    while i > 0 { i -= 1; if s.gallery.all[i].entry == ON_PAGE && s.gallery.all[i].path != path { s.gallery.drop(i) } }
+    if s.gallery.find(ON_PAGE, path) is .Some(at) { if s.gallery.all[at].state == .Settled { s.gallery.all[at].state = .Waits } }
+    else { s.gallery.all.push(Painting { entry: ON_PAGE, path: path.clone(), kept: true }) }
+    s.ask_next()
+}
+
+/// The server is still looking.
+fn State.still_wanted(mut s: State, ask: Ask, sight: muster.wire.Sight) {
+    if s.gallery.find(ask.entry, ask.path) is .Some(_) { s.jobs.push(.Peer { ask: Ask { ticket: sight.ticket, ..ask.clone() } }) } else { s.ask_next() }
+}
+
+/// Takes in a picture, and puts others away when there are too many.
+fn State.painted(mut s: State, ask: Ask, move shot: Shot) {
+    if ask.thread != s.open || s.gallery.thread != s.open { return }
+    if s.gallery.find(ask.entry, ask.path) is .Some(at) {
+        s.gallery.all[at].state = .Settled
+        if shot.dots.len() == 0 { s.gallery.all[at].frame.why = if shot.why.len() > 0 { shot.why.clone() } else { "It could not be opened." } }
+        else {
+            let more: f32 = shot.w.to_f32() * shot.h.to_f32()
+            if s.gallery.make_room(at, more) {
+                s.gallery.all[at].at = shot.path.clone()
+                s.gallery.all[at].frame = Frame { w: shot.w.to_f32(), h: shot.h.to_f32(), image: s.gallery.all[at].frame.image }
+                s.gallery.all[at].file = shot.file.clone()
+                s.gallery.all[at].dots = std.mem.take(mut shot.dots)
+            } else { s.gallery.all[at].frame.why = PUT_AWAY }
+        }
+    }
+    s.ask_next()
+}
+
+/// Whether there is room for one more. For one that somebody asked for, older ones make way.
+priv fn Gallery.make_room(mut g: Gallery, at: u64, more: f32) -> bool {
+    loop {
+        let held: f32 = more
+        let last: Option<u64> = .None
+        for i in 0..g.all.len() {
+            if i == at || g.all[i].frame.w == 0.0 { continue }
+            held += g.all[i].frame.w * g.all[i].frame.h
+            if !g.all[i].kept || last is .None { last = .Some(i) }
+        }
+        if held <= MOST_DOTS { return true }
+        let .Some(i) = last else { return true }
+        if !g.all[at].kept { return false }
+        if !g.all[i].frame.image.is_none() { g.worn.push(g.all[i].frame.image) }
+        g.all[i] = Painting { entry: g.all[i].entry, path: g.all[i].path.clone(), frame: Frame { why: PUT_AWAY }, state: .Settled }
+    }
+}
+
+/// A press on a picture: the page of its file, or another try when it is not there.
+fn State.enlarge(mut s: State, entry: i64, path: str) {
+    let .Some(i) = s.gallery.find(entry, path) else { return }
+    let p: Painting = s.gallery.all[i]
+    if p.frame.w > 0.0 { if entry != ON_PAGE { let at: str = p.at.clone(); s.glance(.Sheet { path: at }) }; return }
+    if p.state != .Settled { return }
+    s.gallery.all[i].frame.why = ""
+    s.gallery.all[i].kept = true
+    s.gallery.all[i].state = .Waits
+    s.ask_next()
+}
+
+/// Whether the window has pictures to take over or to give back.
+pub fn State.is_hanging(mut s: State) -> bool {
+    s.clear_walls()
+    s.gallery.worn.len() > 0 || s.gallery.all.any({ p => p.dots.len() > 0 }) || s.clips.any({ c => !c.hung })
+}
+
+/// A picture on its way to the window: which one it is, and what the window called the one it takes the place of.
+/// `clip` is set for one that is still to be sent, and 0 for one in the thread.
+pub struct Delivery { pub ix: u64, pub clip: i64 = 0, pub old: ui.ImageId, pub w: u64, pub h: u64, pub dots: Vec<u8> }
+
+/// Every picture that the window does not have yet. [[State.placed]] takes the answer.
+pub fn State.arrivals(mut s: State) -> Vec<Delivery> {
+    let out: Vec<Delivery> = s.gallery.arrivals()
+    for c in mut s.clips { if !c.hung { c.hung = true; out.push(Delivery { ix: 0, clip: c.id, old: c.image, w: c.side, h: c.side, dots: c.dots.clone() }) } }
+    out
+}
+
+/// What the window calls a picture from now on, or nothing when it had no room.
+pub fn State.placed(mut s: State, d: Delivery, id: ui.ImageId) {
+    if d.clip == 0 { s.gallery.placed(d.ix, d.old, id); return }
+    for c in mut s.clips { if c.id == d.clip { c.image = id } }
+}
+
+priv fn Gallery.arrivals(mut g: Gallery) -> Vec<Delivery> {
+    let out: Vec<Delivery> = []
+    for i in 0..g.all.len() {
+        if g.all[i].dots.len() == 0 { continue }
+        let f: Frame = g.all[i].frame.clone()
+        out.push(Delivery { ix: i, old: f.image, w: f.w.to_u64(), h: f.h.to_u64(), dots: std.mem.take(mut g.all[i].dots) })
+    }
+    out
+}
+
+priv fn Gallery.placed(mut g: Gallery, ix: u64, old: ui.ImageId, id: ui.ImageId) {
+    if id.is_none() && !old.is_none() { g.worn.push(old) }
+    let f: Frame = g.all[ix].frame.clone()
+    g.all[ix].frame = if id.is_none() { Frame { why: NO_ROOM } } else { Frame { image: id, ..f } }
+}
+
+/// The window is another one and knows none of the pictures any more.
+pub fn State.hang_anew(mut s: State) {
+    s.gallery.worn = []
+    for c in mut s.clips { c.image = ui.ImageId.none(); c.hung = false }
+    // One that is still on its way to the window has no number yet, and goes to the new one.
+    for p in mut s.gallery.all { if !p.frame.image.is_none() || p.frame.why == NO_ROOM { p.frame = Frame {}; p.dots.clear(); p.state = .Waits } }
+    s.ask_next()
+}
+
+/// Opens what the server sent. This is slow, so it happens on the network's thread.
+fn Shot.of(sight: muster.wire.Sight) -> Shot {
+    if sight.pictures.len() == 0 { return Shot { why: sight.why.clone() } }
+    let p: muster.wire.Picture = sight.pictures[0]
+    let bad: Shot = Shot { why: "The picture arrived damaged." }
+    let file: Vec<u8> = std.enc.base64_decode_vec(p.data, .Standard) catch { _ => return bad }
+    let open: image.Image = image.decode(file, image.Caps.default()) catch { _ => return bad }
+    Shot { path: p.path.clone(), w: open.w.to_u64(), h: open.h.to_u64(), file, dots: open.pixels.clone() }
+}
+
+// ---- drawing ----
+
+/// How large a picture is shown in `width`: a dot is a point, unless that is too much. A tall one keeps to about a screen.
+pub fn hung_size(f: Frame, width: f32, tall: f32) -> (f32, f32) {
+    if f.w <= 0.0 || f.h <= 0.0 { return (width, 0.0) }
+    let by: f32 = std.f32.min(1.0, std.f32.min(width / f.w, tall / f.h))
+    (std.f32.max(1.0, std.f32.round(f.w * by)), std.f32.max(1.0, std.f32.round(f.h * by)))
+}
+
+/// A picture in a message, with a sentence in its place when there is none to see.
+fn set_picture(mut v: ui.View<Msg>, h: Hand, b: Block) -> Sheet {
+    let named: Block = Block { shape: .Para, runs: [Run { text: "Picture: ${b.text}", aside: true }], bead: b.bead }
+    let .Some(f) = b.frame else { return set_words(mut v, h, named) }
+    if f.why.len() > 0 {
+        named.runs[0].text = "Picture: ${b.text}. ${f.why}"
+        let p: Sheet = set_words(mut v, h, named)
+        p.presses.push(Press { x: 0.0, y: 0.0, w: h.w, h: p.h, msg: .Enlarge(h.entry, b.picture.clone()), say: "Load the picture again: ${b.text}", glyph: .None })
+        return p
+    }
+    if f.w == 0.0 || f.image.is_none() {
+        let p: Sheet = Sheet { h: 120.0, rects: [ui.PaintRect { at: ui.Rect.new(0.0, 0.0, h.w, 120.0), fill: h.l.sunken, radius: 10.0 }] }
+        p.put_note(mut v, h, "Loading ${b.text}", 14.0, 0.0, 120.0)
+        p.say(0.0, 120.0, "Loading the picture: ${b.text}")
+        return p
+    }
+    let (w, tall): (f32, f32) = hung_size(f, h.w, std.f32.min(h.w * 1.4, 620.0))
+    Sheet {
+        h: tall,
+        hung: [Hung { x: 0.0, y: 0.0, w, h: tall, image: f.image }],
+        presses: [Press { x: 0.0, y: 0.0, w, h: tall, msg: .Enlarge(h.entry, b.picture.clone()), say: "Picture: ${b.text}", glyph: .None }],
+    }
+}
+
+/// Draws a picture with rounded corners, like everything around it.
+fn hang(mut v: ui.View<Msg>, l: Look, ix: u64, g: Hung) {
+    v.row_at("i", ix, ui.Box { w: pt(g.x + g.w), h: pt(g.y + g.h), pad: ui.Insets { left: g.x, top: g.y } }) { mut v => plate(mut v, l, g.w, g.h, g.image); v.decorative() }
+}
+
+fn plate(mut v: ui.View<Msg>, _l: Look, w: f32, h: f32, image: ui.ImageId) {
+    let short: f32 = if w < h { w } else { h }
+    v.stack("plate", ui.Box { w: pt(w), h: pt(h), style: v.style(ui.Style { radius: if short < 60.0 { short / 6.0 } else { 10.0 }, clip_children: true }) }) { mut v => v.image("dots", ui.Size { w, h }, image) }
+}
+
+/// A picture alone on the page that shows a file.
+pub fn picture_page(mut v: ui.View<Msg>, l: Look, s: State, width: f32, side: f32) {
+    let f: Frame = frame_in(s.frames(ON_PAGE), s.peek.file)
+    let w: f32 = width - 2.0 * side
+    v.col("picture", ui.Box { w: pt(width), pad: ui.Insets.xy(side, 14.0) }) { mut v =>
+        if f.why.len() > 0 { plain(mut v, l, "why", f.why, ROW, 21.0, l.soft, w); return }
+        if f.image.is_none() { v.row("wait", ui.Box { w: pt(w), h: pt(120.0), align: .Center, justify: .Center }) { mut v => spinner(mut v, "spin", 20.0, l.faint) }; return }
+        let (x, y): (f32, f32) = hung_size(f, w, 100_000.0)
+        v.row("b", ui.Box { w: pt(x), h: pt(y) }) { mut v => v.on_click(.Enlarge(ON_PAGE, s.peek.file.clone())); v.describe(0, "Picture: ${name_part(s.peek.file)}"); plate(mut v, l, x, y, f.image) }
+    }
+}

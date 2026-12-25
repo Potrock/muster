@@ -343,14 +343,16 @@ pub struct Opening {
     pub hops: i64 = 0,
     /// Set when a schedule opened it.
     pub automation: i64 = 0,
-    /// Set when it is work from the board: the topic, and its channel in `detail`.
+    /// Set when it is work from the board: the topic, and its channel in `detail`. Of a person's message
+    /// that has the pictures, as [[attach]] puts them.
     pub topic: i64 = 0,
     pub detail: str = "",
 }
 
 pub fn open_thread_in(tx: sql.Tx, o: Opening) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
-    let prompt: str = valid_text(o.prompt, "The message", MAX_BODY)?
-    let title: str = if o.title.trim().len() == 0 { one_line(prompt, 72) } else { clip(o.title.trim(), MAX_TITLE) }
+    let pictures: u64 = muster.wire.attached("message", o.detail).len()
+    let prompt: str = if pictures > 0 && o.prompt.trim().len() == 0 { "" } else { valid_text(o.prompt, "The message", MAX_BODY)? }
+    let title: str = if prompt.len() == 0 { pictures_named(pictures) } else if o.title.trim().len() == 0 { one_line(prompt, 72) } else { clip(o.title.trim(), MAX_TITLE) }
     if tx.scalar<i64>(sql"SELECT count(*) FROM projects WHERE id = ${o.project}")? == 0 {
         fail .Invalid { why: "Choose a project." }
     }
@@ -376,14 +378,14 @@ pub fn open_thread(o: Opening) -> i64 needs { sql.Db, std.sys.Clock } fails { sq
 }
 
 /// A member speaks in a thread. `to_agent` wakes it; otherwise the words are for teammates, and
-/// the agent reads them the next time it works.
-pub fn say(member: i64, thread: i64, body: str, to_agent: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
-    let text: str = valid_text(body, "The message", MAX_BODY)?
+/// the agent reads them the next time it works. `pictures` are as [[attach]] puts them.
+pub fn say(member: i64, thread: i64, body: str, to_agent: bool, pictures: str = "") needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let text: str = if pictures.len() > 0 && body.trim().len() == 0 { "" } else { valid_text(body, "The message", MAX_BODY)? }
     let _ = thread_for(.Member { id: member }, thread)?
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let kind: str = if to_agent { "message" } else { "note" }
         // A note asks the others to look; a message to the agent does not need them yet.
-        let note: Note = Note { thread, kind, body: text, member }
+        let note: Note = Note { thread, kind, body: text, member, detail: pictures.clone() }
         let _ = if to_agent { record(tx, note)? } else { record_loud(tx, note)? }
         mark_seen(tx, thread, member)?
         if to_agent { wake(tx, thread, 0)? }

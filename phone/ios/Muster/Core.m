@@ -115,6 +115,16 @@ static NSString *const Permission = @"permission", *const Allow = @"allow", *con
     if (![_screen refresh]) [self tend];
 }
 
+- (void)coming:(NSInteger)count {
+    muster_coming(_app, (int32_t)count);
+    if (![_screen refresh]) [self tend];
+}
+
+- (void)attach:(NSData *)file small:(NSData *)small {
+    muster_attach(_app, file.bytes, file.length, small.bytes, small.length);
+    if (![_screen refresh]) [self tend];
+}
+
 // ---- notifications from the server ----
 
 /// Asks iOS where Apple finds this phone, and readies the two answers a question can have. They need the

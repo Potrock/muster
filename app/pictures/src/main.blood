@@ -341,6 +341,7 @@ pub fn scene(name: str, dark: bool) -> muster.app.State {
     if name == "changes" || name == "diff" || name == "files" || name == "file" || name == "no-changes" { s.open = 1; s.thread = .Some(talk()); look_in(mut s, name) }
     if name.starts_with("terminal") || name.starts_with("ports") { s.open = 1; s.thread = .Some(talk()); s.dark = dark; open_place(mut s, name) }
     if name.contains("answer") && name != "answering" { show_answer(mut s, name) }
+    if name.starts_with("attach") { show_attached(mut s, name) }
     if name == "schedules" { s.page = .Schedules }
     if name == "clear" { for i in 0..s.desk.cards.len() { s.desk.cards[i].unread = false; if s.desk.cards[i].status == "waiting" { s.desk.cards[i].status = "resting" } } }
     if name == "sign-in" { s.page = .SignIn }
@@ -403,6 +404,7 @@ fn shoot(move p: Shot, path: str) needs { ui.WindowHost } {
     let r: ui.app.Runner<muster.app.Win, muster.app.Msg> = ui.app.Runner.open_headless<muster.app.Win, muster.app.Msg>()
     defer r.close()
     for i in 0..4 {
+        if i > 0 && p.s.is_hanging() { muster.app.hang_pictures(mut r, mut p.s) }
         if i == 1 { let _ = r.with_window(.Main) { mut w => { let _ = w.font(muster.app.SLANT, muster.app.SLANTED, 0) } } }
         let _ = r.next(mut p, shell, { _, p, mut v => draw(p, mut v) }, update)
         if i > 0 && p.at.0 > 0.0 { point(mut r, mut p) }

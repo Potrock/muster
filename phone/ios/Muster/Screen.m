@@ -1,7 +1,9 @@
 #import "Screen.h"
 #import "BloodApp.h"
 #import "Glass.h"
+#import "Pick.h"
 #import "Scan.h"
+#import "Show.h"
 #import "Slide.h"
 #import "ui_abi.h"
 #import <QuartzCore/CAMetalLayer.h>
@@ -35,6 +37,22 @@ static __unsafe_unretained Screen *drawing;
 /// The page has `count` things on it now, at least one of them new or changed.
 - (void)changed:(uint64_t)count;
 - (void)pressNode:(uint64_t)node;
+@end
+
+/// The box a message is written in. It takes pictures from the clipboard as well as words.
+@interface Paper : UITextView
+/// How many more pictures the message can have.
+@property(nonatomic) NSInteger room;
+@end
+
+@implementation Paper
+- (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
+    return (action == @selector(paste:) && _room > 0 && Pick.canPaste) || [super canPerformAction:action withSender:sender];
+}
+- (void)paste:(id)sender {
+    if (_room > 0 && Pick.canPaste) [Pick paste:_room];
+    else [super paste:sender];
+}
 @end
 
 @implementation Node
@@ -166,6 +184,7 @@ static __unsafe_unretained Screen *drawing;
         _metal = ui_metal_create((__bridge void *)self.layer, size.width, size.height, scale, false);
         if (!_metal) { NSLog(@"Muster: this device cannot draw with Metal"); return; }
         [self slant];
+        muster_anew(Core.shared.app);
     } else if (!CGSizeEqualToSize(size, _size) || scale != _scale) {
         ui_metal_resize(_metal, size.width, size.height, scale);
     }
@@ -519,7 +538,7 @@ static __unsafe_unretained Screen *drawing;
     if (_fields[i]) return _fields[i];
     UIView *field;
     if (i == Composer) {
-        UITextView *text = [UITextView new];
+        UITextView *text = [Paper new];
         text.backgroundColor = UIColor.clearColor;
         text.textContainerInset = UIEdgeInsetsZero;
         text.textContainer.lineFragmentPadding = 0;
@@ -576,8 +595,19 @@ static __unsafe_unretained Screen *drawing;
     }
     if (keys == -1) [self endEditing:YES];
     [CATransaction commit];
+    NSInteger more = [wants[@"room"] integerValue];
+    ((Paper *)_fields[Composer]).room = more;
+    if ([wants[@"attach"] boolValue]) [Pick over:self.window.rootViewController at:[self convertPoint:_origin toView:nil] most:more];
     if ([wants[@"scan"] boolValue]) [Scan over:self.window.rootViewController found:^(NSString *link) { [Core.shared scanned:link]; }];
+    if ([wants[@"picture"] isKindOfClass:NSString.class]) [self show:wants[@"picture"]];
     if ([wants[@"buzz"] boolValue]) [[UIImpactFeedbackGenerator new] impactOccurred];
+}
+
+- (void)show:(NSString *)name {
+    uint8_t none;
+    NSMutableData *file = [NSMutableData dataWithLength:muster_picture(Core.shared.app, &none, 0)];
+    if (!file.length || muster_picture(Core.shared.app, file.mutableBytes, file.length) != file.length) return;
+    [Show file:file named:name over:self.window.rootViewController];
 }
 
 - (void)place:(NSDictionary *)f {
@@ -683,6 +713,17 @@ uint64_t blood_ui_font_metrics(uint64_t h, float size, uint64_t face, float *out
     if (!drawing.metal || !out || room < 4 || face > UINT32_MAX || !ui_metal_font_metrics(drawing.metal, size, (uint32_t)face, m)) return 0;
     memcpy(out, m, sizeof m);
     return 4;
+}
+
+uint64_t blood_ui_image(uint64_t h, uint64_t image, const uint8_t *rgba, uint64_t len, uint64_t wide, uint64_t high) {
+    if (!drawing.metal || image > UINT32_MAX || wide > UINT32_MAX || high > UINT32_MAX) return 0;
+    return ui_metal_upload_image(drawing.metal, (uint32_t)image, rgba, len, (uint32_t)wide, (uint32_t)high);
+}
+
+uint64_t blood_ui_image_release(uint64_t h, uint64_t image) {
+    if (!drawing.metal || !image || image > UINT32_MAX) return 0;
+    ui_metal_release_image(drawing.metal, (uint32_t)image);
+    return 1;
 }
 
 uint64_t blood_ui_toggle_fullscreen(uint64_t h) { return 0; }

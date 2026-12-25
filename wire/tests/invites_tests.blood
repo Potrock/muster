@@ -18,3 +18,12 @@ test "nothing else is taken for one" {
     for _ in 0..500 { long.push("a") }
     assert muster.wire.read_invite(muster.wire.invite_link(long, code)) is .None
 }
+
+test "apps and servers of different ages understand a message" {
+    // An app from before pictures, and one that says more than this server knows.
+    let before: muster.wire.Say = std.json.decode<muster.wire.Say>(r#"{"body":"Look"}"#)?
+    assert before.body == "Look" && before.to_agent && before.pictures.len() == 0
+    let later: muster.wire.Say = std.json.decode<muster.wire.Say>(r#"{"body":"Look","to_agent":false,"pictures":[],"films":[]}"#)?
+    assert later.body == "Look" && !later.to_agent
+    assert std.json.decode<muster.wire.NewThread>(r#"{"project":1,"prompt":"Go"}"#)?.pictures.len() == 0
+}

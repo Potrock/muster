@@ -27,5 +27,5 @@ ALWAYS_SEARCH_USER_PATHS = NO
 // blood.sh runs blood, which reads the whole repository.
 ENABLE_USER_SCRIPT_SANDBOXING = NO
 HEADER_SEARCH_PATHS = $(DERIVED_FILE_DIR) $(DERIVED_FILE_DIR)/ui/mac
-OTHER_LDFLAGS = $(inherited) $(DERIVED_FILE_DIR)/libBloodApp.a -framework UIKit -framework AVFoundation -framework Metal -framework QuartzCore -framework CoreText -framework CoreGraphics -framework Foundation -framework Security -framework CoreVideo -framework IOSurface -framework UniformTypeIdentifiers -framework ImageIO -framework UserNotifications -framework BackgroundTasks
+OTHER_LDFLAGS = $(inherited) $(DERIVED_FILE_DIR)/libBloodApp.a -framework UIKit -framework AVFoundation -framework Metal -framework QuartzCore -framework CoreText -framework CoreGraphics -framework Foundation -framework Security -framework CoreVideo -framework IOSurface -framework UniformTypeIdentifiers -framework ImageIO -framework PhotosUI -framework UserNotifications -framework BackgroundTasks
 #include? "Local.xcconfig"

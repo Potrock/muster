@@ -113,7 +113,7 @@ test "words the server turned down come back to the composer" {
     assert s.draft.text() == ""
     let ask: muster.wire.Say = muster.wire.Say { body: "Try again", to_agent: true }
     assert s.jobs[0] is .Do { deed: .Say { thread: 3, ask: sent } } && sent == ask
-    tell(mut s, .Heard(.Refused { why: "Too long.", deed: .Say { thread: 3, ask } }))
+    tell(mut s, .Heard(.Refused { why: "Too long.", deed: .Say { thread: 3, ask, clips: [] } }))
     assert s.draft.text() == "Try again"
     assert s.notice == "Too long."
 }
@@ -214,7 +214,7 @@ test "new work starts with what was chosen, and the next one with the usual agai
     assert ask == muster.wire.NewThread { project: 1, prompt: "Fix it", private: false, run: run.clone() }
     assert s.run_here() == muster.wire.Run { model: "claude/opus" }
     // Turned down: the words come back, and so does the choice.
-    tell(mut s, .Heard(.Refused { why: "No", deed: .Open { ask } }))
+    tell(mut s, .Heard(.Refused { why: "No", deed: .Open { ask, clips: [] } }))
     assert s.run_here() == run && s.draft.text() == "Fix it"
     d.models.retain { m => m.agent == "claude" }
     tell(mut s, .Heard(.Fresh { desk: d }))

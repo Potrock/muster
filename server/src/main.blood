@@ -207,6 +207,7 @@ pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Proc
             notes: "$data/hands",
             private_network,
             muster: std.sys.Process.self_path() catch { _ => fail Refused.Invalid { why: "Muster could not tell where its own program is." } },
+            kept: "$data/attachments",
         },
         data,
         port: port.to_u16(),
@@ -398,7 +399,7 @@ priv fn serve(s: Settings, hall: std.sync.Mutex<Vec<Door>>, hatch: std.sync.Shar
     if s.everywhere { options.addr = http.ANY_ADDR }
     loop {
         try {
-            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Catalogue(s.connectors.clone()), Front(Terms { agents: s.office.agents.clone(), access: s.office.access, limit: s.office.limit, push: s.apns is .Some(_), terminals: s.grounds.trust }), muster.wire.Api.Http.App, WithTools, Porch(hall), WithDoors, WithLooks(hatch), Switch(yard, s.grounds.trust), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Catalogue(s.connectors.clone()), Front(Terms { agents: s.office.agents.clone(), access: s.office.access, limit: s.office.limit, push: s.apns is .Some(_), terminals: s.grounds.trust, kept: s.office.kept.clone() }), muster.wire.Api.Http.App, WithTools, Porch(hall), WithDoors, WithLooks(hatch), Switch(yard, s.grounds.trust), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                 settle_disk()?
                 let listener: std.os.Fd = http.listen_on(options.addr, s.port)?
                 let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.from_listener(move listener, .Tcp { addr: options.addr, port: s.port }, http.ServerConfig { addr: options.addr, port: s.port, config: options.config, max_conns: options.max_conns, drain_ms: options.drain_ms })
@@ -471,6 +472,7 @@ pub fn main() -> u8 {
         let serving: bool = args.len() == 1 && args[0] == "serve"
         let data: str = setting("MUSTER_DATA", "data")
         try {
+            if args.len() == 2 && args[0] == "picture" { return print_picture(args[1]) }
             if !(args.len() == 2 && args[0] == "hands") { std.sys.Fs.make_dir_all(data)? }
             if args.len() == 3 && args[0] == "agent" && args[1] == "sign-in" { return sign_in_agent(args[2])? }
             if args.len() == 2 && args[0] == "hands" { return lend_hands(args[1])? }
@@ -494,6 +496,8 @@ pub fn main() -> u8 {
                 if moved > 0 { log_event("info", "gave the built-in agent's threads to another", [("count", "$moved"), ("agent", s.office.agents[0].id.clone())]) }
                 let resumed: i64 = recover()?
                 enlist(s.office.agents)?
+                let unsent: u64 = sweep_attached(s.office.kept)?
+                if unsent > 0 { log_event("info", "removed pictures that were never sent", [("count", "$unsent")]) }
                 if resumed > 0 { log_event("info", "resuming interrupted turns", [("count", "$resumed")]) }
             }
             // Watched from before the workers start, or one of them could take the signal instead.

@@ -12,13 +12,21 @@ pub enum Ink { Plain, Firm, Strong, Slant, Code }
 /// A stretch of text in one face. A `link` is where a press on it leads, or empty. An `aside` was not
 /// written by the agent: it says where a link leads whose words say something else.
 @derive(Eq, Show)
-pub struct Run { pub text: str, pub ink: Ink = .Plain, pub struck: bool = false, pub link: str = "", pub aside: bool = false }
+pub struct Run {
+    pub text: str,
+    pub ink: Ink = .Plain,
+    pub struck: bool = false,
+    pub link: str = "",
+    pub aside: bool = false,
+    /// The file of a picture in the thread's folder, which these words describe.
+    pub picture: str = "",
+}
 
 /// What a run holds where the line ends although there is room left.
 pub const BREAK: str = "\n"
 
 @derive(Copy, Eq, Show)
-pub enum Shape { Para, Head, Code, Rule, Table }
+pub enum Shape { Para, Head, Code, Rule, Table, Picture }
 
 /// What stands before an item of a list.
 @derive(Copy, Eq, Show)
@@ -47,6 +55,9 @@ pub struct Block {
     pub sides: Vec<ui.Align> = [],
     /// How many lines of code or rows of a table a preview leaves out.
     pub left: u64 = 0,
+    /// Where a picture is, and what is known of it. Without a frame there is no place to show it, and `text` says what it is of.
+    pub picture: str = "",
+    pub frame: Option<Frame> = Option.None,
 }
 
 /// How deep quotes and lists are shown inside each other. What is deeper stays at this depth, where there
@@ -62,7 +73,7 @@ pub fn blocks(source: str) -> Vec<Block> {
 
 /// The words of a block without their marks. The cells of a table are set apart by spaces.
 pub fn bare(b: Block) -> str {
-    if b.shape == .Code { return b.text.clone() }
+    if b.shape == .Code || b.shape == .Picture { return b.text.clone() }
     let out: str = ""
     for r in b.runs { out.push(if r.text == BREAK { " " } else { r.text }) }
     for row in b.rows { for cell in row { for r in cell { out.push(if r.text == BREAK { " " } else { r.text }) }; out.push("  ") } }
@@ -96,7 +107,7 @@ priv fn Reader.take(mut r: Reader, batch: md.Batch, mut inlines: md.Inlines) {
             .EndItem => r.settle(),
             .EndList { count, .. } => { r.settle(); for _ in 0..count { r.end_list() } },
             .Heading { level, text } => { let runs: Vec<Run> = runs_of(mut inlines, text.slice(batch.text), false); r.add(Block { shape: .Head, level, runs }) },
-            .Para { text, .. } => { let runs: Vec<Run> = runs_of(mut inlines, text.slice(batch.text), false); r.add(Block { shape: .Para, runs, snug: md.is_tight_para(batch.events, i) }) },
+            .Para { text, .. } => { let runs: Vec<Run> = runs_of(mut inlines, text.slice(batch.text), false); r.add_para(runs, md.is_tight_para(batch.events, i)) },
             .Rule => r.add(Block { shape: .Rule }),
             .Code { info, text } => {
                 let language: str = said(info.slice(batch.text)).trim().split(" ")[0].clone()
@@ -134,6 +145,29 @@ priv fn Reader.add(mut r: Reader, move b: Block) {
     r.out.push(move b)
 }
 
+/// A paragraph. A picture in it is a block of its own, between the words before and after it.
+priv fn Reader.add_para(mut r: Reader, runs: [Run], snug: bool) {
+    let words: Vec<Run> = []
+    let shown: bool = false
+    for i in 0..=runs.len() {
+        if i < runs.len() && runs[i].picture.len() == 0 { words.push(runs[i].clone()); continue }
+        let blank: bool = !words.any({ w => w.text.trim().len() > 0 })
+        if !blank || (i == runs.len() && !shown) { r.add(Block { shape: .Para, runs: if shown || i < runs.len() { trimmed(words) } else { words.clone() }, snug }) }
+        words.clear()
+        if i < runs.len() { shown = true; r.add(Block { shape: .Picture, text: runs[i].text.clone(), picture: runs[i].picture.clone() }) }
+    }
+}
+
+/// Without the breaks and spaces that set a picture apart from the words around it.
+priv fn trimmed(runs: [Run]) -> Vec<Run> {
+    let (from, to): (u64, u64) = (0, runs.len())
+    while from < to && runs[from].text.trim().len() == 0 { from += 1 }
+    while to > from && runs[to - 1].text.trim().len() == 0 { to -= 1 }
+    let out: Vec<Run> = runs[from..to].to_vec()
+    if out.len() > 0 { out[0].text = out[0].text.trim_start().clone() }
+    out
+}
+
 /// Only now is it known how long the numbers got.
 priv fn Reader.end_list(mut r: Reader) {
     let list: Listing = r.lists.pop() catch { NotFound => return }
@@ -163,6 +197,8 @@ priv struct Strand {
     /// Where the open link leads, or nothing when that is no page, and its first run.
     link: str = "",
     linked: u64 = 0,
+    /// The file of the picture that is open, if it is one from the thread's folder.
+    picture: str = "",
     /// How many links and pictures are open. A picture in a link belongs to the link.
     open: u64 = 0,
 }
@@ -192,7 +228,7 @@ priv fn Strand.take(mut n: Strand, e: md.Inline) {
         .Open { tag } => match tag { .Strong => n.strong += 1, .Em => n.slant += 1, .Del => n.struck += 1 },
         .Close { tag } => match tag { .Strong => n.strong -= 1, .Em => n.slant -= 1, .Del => n.struck -= 1 },
         .Link { dest, .. } | .Image { dest, .. } => {
-            if n.open == 0 { n.link = address(said(dest)) ?? ""; n.linked = n.out.len() }
+            if n.open == 0 { n.link = address(said(dest)) ?? ""; n.linked = n.out.len(); n.picture = if e is .Image { .. } && is_picture(said(dest)) { said(dest).clone() } else { "" } }
             n.open += 1
         },
         .EndLink | .EndImage => {
@@ -220,6 +256,12 @@ priv fn Strand.add(mut n: Strand, text: str, code: bool) {
 priv fn Strand.end_link(mut n: Strand, picture: bool) {
     let words: str = ""
     for i in n.linked..n.out.len() { words.push(n.out[i].text) }
+    if n.picture.len() > 0 {
+        while n.out.len() > n.linked { let _ = n.out.pop() ?? Run { text: "" } }
+        n.out.push(Run { text: if words.trim().len() > 0 { words.trim().clone() } else { name_part(n.picture) }, picture: std.mem.take(mut n.picture) })
+        n.linked = n.out.len()
+        return
+    }
     if words.trim().len() == 0 {
         if n.link.len() > 0 { n.add(host_of(n.link), false) } else if picture { n.add("(picture)", false) }
     } else if n.link.len() > 0 {

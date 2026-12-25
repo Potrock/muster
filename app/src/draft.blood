@@ -44,6 +44,8 @@ pub enum Wish {
     Nothing,
     Copy { text: str },
     Paste,
+    /// Lets the person choose pictures for the message.
+    Pictures,
     /// Shows a page in the person's browser, with `copy` on the clipboard for it if there is any.
     Open { link: str, copy: str },
 }

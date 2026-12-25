@@ -49,6 +49,11 @@ pub service Api {
     @http.headers(pass: "Authorization")
     fn search(pass: str, q: str) -> Results fails { http.Answered }
 
+    /// Takes one piece of a picture that is to go along with a message.
+    @http.post(path: "/pictures")
+    @http.headers(pass: "Authorization")
+    fn attach(pass: str, ask: Piece) -> Kept fails { http.Answered }
+
     @http.post(path: "/threads", status: 201)
     @http.headers(pass: "Authorization")
     fn open(pass: str, ask: NewThread) -> Made fails { http.Answered }

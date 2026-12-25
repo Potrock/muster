@@ -1,0 +1,225 @@
+/// Pictures on their way into a message: chosen or pasted, shown over the words, and sent before them.
+///
+/// Each belongs to one draft, by the same number that keeps its words. The window or iOS makes them ready
+/// with `shrink.c` before they get here.
+namespace muster.app
+
+/// A picture that waits to be sent.
+pub struct Clip {
+    pub id: i64 = 0,
+    /// Which draft it is in: a thread, or 0 for the new one.
+    pub slot: i64 = 0,
+    pub file: Vec<u8> = [],
+    /// The middle of it as a square, `side` dots wide, four bytes a dot.
+    pub side: u64 = 0,
+    pub dots: Vec<u8> = [],
+    pub image: ui.ImageId = ui.ImageId.none(),
+    /// Whether the window has been handed the square.
+    pub hung: bool = false,
+}
+
+/// The most pictures in one message, as on the server.
+pub const MOST_CLIPS: u64 = 8
+/// The longer side of a picture that is sent, and of the small one that shows it, in dots.
+pub const CLIP_SIDE: u32 = 2048
+pub const THUMB_SIDE: u32 = 440
+/// The longest file the server takes.
+pub const CLIP_BYTES: u64 = 3_000_000
+
+/// A picture ready to be sent, with a `small` one of the same to show meanwhile. Nothing when they are no pictures.
+pub fn Clip.of(move file: Vec<u8>, small: [u8]) -> Option<Clip> {
+    if file.len() == 0 || file.len() > CLIP_BYTES { return .None }
+    let open: image.Image = image.decode(small, image.Caps.default()) catch { _ => return .None }
+    let (w, h): (u64, u64) = (open.w.to_u64(), open.h.to_u64())
+    let side: u64 = if w < h { w } else { h }
+    if side == 0 { return .None }
+    let (x, y): (u64, u64) = ((w - side) / 2, (h - side) / 2)
+    let dots: Vec<u8> = Vec.with_capacity<u8>(side * side * 4)
+    for r in 0..side { for i in ((y + r) * w + x) * 4..((y + r) * w + x + side) * 4 { dots.push(open.pixels[i]) } }
+    .Some(Clip { file, side, dots })
+}
+
+/// Whether what is being written can have pictures. The board and schedules take words only.
+pub fn State.can_attach(s: State) -> bool {
+    match s.page { .New => s.writing_to == 0, .Thread => s.open > 0 && s.writing_to == s.open, .Inbox => s.picked > 0 && s.writing_to == s.picked, _ => false }
+}
+
+pub fn State.clips_here(s: State) -> u64 { s.clips.count({ c => c.slot == s.writing_to }) }
+
+/// Whether there is something to send. A picture that is still being fetched would miss its message.
+pub fn State.is_ready(s: State) -> bool { !(s.can_attach() && s.coming > 0) && (!s.draft.is_blank() || s.can_attach() && s.clips_here() > 0) }
+
+/// Whether anything is over the words that are being written.
+pub fn State.has_strip(s: State) -> bool { s.can_attach() && (s.clips_here() > 0 || s.coming > 0 || s.sending.contains(s.writing_to)) }
+
+/// Takes pictures into the message that is being written, as far as there is room.
+fn State.attach(mut s: State, move list: Vec<Clip>) {
+    if !s.can_attach() { return }
+    for c in mut list {
+        if s.clips_here() >= MOST_CLIPS { s.notice = "A message can have up to $MOST_CLIPS pictures."; return }
+        s.last_clip += 1
+        s.clips.push(Clip { id: s.last_clip, slot: s.writing_to, file: std.mem.take(mut c.file), side: c.side, dots: std.mem.take(mut c.dots) })
+    }
+}
+
+/// Takes one out again.
+fn State.detach(mut s: State, id: i64) {
+    for c in s.clips { if c.id == id && !c.image.is_none() { s.gallery.worn.push(c.image) } }
+    s.clips.retain { c => c.id != id }
+}
+
+/// Takes the pictures of the draft `slot` out of it, to be sent.
+fn State.take_clips(mut s: State, slot: i64) -> Vec<Clip> {
+    let out: Vec<Clip> = []
+    for c in mut s.clips {
+        if c.slot != slot { continue }
+        if !c.image.is_none() { s.gallery.worn.push(c.image) }
+        out.push(Clip { id: c.id, slot, file: std.mem.take(mut c.file), side: c.side, dots: std.mem.take(mut c.dots) })
+    }
+    s.clips.retain { c => c.slot != slot }
+    if out.len() > 0 { s.sending.push(slot) }
+    out
+}
+
+/// The message of the draft `slot` arrived, or came back.
+fn State.sent(mut s: State, slot: i64) { s.sending.retain { x => x != slot } }
+
+/// Puts back what could not be sent, each where it was.
+fn State.give_back(mut s: State, clips: [Clip]) {
+    for c in clips { s.sent(c.slot); s.clips.push(c.clone()) }
+}
+
+/// Lets go of all of them, for whoever signs in next.
+fn State.drop_clips(mut s: State) {
+    for c in s.clips { if !c.image.is_none() { s.gallery.worn.push(c.image) } }
+    s.clips = []
+    s.sending = []
+}
+
+/// Sends the files and returns what the server calls them.
+fn send_clips(api: muster.wire.Api.Http.Client, pass: str, clips: [Clip]) -> Vec<str> needs { http.Call } fails { http.ClientError } {
+    let out: Vec<str> = []
+    for c in clips {
+        let id: str = ""
+        let from: u64 = 0
+        while from < c.file.len() {
+            let to: u64 = std.num.min(from + muster.wire.PICTURE_PIECE, c.file.len())
+            id = api.attach(pass, muster.wire.Piece { id: id.clone(), from: from.to_i64(), data: std.enc.base64_str(c.file[from..to], .Standard), last: to == c.file.len() })?.id
+            from = to
+        }
+        out.push(id)
+    }
+    out
+}
+
+// ---- drawing ----
+
+const CLIP_GAP: f32 = 8.0
+const CLIP_LINE: f32 = 22.0
+
+/// How many squares of `side` points go next to each other, and what is said below them.
+priv fn across(w: f32, side: f32) -> u64 { std.num.max(1u64, std.f32.floor((w + CLIP_GAP) / (side + CLIP_GAP)).to_u64()) }
+
+priv fn State.strip_words(s: State) -> str {
+    if s.coming > 0 { return if s.coming == 1 { "Getting the picture" } else { "Getting ${s.coming} pictures" } }
+    if s.sending.contains(s.writing_to) { "Sending" } else { "" }
+}
+
+/// How tall [[strip]] is, or 0 when there is nothing in it.
+pub fn State.strip_tall(s: State, w: f32, side: f32) -> f32 {
+    if !s.has_strip() { return 0.0 }
+    let n: u64 = across(w, side)
+    let rows: f32 = ((s.clips_here() + n - 1) / n).to_f32()
+    rows * side + (if rows > 1.0 { (rows - 1.0) * CLIP_GAP } else { 0.0 }) + (if s.strip_words().len() > 0 { CLIP_LINE + (if rows > 0.0 { CLIP_GAP } else { 0.0 }) } else { 0.0 })
+}
+
+/// The pictures of the message that is being written, in squares of `side` points. Each has a button that takes it out.
+pub fn strip(mut v: ui.View<Msg>, l: Look, s: State, w: f32, side: f32) {
+    if !s.has_strip() { return }
+    let here: Vec<(i64, ui.ImageId)> = [(c.id, c.image) for c in s.clips if c.slot == s.writing_to]
+    let n: u64 = across(w, side)
+    v.col("strip", ui.Box { w: pt(w), h: pt(s.strip_tall(w, side)), gap: CLIP_GAP }) { mut v =>
+        for r in 0..(here.len() + n - 1) / n {
+            v.row_at("r", r, ui.Box { h: pt(side), gap: CLIP_GAP }) { mut v =>
+                for i in r * n..std.num.min(here.len(), (r + 1) * n) { tile(mut v, l, here[i].0, here[i].1, i, here.len(), side) }
+            }
+        }
+        let doing: str = s.strip_words()
+        if doing.len() > 0 {
+            v.row("doing", ui.Box { h: pt(CLIP_LINE), align: .Center, gap: 8.0 }) { mut v =>
+                spinner(mut v, "spin", 13.0, l.soft)
+                words(mut v, "t", doing, ROW, REGULAR, l.soft)
+            }
+        }
+    }
+}
+
+priv fn tile(mut v: ui.View<Msg>, l: Look, id: i64, image: ui.ImageId, i: u64, n: u64, side: f32) {
+    let badge: f32 = 20.0
+    let round: ui.Style = ui.Style { radius: 10.0, clip_children: true, bg: .Some(l.tint(0.08)) }
+    v.stack("c$id", ui.Box { w: pt(side), h: pt(side) }) { mut v =>
+        v.stack("p", ui.Box { w: pt(side), h: pt(side), style: v.style(round) }) { mut v => if !image.is_none() { v.image("dots", ui.Size { w: side, h: side }, image) } }
+        v.decorative()
+        edge(mut v, l, side, side)
+        v.decorative()
+        // The button is larger than the cross that shows it, for a thumb.
+        v.row("over", ui.Box { w: pt(side), h: pt(side), justify: .End }) { mut v =>
+            v.row("out", ui.Box { w: pt(badge + 12.0), h: pt(badge + 12.0), justify: .End, pad: ui.Insets { top: 4.0, right: 4.0 } }) { mut v =>
+                v.on_click(.Detach(id))
+                v.describe(0, if n == 1 { "Remove the picture" } else { "Remove picture ${i + 1} of $n" })
+                v.row("x", ui.Box { w: pt(badge), h: pt(badge), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.from_rgb(0x000000, 0.62)) }) }) { mut v => icon(mut v, "g", .Close, 11.0, ui.Color.from_rgb(0xffffff, 1.0)) }
+            }
+        }
+    }
+}
+
+/// A fine line around a picture. A white screenshot on a white page would have no end without it.
+priv fn edge(mut v: ui.View<Msg>, l: Look, w: f32, h: f32) {
+    let short: f32 = std.f32.min(w, h)
+    v.rect("edge", ui.Box { w: pt(w), h: pt(h), style: v.style(ui.Style { radius: if short < 60.0 { short / 6.0 } else { 10.0 }, border_w: 1.0, border: .Some(l.text.with_alpha(0.14)) }) })
+}
+
+/// How large the pictures of a message are, next to each other in `width`: one alone as large as it reads well, several in rows.
+pub fn laid(list: [muster.wire.Attached], width: f32, most: f32) -> Vec<Vec<(u64, f32, f32)>> {
+    let tall: f32 = if list.len() == 1 { most } else { std.f32.round(most * 0.5) }
+    let out: Vec<Vec<(u64, f32, f32)>> = []
+    let x: f32 = 0.0
+    for i in 0..list.len() {
+        let (w, h): (f32, f32) = hung_size(Frame { w: list[i].w.to_f32(), h: list[i].h.to_f32() }, std.f32.min(width, most * 1.15), tall)
+        // A very long one still has to be something to press.
+        let at: (u64, f32, f32) = (i, std.f32.max(w, 36.0), std.f32.max(h, 36.0))
+        if out.len() == 0 || x + at.1 > width { out.push([]); x = 0.0 }
+        x += at.1 + CLIP_GAP
+        out[out.len() - 1].push(at)
+    }
+    out
+}
+
+/// The pictures of a message that somebody sent. `mine` stand at the right.
+pub fn sent_pictures(mut v: ui.View<Msg>, l: Look, s: State, e: muster.wire.Entry, width: f32, most: f32, mine: bool) {
+    let list: Vec<muster.wire.Attached> = muster.wire.attached(e.kind, e.detail)
+    if list.len() == 0 { return }
+    let frames: Vec<(str, Frame)> = s.frames(e.id)
+    v.col("pictures", ui.Box { w: .Hug, gap: CLIP_GAP, align: if mine { .End } else { .Start } }) { mut v =>
+        let r: u64 = 0
+        for row in laid(list, width, most) {
+            v.row_at("r", r, ui.Box { w: .Hug, gap: CLIP_GAP }) { mut v =>
+                for (i, w, h) in row {
+                    let f: Frame = frame_in(frames, list[i].path)
+                    let name: str = if list.len() == 1 { "Picture from ${e.who}" } else { "Picture ${i + 1} of ${list.len()} from ${e.who}" }
+                    v.stack("p$i", ui.Box { w: pt(w), h: pt(h) }) { mut v =>
+                        v.on_click(.Enlarge(e.id, list[i].path.clone()))
+                        v.describe(0, if f.why.len() > 0 { "$name. ${f.why}" } else { name })
+                        if f.why.len() == 0 && !f.image.is_none() { plate(mut v, l, w, h, f.image); edge(mut v, l, w, h); return }
+                        v.row("none", ui.Box { w: pt(w), h: pt(h), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 10.0, bg: .Some(l.sunken) }) }) { mut v =>
+                            if f.why.len() == 0 { spinner(mut v, "spin", 16.0, l.faint) }
+                            else if w < 150.0 || h < 60.0 { icon(mut v, "g", .Retry, 18.0, l.soft) }
+                            else { v.col("why", ui.Box { w: pt(w - 24.0) }) { mut v => plain(mut v, l, "t", f.why, LABEL, 17.0, l.soft, w - 24.0) } }
+                        }
+                    }
+                }
+            }
+            r += 1
+        }
+    }
+}

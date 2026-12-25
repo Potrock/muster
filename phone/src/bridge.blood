@@ -72,6 +72,11 @@ struct Wants {
     buzz: bool,
     /// Whether to open the camera for a code.
     scan: bool,
+    /// Whether to let the person choose pictures, and how many more the message can have.
+    attach: bool,
+    room: i64,
+    /// What the picture to show large is of. [[muster_picture]] has the picture.
+    picture: Option<str>,
     signed_in: bool,
     dark: bool,
     /// Where a finger that goes back starts, from the left, and -1 when Back leads nowhere.
@@ -181,12 +186,45 @@ pub fn muster_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64
     look_for_end(mut h)
     show_field(mut h)
     if muster.app.is_peek(h.app.s.page) && h.app.s.scrolled(h.surface.window.scroll_of(list_id(h.app)), h.surface.window.scroll_of(text_id(h.app))) { h.surface.window.invalidate() }
-    provide { ui.WindowHost } { h.surface.frame(h.app, handle) }
+    provide { ui.WindowHost } {
+        hang_pictures(mut h, handle)
+        h.surface.frame(h.app, handle)
+    }
     let out: u32 = WANTS
     if h.surface.window.wants_frame() || h.end_by_ns > 0 || h.show_by_ns > 0 || h.anchor_by_ns > 0 { out = out | FRAME }
     if h.app.s.jobs.len() > 0 { out = out | JOBS }
     if h.app.s.page == .Thread && h.app.s.card(h.app.s.open) is .Some(c) && muster.app.busy(c) { out = out | CLOCK }
     out
+}
+
+/// Hands the screen the pictures that arrived, and lets go of those that are not shown any more.
+fn hang_pictures(mut h: Held, handle: u64) needs { ui.WindowHost } {
+    if !h.app.s.is_hanging() { return }
+    let old: Vec<ui.ImageId> = std.mem.take(mut h.app.s.gallery.worn)
+    for id in old { let _ = ui.WindowHost.release_image(handle, id.raw.to_u64()) }
+    for d in h.app.s.arrivals() { h.app.s.placed(d, ui.ImageId { raw: ui.WindowHost.image(handle, d.old.raw.to_u64(), d.dots, d.w, d.h).to_u32() }) }
+    h.surface.window.invalidate()
+}
+
+/// The screen is a new one, and has none of the pictures.
+@export("muster_anew")
+pub fn muster_anew(handle: u64) {
+    let .Some(h) = std.hot.try_box_take<Held>(handle) else { return }
+    h.app.s.hang_anew()
+    h.surface.window.invalidate()
+    std.hot.box_put<Held>(handle, move h)
+}
+
+/// Writes the file of the picture to show large, and returns its length. With too little room it can be asked again.
+@export("muster_picture")
+pub fn muster_picture(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(h) = std.hot.try_box_take<Held>(handle) else { return 0 }
+    defer { std.hot.box_put<Held>(handle, move h) }
+    let n: u64 = h.app.large.len()
+    if n > out.len() { return n }
+    for i in 0..n { out[i] = h.app.large[i] }
+    h.app.large = []
+    n
 }
 
 /// Keeps the end of a log in view while it grows, when that is where the reader was.
@@ -354,7 +392,7 @@ pub fn muster_wants(handle: u64, mut out: [u8]) -> u64 {
         copy: match s.wish { .Copy { text } => .Some(text.clone()), .Open { copy, .. } => if copy.len() > 0 { .Some(copy.clone()) } else { .None }, _ => .None },
         open: if s.wish is .Open { link, .. } { .Some(link.clone()) } else { .None },
         notes: [Note { link: link_of(a), title: a.title.clone(), body: muster.app.first_line(a.body) } for a in s.alerts],
-        badge: h.app.marks().len().to_i64(), marks, buzz: h.app.buzz, scan: h.app.scan, signed_in: s.page != .SignIn, dark: s.dark,
+        badge: h.app.marks().len().to_i64(), marks, buzz: h.app.buzz, scan: h.app.scan, attach: s.wish is .Pictures, room: if s.can_attach() && s.clips_here() < muster.app.MOST_CLIPS { (muster.app.MOST_CLIPS - s.clips_here()).to_i64() } else { 0 }, picture: h.app.large_name.clone(), signed_in: s.page != .SignIn, dark: s.dark,
         back: if h.app.back_from() is .Some(x) { x.to_f64() } else { -1.0 },
     }
     let json: [u8] = std.json.encode<Wants>(wants)
@@ -369,6 +407,7 @@ pub fn muster_wants(handle: u64, mut out: [u8]) -> u64 {
     h.app.s.alerts.clear()
     h.app.buzz = false
     h.app.scan = false
+    h.app.large_name = .None
     json.len()
 }
 
@@ -460,6 +499,28 @@ pub fn muster_scanned(handle: u64, link: [u8]) {
     change(mut h) { mut p, mut cmds => p.scanned(to, mut cmds) }
 }
 
+/// So many pictures for the message are being fetched. [[muster_attach]] has to follow for each.
+@export("muster_coming")
+pub fn muster_coming(handle: u64, count: i32) {
+    let .Some(h) = std.hot.try_box_take<Held>(handle) else { return }
+    if h.ended { h.app.s.to_end = true }
+    tell(mut h, .Coming(count.to_i64()))
+    std.hot.box_put<Held>(handle, move h)
+}
+
+/// A picture for the message, ready to be sent, and a small one of the same. Empty when it could not be had.
+@export("muster_attach")
+pub fn muster_attach(handle: u64, file: [u8], small: [u8]) {
+    let .Some(h) = std.hot.try_box_take<Held>(handle) else { return }
+    defer { std.hot.box_put<Held>(handle, move h) }
+    if h.ended { h.app.s.to_end = true }
+    tell(mut h, .Coming(-1))
+    match muster.app.Clip.of(file.to_vec(), small) {
+        .Some(c) => tell(mut h, .Attached([c.clone()])),
+        .None => { h.app.s.notice = "That picture could not be opened."; h.surface.window.invalidate() },
+    }
+}
+
 /// Where Apple finds this phone. `dev` is for an app that came from Xcode.
 @export("muster_device")
 pub fn muster_device(handle: u64, token: [u8], stamp: [u8], dev: bool) {
@@ -501,7 +562,9 @@ pub fn muster_hear(handle: u64, news: u64) {
     let .Some(h) = std.hot.try_box_take<Held>(handle) else { return }
     defer { std.hot.box_put<Held>(handle, move h) }
     for item in list {
-        let grows: bool = (item is .Fresh { .. } && h.app.s.page == .Thread) || (item is .Seen { .. } && h.app.s.page == .Topic) || (item is .Doors { .. } && h.app.s.page == .Thread)
+        let grows: bool = (item is .Fresh { .. } && h.app.s.page == .Thread) || (item is .Seen { .. } && h.app.s.page == .Topic) || (item is .Doors { .. } && h.app.s.page == .Thread) || (item is .Painted { .. } && h.app.s.page == .Thread)
+        // It takes more room than the line that stood for it, and should not push away what is being read.
+        if item is .Painted { .. } && !h.ended && !h.held { keep_place(mut h) }
         tell(mut h, .Heard(item.clone()))
         if grows && h.ended && !h.held { h.app.s.to_end = true }
     }

@@ -29,6 +29,9 @@ enum { RoomWidth, RoomHeight, RoomTop, RoomBottom, RoomLeft, RoomRight, RoomKeyb
 - (void)follow:(NSString *)link;
 /// The camera in Muster saw this code.
 - (void)scanned:(NSString *)link;
+/// So many pictures for the message are on their way. Each comes with one -attach:small:, which is empty when there was none.
+- (void)coming:(NSInteger)count;
+- (void)attach:(NSData *)file small:(NSData *)small;
 /// iOS said where Apple finds this phone.
 - (void)foundBy:(NSData *)token;
 /// Does what somebody chose on a notification, and calls back once the server knows.

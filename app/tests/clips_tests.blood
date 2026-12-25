@@ -1,0 +1,240 @@
+/// Pictures that go along with a message: whose draft they are in, how they are sent, and that none gets lost.
+namespace muster.app.tests
+
+fn clip(byte: u8) -> muster.app.Clip { muster.app.Clip { file: [byte], side: 1, dots: [byte, 0, 0, 255] } }
+
+/// The first byte of every picture in the message that is being written.
+fn held(s: muster.app.State) -> Vec<u8> { [c.file[0] for c in s.clips if c.slot == s.writing_to] }
+
+/// The pictures that the last message took along.
+fn sent_along(s: muster.app.State) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for j in s.jobs { match j { .Do { deed: .Say { clips, .. } } => { for c in clips { out.push(c.file[0]) } }, .Do { deed: .Open { clips, .. } } => { for c in clips { out.push(c.file[0]) } }, _ => {} } }
+    out
+}
+
+test "pictures stay with the draft they were put in, and go out with it" {
+    let s: muster.app.State = inbox([3, 2])
+    tell(mut s, .Attached([clip(1), clip(2)]))
+    assert held(s) == [1u8, 2] && s.has_strip() && s.is_ready()
+    tell(mut s, .Move(1))
+    assert held(s).len() == 0 && !s.is_ready() && !s.has_strip()
+    tell(mut s, .Attached([clip(3)]))
+    write(mut s, "for two")
+    tell(mut s, .Send)
+    assert sent_along(s) == [3u8] && held(s).len() == 0 && s.has_strip()
+    tell(mut s, .Heard(.Sent { slot: 2 }))
+    assert !s.has_strip()
+    tell(mut s, .Move(-1))
+    assert held(s) == [1u8, 2]
+}
+
+test "a picture alone is a message, and new work can start with one" {
+    let s: muster.app.State = inbox([3])
+    tell(mut s, .Go(.New))
+    tell(mut s, .Attach)
+    assert s.wish is .Pictures
+    tell(mut s, .Send)
+    assert s.jobs.len() == 0 || sent_along(s).len() == 0
+    tell(mut s, .Attached([clip(7)]))
+    tell(mut s, .Send)
+    assert sent_along(s) == [7u8] && s.clips.len() == 0
+}
+
+test "one can be taken out again, and there are never more than the server takes" {
+    let s: muster.app.State = inbox([3])
+    tell(mut s, .Attached([clip(i.to_u8()) for i in 1..=10]))
+    assert held(s).len() == muster.app.MOST_CLIPS && s.notice.contains("up to 8")
+    assert hang(mut s, 1) == 8 && !s.is_hanging()
+    let second: i64 = s.clips[1].id
+    let square: ui.ImageId = s.clips[1].image
+    tell(mut s, .Detach(second))
+    assert held(s) == [1u8, 3, 4, 5, 6, 7, 8] && s.gallery.worn == [square]
+    s.notice = ""
+    s.wish = .Nothing
+    tell(mut s, .Attached([clip(9)]))
+    tell(mut s, .Attach)
+    assert s.wish is .Nothing && s.notice.contains("up to 8")
+}
+
+test "the board and schedules take words only" {
+    let s: muster.app.State = inbox([3])
+    for page in [muster.app.Page.Board, .Tasks, .Schedules, .Search] {
+        tell(mut s, .Go(page))
+        s.wish = .Nothing
+        tell(mut s, .Attach)
+        tell(mut s, .Attached([clip(1)]))
+        assert s.wish is .Nothing && s.clips.len() == 0
+    }
+}
+
+test "a message waits for a picture that is still being fetched" {
+    let s: muster.app.State = inbox([3])
+    write(mut s, "Look")
+    tell(mut s, .Coming(1))
+    assert !s.is_ready() && s.has_strip()
+    tell(mut s, .Send)
+    assert s.jobs.len() == 0 && s.draft.text() == "Look"
+    tell(mut s, .Coming(-1))
+    tell(mut s, .Attached([clip(4)]))
+    tell(mut s, .Send)
+    assert sent_along(s) == [4u8]
+    tell(mut s, .Coming(-5))
+    assert s.coming == 0
+}
+
+test "a message that did not go out comes back whole to where it was written" {
+    let s: muster.app.State = inbox([3, 2])
+    write(mut s, "Look")
+    tell(mut s, .Attached([clip(4), clip(5)]))
+    tell(mut s, .Send)
+    let deed: muster.app.Deed = match s.jobs[0] { .Do { deed } => deed.clone(), _ => .Snooze { thread: 0, minutes: 0 } }
+    tell(mut s, .Pick(2))
+    write(mut s, "Something else")
+    tell(mut s, .Heard(.Refused { why: "No.", deed }))
+    assert s.draft.text() == "Something else" && held(s).len() == 0 && s.notice == "No."
+    tell(mut s, .Pick(3))
+    assert s.draft.text() == "Look" && held(s) == [4u8, 5] && s.sending.len() == 0
+    assert hang(mut s, 1) == 2
+    // Sending it again takes the old complaint away.
+    tell(mut s, .Send)
+    assert s.notice == "" && held(s).len() == 0
+}
+
+test "signing out leaves no picture behind, and another window gets them all again" {
+    let s: muster.app.State = inbox([3])
+    tell(mut s, .Attached([clip(1)]))
+    assert hang(mut s, 5) == 1
+    s.hang_anew()
+    assert s.is_hanging() && hang(mut s, 9) == 1 && s.clips[0].image.raw == 9
+    tell(mut s, .SignOut)
+    assert s.clips.len() == 0 && s.gallery.worn.len() == 1
+}
+
+test "what is not a picture never gets into a message" {
+    let none: Vec<u8> = []
+    for bad in [none.clone(), [1u8, 2, 3]] { assert muster.app.Clip.of([1], bad) is .None }
+    let long: Vec<u8> = [0 for _ in 0..muster.app.CLIP_BYTES + 1]
+    assert muster.app.Clip.of(long, none) is .None
+}
+
+/// Thread 3 with a message that has two pictures.
+fn shown() -> muster.app.State {
+    let s: muster.app.State = gallery_of([""])
+    let d: muster.wire.Desk = spoken([""])
+    d.thread[0].entries[0].kind = "message"
+    d.thread[0].entries[0].who = "Ana Ortiz"
+    d.thread[0].entries[0].detail = std.json.encode<Vec<muster.wire.Attached>>([muster.wire.Attached { id: "1-a", path: ".attachments/picture-a.png", w: 1206, h: 2622 }, muster.wire.Attached { id: "1-b", path: ".attachments/picture-b.jpg", w: 2048, h: 1536 }])
+    tell(mut s, .Heard(.Fresh { desk: d }))
+    s
+}
+
+test "the pictures of a message are asked for like those of an answer" {
+    let s: muster.app.State = shown()
+    assert asked(mut s) == ["picture .attachments/picture-a.png"]
+    tell(mut s, .Heard(.Painted { ask: wanted(11, ".attachments/picture-a.png"), shot: shot(".attachments/picture-a.png", 1, 1) }))
+    assert asked(mut s) == ["picture .attachments/picture-b.jpg"]
+}
+
+test "pictures in a message fit its width, side by side while there is room" {
+    let tall: muster.wire.Attached = muster.wire.Attached { id: "", path: "", w: 1206, h: 2622 }
+    let wide: muster.wire.Attached = muster.wire.Attached { id: "", path: "", w: 4000, h: 40 }
+    let alone: Vec<Vec<(u64, f32, f32)>> = muster.app.laid([tall.clone()], 320.0, 300.0)
+    assert alone.len() == 1 && alone[0][0].2 == 300.0 && alone[0][0].1 < 160.0
+    let rows: Vec<Vec<(u64, f32, f32)>> = muster.app.laid([tall.clone(), tall.clone(), tall.clone(), wide.clone(), tall.clone()], 320.0, 300.0)
+    let n: u64 = 0
+    for row in rows { let x: f32 = -8.0; for (i, w, h) in row { assert i == n && w >= 36.0 && h >= 36.0; n += 1; x += w + 8.0 }; assert x <= 320.0 }
+    assert n == 5 && rows[0].len() == 3
+}
+
+// ---- the network thread ----
+
+/// A server that keeps what it is sent, or is from before there were pictures.
+layer Receiver(old: bool, got: std.sync.Mutex<Vec<str>>): http.App {
+    fn routes(mut _b: http.RouterBuilder) {}
+    fn handle(mut req: http.Request) -> http.Response {
+        let path: str = std.bytes.to_str(req.path()) ?? ""
+        if path.ends_with("/beat") { return http.Response.json(200, muster.wire.Beat { beat: 1 }) }
+        if path.ends_with("/desk") { return http.Response.json(200, desk([])) }
+        let body: str = std.bytes.to_str(req.body_bytes()) ?? ""
+        if path == "/v1/pictures" {
+            if old { return http.Response.status(404) }
+            let p: muster.wire.Piece = std.json.decode<muster.wire.Piece>(body) ?? muster.wire.Piece { data: "" }
+            got.with({ mut list => list.push("${if p.id.len() > 0 { p.id } else { "new" }} ${p.from} ${p.data.len()} ${p.last}") })
+            return http.Response.json(200, muster.wire.Kept { id: if p.id.len() > 0 { p.id.clone() } else { "id${got.with({ mut list => list.len() })}" } })
+        }
+        got.with({ mut list => list.push(body) })
+        http.Response.no_content()
+    }
+}
+
+fn say_with(clips: Vec<muster.app.Clip>) -> Vec<muster.app.News> needs { http.Call } {
+    let l: muster.app.Line = muster.app.Line.new("http://muster.example")
+    let _ = muster.app.resume(mut l, .Some(("http://muster.example", "t")), "")
+    muster.app.handle(mut l, .Do { deed: .Say { thread: 3, ask: muster.wire.Say { body: "Look", to_agent: true }, clips: clips.clone() } })
+}
+
+fn receive(old: bool, got: std.sync.Mutex<Vec<str>>) {
+    provide { Receiver(old, got), http.Call.Loopback } {
+        let long: muster.app.Clip = muster.app.Clip { file: [7 for _ in 0..200_000] }
+        let news: Vec<muster.app.News> = say_with([long, clip(1)])
+        if old {
+            assert news.any({ n => n is .Refused { why, .. } && why.contains("cannot take pictures yet") }) && !news.any({ n => n is .Sent { .. } })
+            assert got.with({ mut list => list.len() }) == 0
+            return
+        }
+        assert news.any({ n => n is .Sent { slot: 3 } }) && !news.any({ n => n is .Refused { .. } })
+        let list: Vec<str> = got.with({ mut list => list.clone() })
+        assert list[0..3] == ["new 0 200000 false", "id1 150000 66668 true", "new 0 4 true"]
+        assert list[3].contains("Look") && list[3].contains("\"pictures\":[\"id1\",\"id3\"]")
+    }
+}
+
+test "pictures go up in pieces before the words, which name them" {
+    let got: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move got) }
+    receive(false, got)
+}
+
+test "a server from before this is said to need an update, and gets no half message" {
+    let got: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move got) }
+    receive(true, got)
+}
+
+// ---- what the Mac hands in ----
+
+/// A picture file of one colour, with a corner in another one.
+fn plate(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let dots: Vec<u8> = []
+    for y in 0..h { for x in 0..w { let on: bool = x < w / 4 && y < h / 4; dots.push(if on { 250 } else { 20 }); dots.push(90); dots.push(160); dots.push(255) } }
+    image.png_encode(image.Image { w, h, pixels: move dots })?
+}
+
+fn size_of(c: muster.app.Clip) -> (u32, u32) { if image.probe(c.file, image.Caps.default()) is .Some(h) { (h.w, h.h) } else { (0, 0) } }
+
+test "the Mac takes picture files and copied screenshots, makes large ones smaller and leaves the rest" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, muster.app.Shrink } {
+        std.test.with_temp_dir("muster-clips") { root =>
+            std.sys.Fs.write("$root/large.PNG", plate(3000, 1500)?)?
+            std.sys.Fs.write("$root/small.png", plate(80, 60)?)?
+            std.sys.Fs.write("$root/fake.jpg", [1, 2, 3])?
+            std.sys.Fs.write("$root/notes.txt", [104, 105])?
+            ui.desktop.MemoryDesktopCtrl.set_clipboard_files(["$root/large.PNG", "$root/notes.txt", "$root/small.png"])
+            let copied: Vec<muster.app.Clip> = muster.app.copied_files()
+            assert [size_of(c) for c in copied] == [(2048u32, 1024u32), (80u32, 60u32)]
+            assert copied[0].side == 220 && copied[1].side == 60 && copied[1].dots.len() == 60 * 60 * 4
+
+            assert muster.app.copied_picture().len() == 0
+            ui.desktop.MemoryDesktopCtrl.set_clipboard_png(.Some(plate(400, 300)?))
+            assert [size_of(c) for c in muster.app.copied_picture()] == [(400u32, 300u32)]
+
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["$root/small.png", "$root/fake.jpg"]))
+            let (chosen, why): (Vec<muster.app.Clip>, str) = muster.app.chosen_files()
+            assert chosen.len() == 1 && why.starts_with("Some of those")
+            // Nothing chosen is nothing wrong.
+            assert muster.app.chosen_files().1 == ""
+            assert ui.desktop.MemoryDesktopCtrl.open_calls()[0].allows_multiple
+        }?
+    }
+}

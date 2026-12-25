@@ -6,6 +6,11 @@ shareable extern service Bell {
     fn ring(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
 }
 
+/// Makes pictures ready to be sent: see `shrink.c`.
+pub extern service Shrink {
+    fn fit(file: [u8], by_name: bool, side: u32, mut out: [u8]) -> u64 = "muster_shrink"
+}
+
 /// Above every kind of event the window has a meaning for, so all it does is end the wait.
 const NEWS: u64 = 0x5001
 
@@ -105,6 +110,17 @@ fn place_caret(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHo
     } }
 }
 
+/// Hands the window the pictures that arrived, and lets go of those that are not shown any more.
+pub fn hang_pictures(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    let _ = r.with_window(.Main) { mut w => {
+        let old: Vec<ui.ImageId> = std.mem.take(mut s.gallery.worn)
+        for id in old { w.release_image(id) }
+        for d in s.arrivals() { s.placed(d, w.replace_image(d.old, d.dots, d.w, d.h)) }
+    } }
+    r.invalidate(.Main)
+    r.wake_now()
+}
+
 priv const SERVICE: str = "app.muster"
 
 /// The server's address and the session kept from last time.
@@ -121,13 +137,50 @@ priv fn remember(session: str) needs { ui.desktop.CredentialHost } {
     else { ui.desktop.CredentialHost.delete(SERVICE, "session") ?? () }
 }
 
+/// The kinds of files that can go along with a message. All of them are sent as PNG or JPEG.
+const PHOTOS: [str; 9] = ["png", "jpg", "jpeg", "heic", "heif", "gif", "webp", "tiff", "bmp"]
+
+fn is_photo(path: str) -> bool { let p: str = std.text.ascii_lower_str(path); PHOTOS.any({ e => p.ends_with(".$e") }) }
+
+/// The picture in `input`, which is a file or, `by_name`, where one is.
+fn clip_of(input: [u8], by_name: bool) -> Option<Clip> needs { Shrink } {
+    let file: Vec<u8> = [0 for _ in 0..CLIP_BYTES]
+    file.truncate(Shrink.fit(input, by_name, CLIP_SIDE, mut file))
+    let small: Vec<u8> = [0 for _ in 0..CLIP_BYTES]
+    small.truncate(Shrink.fit(file, false, THUMB_SIDE, mut small))
+    Clip.of(move file, small)
+}
+
+fn clips_of(paths: [str]) -> Vec<Clip> needs { Shrink } {
+    let out: Vec<Clip> = []
+    for i in 0..std.num.min(paths.len(), MOST_CLIPS + 1) { if clip_of(paths[i], true) is .Some(c) { out.push(c) } }
+    out
+}
+
+/// The pictures among the files on the clipboard.
+pub fn copied_files() -> Vec<Clip> needs { ui.desktop.Host, Shrink } { clips_of([p.clone() for p in ui.desktop.clipboard_read_files() ?? [] if is_photo(p)]) }
+
+/// The picture on the clipboard that is no file, like a screenshot.
+pub fn copied_picture() -> Vec<Clip> needs { ui.desktop.Host, Shrink } {
+    if (ui.desktop.clipboard_read_png() ?? .None) is .Some(png) && clip_of(png, false) is .Some(c) { [c] } else { [] }
+}
+
+/// Lets the person choose pictures, and says so when one could not be opened.
+pub fn chosen_files() -> (Vec<Clip>, str) needs { ui.desktop.Host, Shrink } {
+    let chosen: Vec<str> = (ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Add pictures"), prompt: .Some("Add"), can_choose_files: true, allows_multiple: true, allowed_extensions: [e.clone() for e in PHOTOS] }) ?? .None) ?? []
+    let clips: Vec<Clip> = clips_of(chosen)
+    let lost: bool = clips.len() < std.num.min(chosen.len(), MOST_CLIPS + 1)
+    (clips, if !lost { "" } else if chosen.len() == 1 { "That picture could not be opened." } else { "Some of those pictures could not be opened." })
+}
+
 /// Does what the last messages asked of the window and the Mac.
 priv fn settle(mut r: ui.app.Runner<Win, Msg>, mut s: State, jobs: std.sync.Sink<Job>, tray: std.sync.Shared<std.sync.Mutex<Tray>>, badge: u64) -> u64
-    needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost }
+    needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Shrink }
 {
     if std.mem.take(mut s.keep) is .Some(session) { remember(session) }
     std.Vec.drain_with<Job>(std.mem.take(mut s.jobs)) { move job => { let _ = jobs.send(move job) } }
     if s.page == .Terminal { fit_pane(mut r, mut s) }
+    if s.is_hanging() { hang_pictures(mut r, mut s) }
     s.refresh_pane()
     place_caret(mut r, mut s)
     put_in(tray, std.mem.take(mut s.place.orders))
@@ -135,10 +188,18 @@ priv fn settle(mut r: ui.app.Runner<Win, Msg>, mut s: State, jobs: std.sync.Sink
         .Nothing => {},
         .Copy { text } => { let _ = r.with_window(.Main) { mut w => { let _ = w.clipboard_write(text) } } },
         .Paste => {
+            let copied: Vec<Clip> = if s.can_attach() { copied_files() } else { [] }
             let pasted: str = ""
-            let _ = r.with_window(.Main) { mut w => { pasted = w.clipboard_read() ?? "" } }
+            if copied.len() == 0 { let _ = r.with_window(.Main) { mut w => { pasted = w.clipboard_read() ?? "" } } }
             if s.page == .Terminal { let _ = r.send(mut s, .Main, .Place(.Pasted(pasted)), update); put_in(tray, std.mem.take(mut s.place.orders)) }
             else if pasted.len() > 0 { let _ = r.send(mut s, .Main, .Type(.Put { text: pasted.replace("\r\n", "\n") }), update) }
+            // A copied screenshot. Where there are words as well, they are what was meant.
+            else if s.can_attach() { if copied.len() == 0 { copied = copied_picture() }; let _ = r.send(mut s, .Main, .Attached(move copied), update) }
+        },
+        .Pictures => {
+            let (clips, why): (Vec<Clip>, str) = chosen_files()
+            let _ = r.send(mut s, .Main, .Attached(move clips), update)
+            if why.len() > 0 { s.notice = why }
         },
         .Open { link, copy } => {
             if copy.len() > 0 { let _ = r.with_window(.Main) { mut w => { let _ = w.clipboard_write(copy) } } }
@@ -154,7 +215,7 @@ priv fn settle(mut r: ui.app.Runner<Win, Msg>, mut s: State, jobs: std.sync.Sink
     }
     // The composer floats over the page and grows with what is written, so the end moves up with it.
     if s.page == .Thread || s.page == .Topic {
-        let written: u64 = s.draft.text().len()
+        let written: u64 = s.draft.text().len() + (if s.has_strip() { (s.clips_here() + 1) * 1_000_000 } else { 0 })
         if written != s.written { s.written = written; if s.ended { s.to_end = true } }
         else if s.end_by_ns == 0 { s.ended = at_end(mut r, s.log_id()) }
     }
@@ -179,7 +240,7 @@ priv fn settle(mut r: ui.app.Runner<Win, Msg>, mut s: State, jobs: std.sync.Sink
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.KeychainSys, Bell, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.KeychainSys, Bell, Shrink, std.tasks.Tasks = std.tasks.PoolTasks } {
         provide { ui.desktop.Host.Live, ui.desktop.CredentialHost.Live } {
             std.sys.Process.ignore_sigpipe()
             let r: ui.app.Runner<Win, Msg> = ui.app.Runner.open<Win, Msg>()
@@ -213,7 +274,7 @@ pub fn main() -> u8 {
                     }
                     loop {
                         let .Ok(item) = news.try_recv() else { break }
-                        let follow: bool = ((item is .Fresh { .. } && s.page == .Thread) || (item is .Seen { .. } && s.page == .Topic)) && at_end(mut r, s.log_id())
+                        let follow: bool = ((item is .Fresh { .. } && s.page == .Thread) || (item is .Seen { .. } && s.page == .Topic) || (item is .Painted { .. } && s.page == .Thread)) && at_end(mut r, s.log_id())
                         let _ = r.send(mut s, .Main, .Heard(move item), update)
                         if follow { s.to_end = true }
                     }

@@ -75,6 +75,12 @@ worked out with a middle grey behind it, which is about what the system's blur m
   would leave slivers each row becomes a small group: its first cell, then every other cell next to the name of its column.
 - **Code** is all there: a line too long for the box goes on in the next row. Above it are its language and a button that copies it.
 - **Links** are teal, since they can be pressed. One whose words name another address says where it leads.
+- **Pictures** stand on a line of their own with corners of 10, as wide as the text at most, never larger than they
+  are and no taller than about a screen. One that is not there is a sentence in `soft` that says why.
+- **Pictures people send** stand above their words, at the same side, and need no bubble. One alone is large, several
+  stand in rows. A fine line goes around each, or a white screenshot would have no end on a white page.
+- **Pictures not yet sent** are squares above the words in the composer, 72 on the phone and 60 on the Mac, each with a
+  cross that takes it out. The cross is 20 wide and what can be pressed is 32.
 - A card only shows the start. It says how many rows or lines are missing, and nothing in it can be pressed by itself.
 - What stops in the middle, because it is still being written or was cut, is shown as what it was about to be.
 

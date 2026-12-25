@@ -59,11 +59,11 @@ pub fn release_turn(turn: Turn, delay_ms: i64) needs { sql.Db, std.sys.Clock } f
 /// An event in words for the agent.
 fn heard(e: Event) -> str {
     let at: str = "${utc_stamp(e.at_ms)} UTC"
-    if e.kind == "note" { "[$at] Note between teammates, from ${e.who}:\n${e.body}" }
+    if e.kind == "note" { "[$at] Note between teammates, from ${e.who}:\n${body_and_pictures(e)}" }
     else if e.kind == "nudge" { "[$at] From the agent in thread ${e.amount}, not from a person:\n${e.body}" }
     else if e.kind == "board" { "[$at] From the board, ${e.detail}, topic ${e.amount}:\n${e.body}" }
     else if e.kind == "scheduled" { "[$at] Scheduled instructions for this thread:\n${e.body}" }
-    else { "[$at] ${e.who}:\n${e.body}" }
+    else { "[$at] ${e.who}:\n${body_and_pictures(e)}" }
 }
 
 // ---- ending a turn ----

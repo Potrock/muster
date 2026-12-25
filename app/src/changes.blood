@@ -64,6 +64,7 @@ pub fn State.changed_here(s: State) -> Option<muster.wire.Changed> {
 /// The lines of the file on screen, for a page that scrolls. `side` is the room beside words.
 pub fn text_body(mut v: ui.View<Msg>, s: State, t: Type, side: f32) {
     let whole: bool = s.page == .Files || s.page == .Sheet
+    if whole && is_picture(s.peek.file) { picture_page(mut v, t.l, s, t.w, side); return }
     let note: str = s.text_note()
     if note.len() > 0 {
         v.col("note", ui.Box { w: pt(t.w), pad: ui.Insets.xy(side, 14.0) }) { mut v => plain(mut v, t.l, "t", note, t.size + 1.0, std.f32.round((t.size + 1.0) * 1.45), t.l.soft, t.w - 2.0 * side) }

@@ -51,8 +51,9 @@ pub enum Move {
 
 pub enum Deed {
     Board { what: Move },
-    Open { ask: muster.wire.NewThread },
-    Say { thread: i64, ask: muster.wire.Say },
+    /// `clips` are sent first, and what the server calls them goes along with the words.
+    Open { ask: muster.wire.NewThread, clips: Vec<Clip> },
+    Say { thread: i64, ask: muster.wire.Say, clips: Vec<Clip> },
     Step { thread: i64, ask: muster.wire.TakeStep },
     Snooze { thread: i64, minutes: i64 },
     Mark { thread: i64, mark: str },
@@ -75,8 +76,12 @@ pub enum News {
     Fresh { desk: muster.wire.Desk },
     Seen { view: View, board: muster.wire.Board },
     Opened { thread: i64 },
+    /// A message with pictures arrived. `slot` is the draft it was.
+    Sent { slot: i64 },
     /// What there was to see. When it is not ready yet, it is asked for again.
     Sighted { ask: Ask, sight: muster.wire.Sight },
+    /// A picture, opened and ready to be drawn, or why there is none.
+    Painted { ask: Ask, shot: Shot },
     Found { text: str, found: Vec<muster.wire.Found> },
     /// The server turned the last deed down, or could not be reached to do it.
     Refused { why: str, deed: Deed },
@@ -118,8 +123,8 @@ pub fn tidy_address(typed: str) -> str {
     if t.starts_with("localhost") || t.starts_with("127.") { "http://$t" } else { "https://$t" }
 }
 
-/// Does one deed and returns the id of a thread it opened, or 0.
-priv fn perform(l: Line, deed: Deed) -> i64 needs { http.Call } fails { http.ClientError } {
+/// Does one deed and returns the id of a thread it opened, or 0. `sent` are its pictures, as the server calls them.
+priv fn perform(l: Line, deed: Deed, sent: [str]) -> i64 needs { http.Call } fails { http.ClientError } {
     let api: muster.wire.Api.Http.Client = l.api()
     let pass: str = l.pass()
     match deed {
@@ -136,8 +141,8 @@ priv fn perform(l: Line, deed: Deed) -> i64 needs { http.Call } fails { http.Cli
             .Watch { ask } => { let _ = api.add_watch(pass, ask)? },
             .Unwatch { watch } => api.drop_watch(watch, pass)?,
         },
-        .Open { ask } => return api.open(pass, ask)?.id,
-        .Say { thread, ask } => api.say(thread, pass, ask)?,
+        .Open { ask, .. } => return api.open(pass, muster.wire.NewThread { pictures: [x.clone() for x in sent], ..ask.clone() })?.id,
+        .Say { thread, ask, .. } => api.say(thread, pass, muster.wire.Say { pictures: [x.clone() for x in sent], ..ask.clone() })?,
         .Step { thread, ask } => api.step(thread, pass, ask)?,
         .Snooze { thread, minutes } => api.snooze(thread, pass, muster.wire.Snooze { minutes })?,
         .Mark { thread, mark } => api.mark(thread, mark, pass)?,
@@ -232,19 +237,30 @@ pub fn handle(mut l: Line, job: Job) -> Vec<News> needs { http.Call } {
         },
         .Peer { ask } => [peer(l, ask)],
         .Do { deed } => {
-            let made: i64 = perform(l, deed) catch {
+            let slot: i64 = if deed is .Say { thread, .. } { thread } else { 0 }
+            let sent: Vec<str> = send_clips(l.api(), l.pass(), match deed { .Say { clips, .. } => clips.clone(), .Open { clips, .. } => clips.clone(), _ => Vec.new<Clip>() }) catch {
                 e => {
-                    let out: Vec<News> = [.Refused { why: reason(e).1, deed: deed.clone() }]
-                    add_all(mut out, refresh(mut l, true))
-                    return out
+                    let (status, why): (u16, str) = reason(e)
+                    return refuse(mut l, deed, if status == 404 || status == 405 { TAKES_NONE } else { why })
                 },
             }
+            let made: i64 = perform(l, deed, sent) catch { e => return refuse(mut l, deed, reason(e).1) }
             let out: Vec<News> = []
+            if sent.len() > 0 { out.push(.Sent { slot }) }
             if made > 0 && deed is .Open { .. } { l.looking = made; out.push(.Opened { thread: made }) }
             add_all(mut out, refresh(mut l, true))
             out
         },
     }
+}
+
+const TAKES_NONE: str = "Your server cannot take pictures yet. Update Muster there, and send this again."
+
+/// Gives a deed back that could not be done.
+priv fn refuse(mut l: Line, deed: Deed, why: str) -> Vec<News> needs { http.Call } {
+    let out: Vec<News> = [.Refused { why: why.clone(), deed: deed.clone() }]
+    add_all(mut out, refresh(mut l, true))
+    out
 }
 
 /// Goes on with the address and session kept from last time, or says there is none.

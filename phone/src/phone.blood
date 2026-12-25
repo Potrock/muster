@@ -52,6 +52,9 @@ pub struct Phone {
     pub offer_in: Option<Offer> = Option.None,
     /// Whether to open the camera.
     pub scan: bool = false,
+    /// The file of the picture to show large, until iOS has taken it, and what it is called.
+    pub large: Vec<u8> = [],
+    pub large_name: Option<str> = Option.None,
 }
 
 pub fn Phone.place(p: Phone) -> Place {
@@ -81,6 +84,7 @@ priv fn has_form(s: muster.app.State) -> bool {
 /// Handles a message as the phone does: it remembers the way back, and leaves the rest to the app.
 pub fn Phone.on(mut p: Phone, move msg: muster.app.Msg, mut cmds: ui.Cmds<muster.app.Msg>) {
     if msg is .Pair(what) && p.joins(what, mut cmds) { return }
+    if msg is .Enlarge(entry, path) && p.enlarge(entry, path) { return }
     if msg is .Escape && !has_form(p.s) {
         if p.s.schedule_form { muster.app.update(mut p.s, .ScheduleForm(false), mut cmds); p.keys = .Leave } else { p.back(mut cmds) }
         return
@@ -140,6 +144,14 @@ pub fn Phone.on(mut p: Phone, move msg: muster.app.Msg, mut cmds: ui.Cmds<muster
     else if before.page != .New && before.page != .SignIn { p.trail.push(before) }
     p.settle_trail()
     p.look_beside()
+}
+
+/// Shows a picture in iOS's own viewer, where two fingers make it larger. Returns whether it is there to be shown.
+priv fn Phone.enlarge(mut p: Phone, entry: i64, path: str) -> bool {
+    let .Some(x) = p.s.gallery.all.find({ x => x.entry == entry && x.path == path && x.file.len() > 0 && x.frame.w > 0.0 }) else { return false }
+    p.large = x.file.clone()
+    p.large_name = .Some(muster.app.name_part(x.at))
+    true
 }
 
 /// What was typed as a server's address, with `http://` where nobody could have a certificate.

@@ -250,6 +250,7 @@ pub fn composer(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, hint: str, le
     let tall: f32 = ph.composer_text(p, least, room, mut v)
     v.col("composer", ui.Box { w: muster.app.pt(width), gap: 6.0, style }) { mut v =>
         v.on_click(.Focus)
+        if s.has_strip() { muster.app.strip(mut v, l, s, room, CLIP) }
         above(mut v)
         v.row("line", ui.Box { w: .Fill, h: muster.app.pt(if tight && tall < SEND { SEND } else { tall }), align: .Center }) { mut v =>
             typed(mut v, p, ph, .Composer, hint, room, tall)
@@ -257,6 +258,13 @@ pub fn composer(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, hint: str, le
         }
         if !tight {
             v.row("tools", ui.Box { h: muster.app.pt(SEND), align: .Center, gap: 2.0 }) { mut v =>
+                if s.can_attach() {
+                    v.row("attach", ui.Box { w: muster.app.pt(SEND), h: muster.app.pt(SEND), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, pressed_bg: .Some(p.veil(0.12)) }) }) { mut v =>
+                        v.on_click(.Attach)
+                        muster.app.icon(mut v, "g", .Picture, 21.0, p.l.soft)
+                    }
+                    v.describe(0, "Add pictures")
+                }
                 tools(mut v)
                 v.space()
                 finish(mut v, p, s, verb, stop)
@@ -266,13 +274,18 @@ pub fn composer(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, hint: str, le
 }
 
 const SEND: f32 = 38.0
+/// How large a picture in the composer is.
+const CLIP: f32 = 72.0
+
+/// Whether nothing at all is in the message yet.
+pub fn is_empty(s: muster.app.State) -> bool { s.draft.is_blank() && !(s.can_attach() && (s.clips_here() > 0 || s.coming > 0)) }
 
 /// The button at the end of the composer. It sends what is written. Before anything is, it stops the agent that
 /// is at work on the thread `stop`.
 priv fn finish(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State, verb: str, stop: i64) {
     let l: muster.app.Look = p.l
-    let ready: bool = !s.draft.is_blank()
-    let halts: bool = !ready && stop != 0
+    let ready: bool = s.is_ready()
+    let halts: bool = is_empty(s) && stop != 0
     v.row(if halts { "halt" } else { "send" }, ui.Box { w: muster.app.pt(SEND), h: muster.app.pt(SEND), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(if ready { l.accent } else { p.veil(0.09) }), pressed_bg: .Some(if ready { l.accent.with_alpha(0.75) } else { p.veil(0.16) }) }) }) { mut v =>
         v.on_click(if halts { .Mark(stop, "stop") } else { .Send })
         v.describe(if ready || halts { 0 } else { ui.DISABLED }, if halts { "Stop the agent" } else { verb })
@@ -281,7 +294,7 @@ priv fn finish(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State, verb
 }
 
 /// Whether the composer over a page is one line: nothing is written in it, and nobody is about to.
-pub fn Phone.is_tight(ph: Phone) -> bool { !ph.s.draft.focused && ph.s.draft.is_blank() && ph.s.editing == 0 }
+pub fn Phone.is_tight(ph: Phone) -> bool { !ph.s.draft.focused && ph.s.draft.is_blank() && ph.s.editing == 0 && !ph.s.has_strip() }
 
 /// How tall the text in the composer may get before it scrolls: about six lines with the keyboard up.
 priv fn Phone.composer_text(ph: Phone, p: Pen, least: f32, width: f32, mut v: ui.View<muster.app.Msg>) -> f32 {
@@ -345,7 +358,8 @@ fn Pen.dock_up(p: Pen) -> f32 { if p.keyboard > p.bottom { p.keyboard + 8.0 } el
 /// How high the composer is: its text, the row of choices, and the space around both.
 pub fn Phone.dock_tall(ph: Phone, p: Pen, mut v: ui.View<muster.app.Msg>) -> f32 {
     let text: f32 = ph.composer_text(p, 1.0, p.dock_w() - 32.0, mut v)
-    if !ph.is_tight() { text + 64.0 } else if text > SEND { text + 12.0 } else { SEND + 12.0 }
+    let over: f32 = ph.s.strip_tall(p.dock_w() - 32.0, CLIP)
+    if !ph.is_tight() { text + 64.0 + (if over > 0.0 { over + 6.0 } else { 0.0 }) } else if text > SEND { text + 12.0 } else { SEND + 12.0 }
 }
 
 /// How much of a page the composer covers, for the space at the page's end.

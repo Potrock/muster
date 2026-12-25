@@ -27,12 +27,16 @@ pub struct Lookout {
     pub env: Vec<str>,
     /// Whether agents work in sandboxes.
     pub away: bool = false,
+    /// Muster's own program, which opens pictures in a process of its own. Without it that happens here.
+    pub muster: str = "",
+    /// Where the pictures are that people attached.
+    pub kept: str = "",
 }
 
 const GIT_KNOWS: [str; 5] = ["PATH=", "HOME=", "XDG_CONFIG_HOME=", "TMPDIR=", "DEVELOPER_DIR="]
 
 pub fn Lookout.of(o: Office, rooms: str) -> Lookout {
-    Lookout { work: o.work.clone(), rooms: rooms.clone(), env: o.env.clone(), away: o.sandboxes is .Some(_) }
+    Lookout { work: o.work.clone(), rooms: rooms.clone(), env: o.env.clone(), away: o.sandboxes is .Some(_), muster: o.muster.clone(), kept: o.kept.clone() }
 }
 
 /// Nothing to see, and the sentence that says so.

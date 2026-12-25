@@ -1,0 +1,124 @@
+/// Pictures in a thread's folder, for people who are not at this machine.
+///
+/// An agent can write any bytes and call them a picture. So a file is only ever opened by a process of its
+/// own, which has nothing to lose, and what goes out is a PNG or JPEG that was opened there once already.
+namespace muster
+
+/// The largest file that is opened, and the largest that is sent.
+const MOST_RAW: u64 = 40_000_000
+const MOST_SENT: u64 = 3_000_000
+/// How many dots are sent. That is more than any phone has.
+const MOST_DOTS: u64 = 4_000_000
+const LONGEST: u32 = 8_000
+/// How large a drawing becomes, which has no size of its own.
+const DRAWN: u64 = 1_600
+
+const NO_PICTURE: str = "This is not a picture that Muster can open."
+const LARGE_PICTURE: str = "This picture is too large to send."
+
+/// The size to send a picture in.
+fn sent_size(w: u32, h: u32) -> (u32, u32) {
+    let (x, y): (f64, f64) = (w.to_f64(), h.to_f64())
+    let by: f64 = std.f64.min(1.0, std.f64.sqrt(MOST_DOTS.to_f64() / (x * y)))
+    by = std.f64.min(by, LONGEST.to_f64() / std.f64.max(x, y))
+    if by >= 1.0 { return (w, h) }
+    let (a, b): (u32, u32) = (std.f64.floor(x * by).to_u32(), std.f64.floor(y * by).to_u32())
+    (if a < 1 { 1 } else { a }, if b < 1 { 1 } else { b })
+}
+
+/// The same picture as a PNG or JPEG that is small enough. One that is already is left as it was.
+pub fn shrink(bytes: [u8]) -> Vec<u8> fails { image.Error } {
+    let caps: image.Caps = image.Caps.default()
+    let whole: image.Image = image.decode(bytes, caps)?
+    let (w, h): (u32, u32) = sent_size(whole.w, whole.h)
+    let same: bool = w == whole.w && h == whole.h
+    let kind: Option<image.Header> = image.probe(bytes, caps)
+    if same && bytes.len() <= MOST_SENT && kind is .Some(k) && (k.format == .Png || k.format == .Jpeg) { return bytes.to_vec() }
+    let fit: image.Image = if same { whole } else { image.resize(whole, w, h)? }
+    let png: Vec<u8> = image.png_encode(fit)?
+    if png.len() <= MOST_SENT { return png }
+    // A photo. What shows through would be black in a JPEG.
+    let solid: image.Image = image.flatten_rgba(fit, 0x00ff_ffff)?
+    for quality in [85u32, 70, 50] {
+        let jpeg: Vec<u8> = image.jpeg_encode(solid, quality)?
+        if jpeg.len() <= MOST_SENT { return jpeg }
+    }
+    fail image.Error.Unsupported
+}
+
+/// `muster picture FILE`, which the server starts. Writes the picture out, or says by its status why not.
+fn print_picture(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(shrink(std.sys.Fs.read(path)?)?)?
+        0
+    } catch {
+        image.Error.PixelLimit { .. } => 4,
+        image.Error.Malformed | image.Error.Unsupported => 3,
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+/// Runs a program that turns `path` into something else, and returns what it printed.
+priv fn turn_out(program: str, args: [str], until_ms: i64) -> Vec<u8> needs { std.sys.Process, std.sys.Clock } fails { Unseen } {
+    let left: i64 = until_ms - now_ms()
+    if left <= 0 { fail unseen("Opening this picture takes too long.") }
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    // It is told nothing about this machine or this server.
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    std.sys.timeout(mut cmd, left.to_u64() * 1_000_000)
+    let done: std.sys.BytesOutput = std.sys.run_bytes(cmd, MOST_SENT + 1) catch { std.sys.IoError { .. } => fail unseen("Muster could not open this picture.") }
+    if done.timed_out { fail unseen("Opening this picture takes too long.") }
+    match done.status {
+        .Code { code: 0 } => done.stdout.clone(),
+        .Code { code: 4 } => fail unseen(LARGE_PICTURE),
+        _ => fail unseen(NO_PICTURE),
+    }
+}
+
+/// Makes `bytes` ready to send, by way of files in a room of their own.
+priv fn made_ready(l: Lookout, thread: i64, bytes: [u8], drawing: bool, until_ms: i64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Unseen }
+{
+    if l.muster.len() == 0 && !drawing { return shrink(bytes) catch { image.Error.PixelLimit { .. } => fail unseen(LARGE_PICTURE), _ => fail unseen(NO_PICTURE) } }
+    let at: str = "${l.rooms}/picture-$thread"
+    defer { std.sys.Fs.remove_tree(at) ?? () }
+    let raw: str = "$at/${if drawing { "in.svg" } else { "in" }}"
+    try {
+        make_profile(l.rooms)?
+        std.sys.Fs.make_dir_all(at)?
+        std.sys.Fs.write(raw, bytes.to_vec())?
+    } catch { std.sys.IoError { kind, .. } => fail unseen("Muster has no room to open pictures in: $kind.") }
+    if drawing {
+        // It comes with every Mac, and does not follow what a drawing points to.
+        if !(std.sys.Fs.exists("/usr/bin/sips") ?? false) { fail unseen("This server cannot draw SVG files. A PNG of it can be shown.") }
+        let _ = turn_out("/usr/bin/sips", ["-s", "format", "png", "-Z", "$DRAWN", raw, "--out", "$at/out.png"], until_ms)?
+        raw = "$at/out.png"
+        if l.muster.len() == 0 { return shrink(std.sys.Fs.read(raw) catch { _ => fail unseen(NO_PICTURE) }) catch { _ => fail unseen(NO_PICTURE) } }
+    }
+    turn_out(l.muster, ["picture", raw], until_ms)?
+}
+
+/// Where a picture is in the thread's folder. Agents write it as they please: from there, or from the top of the disk.
+fn picture_place(l: Lookout, thread: i64, path: str) -> str needs { std.sys.Fs } fails { Unseen } {
+    let p: str = (path.strip_prefix("file://") ?? path.clone()).replace("%20", " ")
+    for root in [l.folder(thread) ?? "", "${l.work}/thread-$thread"] {
+        if root.len() > 0 && p.starts_with("$root/") { p = p[root.len() + 1..].clone(); break }
+    }
+    while p.starts_with("./") { p = p[2..].clone() }
+    if p.starts_with("/") || p.starts_with("~") || p.starts_with("../") { fail unseen("This picture is outside the thread’s folder, so Muster does not show it.") }
+    inner_path(p)?
+}
+
+/// One picture, as it is now.
+pub fn picture_of(l: Lookout, thread: i64, project: str, path: str, until_ms: i64) -> muster.wire.Picture
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error, Unseen }
+{
+    let name: str = picture_place(l, thread, path)?
+    let sent: Option<Vec<u8>> = attached_bytes(l.kept, thread, name)?
+    let (bytes, size): (Vec<u8>, u64) = if sent is .Some(b) { (b.clone(), b.len()) } else { bytes_of(l, thread, project, name, MOST_RAW, until_ms)? }
+    if size > bytes.len() { fail unseen(LARGE_PICTURE) }
+    let ready: Vec<u8> = made_ready(l, thread, bytes, std.text.ascii_lower_str(name).ends_with(".svg"), until_ms)?
+    let .Some(k) = image.probe(ready, image.Caps.default()) else { fail unseen(NO_PICTURE) }
+    muster.wire.Picture { path: name, w: k.w.to_i64(), h: k.h.to_i64(), data: std.enc.base64_str(ready, .Standard) }
+}

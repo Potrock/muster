@@ -594,7 +594,7 @@ fn thread(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
     dock(mut v, p, ph.dock_tall(p, mut v)) { mut v =>
         composer(mut v, p, ph, hint, 1.0, p.dock_w(), true, "Send", if muster.app.busy(c) { c.id } else { 0 }, { mut _v => }) { mut v =>
             to_whom(mut v, p, s)
-            if muster.app.busy(c) && !s.draft.is_blank() { tool(mut v, p, "stop", "Stop", .Stop, false, .Mark(c.id, "stop")) }
+            if muster.app.busy(c) && !is_empty(s) { tool(mut v, p, "stop", if p.dock_w() < 400.0 { "" } else { "Stop" }, .Stop, false, .Mark(c.id, "stop")) }
         }
     }
 }
@@ -643,7 +643,7 @@ fn ending(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, thread: i64, e: mus
     if e.kind == "stopped" { aside(mut v, p, "e${e.id}", .Stop, "${e.who} stopped the agent", l.soft); return }
     if e.kind == "finish" {
         v.col("e${e.id}", ui.Box { w: muster.app.pt(w), gap: 4.0 }) { mut v =>
-            muster.app.markdown(mut v, l, "t", e.body, p.z(16.0), l.text, w)
+            muster.app.illustrated(mut v, l, "t", e.body, p.z(16.0), l.text, w, ph.s, e.id)
             v.row("copy", ui.Box { w: .Hug, h: muster.app.pt(TOUCH), align: .Center, gap: 7.0 }) { mut v =>
                 v.on_click(.CopyText(e.body.clone()))
                 muster.app.icon(mut v, "g", .Copy, 16.0, l.faint)
@@ -704,7 +704,8 @@ fn said(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State, e: muster.w
         }
         // The agent does not hear a note, so it looks like paper and not like something said to it.
         let bubble: ui.Style = ui.Style { radius: 23.0, corners: .Squircle, pad: ui.Insets.xy(17.0, 11.0), border_w: 1.0, border: .Some(if note { l.rim } else { ui.Color.clear() }), bg: .Some(if note { l.raised } else if mine { l.mine } else { l.tint(0.07) }) }
-        v.col("b", ui.Box { w: .Hug, style: v.style(bubble) }) { mut v => say(mut v, p, "t", e.body, 17.0, l.text, w * 0.88 - 34.0) }
+        muster.app.sent_pictures(mut v, l, s, e, w * 0.88, 280.0, mine)
+        if e.body.len() > 0 { v.col("b", ui.Box { w: .Hug, style: v.style(bubble) }) { mut v => say(mut v, p, "t", e.body, 17.0, l.text, w * 0.88 - 34.0) } }
     }
 }
 

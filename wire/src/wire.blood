@@ -346,6 +346,8 @@ pub struct NewThread {
     /// The id of an [[Agent]], when `run` names no model. The usual one when empty.
     pub agent: str = "",
     pub run: Run = Run {},
+    /// Pictures that go along with `prompt`, by what [[Kept]] called them. With any, `prompt` may be empty.
+    pub pictures: Vec<str> = [],
 }
 
 /// The answer to anything that makes something new.
@@ -357,6 +359,43 @@ pub struct Say {
     pub body: str,
     /// Wakes the agent. Without it, the message is a note for the people in the thread.
     pub to_agent: bool = true,
+    /// Pictures that go along with `body`, by what [[Kept]] called them. With any, `body` may be empty.
+    pub pictures: Vec<str> = [],
+}
+
+/// A part of a picture that somebody attaches: a PNG or JPEG file, sent before the words it belongs to.
+@derive(Eq, Show, std.Json)
+pub struct Piece {
+    /// What [[Kept]] called the picture, and empty in its first piece.
+    pub id: str = "",
+    /// How much of the file has been sent before.
+    pub from: i64 = 0,
+    /// The next bytes, in Base64.
+    pub data: str,
+    pub last: bool = false,
+}
+
+/// How many bytes of a picture go into one [[Piece]].
+pub const PICTURE_PIECE: u64 = 150_000
+
+@derive(Eq, Show, std.Json)
+pub struct Kept { pub id: str }
+
+/// A picture that belongs to a message.
+@derive(Eq, Show, std.Json)
+pub struct Attached {
+    pub id: str,
+    /// Where the agent has it, from the thread's folder. [[Looks.look]] shows it by this name too.
+    pub path: str,
+    /// In dots.
+    pub w: i64,
+    pub h: i64,
+}
+
+/// The pictures of an [[Entry]] of this kind, which are in its `detail`.
+pub fn attached(kind: str, detail: str) -> Vec<Attached> {
+    if kind != "message" && kind != "note" || !detail.starts_with("[{") { return [] }
+    std.json.decode<Vec<Attached>>(detail) ?? []
 }
 
 @derive(Eq, Show, std.Json)

@@ -19,9 +19,9 @@ pub enum Glance {
     Unfold { line: i64 },
 }
 
-/// One question to the server. `what` is `changes`, `diff`, `folder` or `file`.
+/// One question to the server. `what` is `changes`, `diff`, `folder`, `file` or `picture`, and `entry` the event that shows it.
 @derive(Eq, Show)
-pub struct Ask { pub thread: i64, pub what: str, pub path: str = "", pub was: str = "", pub ticket: i64 = 0 }
+pub struct Ask { pub thread: i64, pub what: str, pub path: str = "", pub was: str = "", pub ticket: i64 = 0, pub entry: i64 = 0 }
 
 /// What is known of the folder of the thread `thread`.
 pub struct Peek {
@@ -90,7 +90,7 @@ fn State.glance(mut s: State, move what: Glance) {
             if path != s.peek.file { s.peek.text = .None; s.peek.file_note = ""; s.peek.text_at = 0.0 }
             s.peek.file = path.clone()
             s.peek.file_why = ""
-            s.ask("file", path, "")
+            if is_picture(path) { s.ask_page(path) } else { s.ask("file", path, "") }
             // What lies around it, for the list beside it.
             let around: str = folder_part(path)
             if s.peek.folder != around || s.folder_here() is .None { s.peek.folder = around.clone(); s.peek.folder_why = ""; s.peek.list_at = 0.0; s.ask("folder", around, "") }
@@ -120,12 +120,13 @@ fn State.keep_looking(mut s: State) {
         if s.peek.path.len() > 0 { s.ask("diff", s.peek.path, s.peek.was) }
     } else {
         s.ask("folder", s.peek.folder, "")
-        if s.peek.file.len() > 0 { s.ask("file", s.peek.file, "") }
+        if s.peek.file.len() > 0 { if is_picture(s.peek.file) { s.ask_page(s.peek.file) } else { s.ask("file", s.peek.file, "") } }
     }
 }
 
 /// Takes in an answer, unless the page has moved on to something else since.
 fn State.sighted(mut s: State, ask: Ask, move sight: muster.wire.Sight) {
+    if ask.what == "picture" { if ask.thread == s.open { s.still_wanted(ask, sight) }; return }
     if ask.thread != s.open || ask.thread != s.peek.thread { return }
     let wanted: bool = match ask.what {
         w if w == "diff" => ask.path == s.peek.path,
@@ -202,6 +203,9 @@ priv fn last_slash(path: str) -> u64 {
 /// How long to wait before asking again whether an answer is ready. About a second in all, because the beat waits meanwhile.
 const PAUSES_MS: [u64; 6] = [40, 60, 100, 150, 250, 400]
 
+/// Why the server sent no picture. One from before there were any says that the thread is gone, though it is open here.
+fn no_picture(answer: (u16, str)) -> str { if answer.0 == 404 { "The server has to be updated before it can show pictures." } else { answer.1.clone() } }
+
 /// Asks, and asks again for a moment while the server is still looking.
 fn peer(l: Line, ask: Ask) -> News needs { http.Call } {
     let looks: muster.wire.Looks.Http.Client = muster.wire.Looks.Http.Client { base: l.address.clone() }
@@ -209,8 +213,9 @@ fn peer(l: Line, ask: Ask) -> News needs { http.Call } {
     let turn: u64 = 0
     loop {
         let sight: muster.wire.Sight = looks.look(ask.thread, ask.what, l.pass(), ask.path, ask.was, ticket) catch {
-            e => return .Sighted { ask: ask.clone(), sight: muster.wire.Sight { ready: true, why: reason(e).1 } },
+            e => return if ask.what == "picture" { .Painted { ask: ask.clone(), shot: Shot { why: no_picture(reason(e)) } } } else { .Sighted { ask: ask.clone(), sight: muster.wire.Sight { ready: true, why: reason(e).1 } } },
         }
+        if sight.ready && ask.what == "picture" { return .Painted { ask: ask.clone(), shot: Shot.of(sight) } }
         if sight.ready || turn >= PAUSES_MS.len() { return .Sighted { ask: ask.clone(), sight } }
         ticket = sight.ticket
         pause(PAUSES_MS[turn])

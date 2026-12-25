@@ -28,6 +28,7 @@ pub struct Sight {
     pub diffs: Vec<Diff> = [],
     pub folders: Vec<Folder> = [],
     pub sheets: Vec<Sheet> = [],
+    pub pictures: Vec<Picture> = [],
 }
 
 /// Everything that is different since the thread's branch left the project.
@@ -102,10 +103,22 @@ pub struct Sheet {
     pub lines: Vec<str> = [],
 }
 
+/// One picture, no larger than a screen has use for.
+@derive(Eq, Show, std.Json)
+pub struct Picture {
+    /// From the thread's folder, however it was asked for.
+    pub path: str,
+    /// In dots.
+    pub w: i64,
+    pub h: i64,
+    /// A PNG or JPEG file in Base64.
+    pub data: str,
+}
+
 @derive(http.Api)
 @http.Api(prefix: "/v1/looks")
 pub service Looks {
-    /// `what` is `changes`, `diff`, `folder` or `file`, and `path` which of them. `was` is the place a
+    /// `what` is `changes`, `diff`, `folder`, `file` or `picture`, and `path` which of them. `was` is the place a
     /// file moved from, which a diff needs to know.
     @http.get(path: "/{thread}/{what}")
     @http.headers(pass: "Authorization")

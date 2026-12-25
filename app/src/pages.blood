@@ -217,7 +217,7 @@ fn log(mut v: ui.View<Msg>, l: Look, s: State, c: muster.wire.Card, t: muster.wi
 fn ending(mut v: ui.View<Msg>, l: Look, s: State, thread: i64, e: muster.wire.Entry, w: f32) {
     if e.kind == "finish" {
         v.col("e${e.id}", ui.Box { w: pt(w), gap: 6.0 }) { mut v =>
-            markdown(mut v, l, "t", e.body, READ, l.text, w)
+            illustrated(mut v, l, "t", e.body, READ, l.text, w, s, e.id)
             v.row("do", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0 } }) { mut v =>
                 v.row("copy", ui.Box { w: pt(26.0), h: pt(26.0), align: .Center, style: v.style(ui.Style { hover_opacity: .Some(0.6) }) }) { mut v =>
                     v.on_click(.CopyText(e.body.clone()))
@@ -266,7 +266,7 @@ fn entry(mut v: ui.View<Msg>, l: Look, s: State, e: muster.wire.Entry, w: f32) {
                 icon(mut v, "g", if e.kind == "scheduled" { .Clock } else { .Branch }, 14.0, l.soft)
             }
         }
-        v.col("said", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+        v.col("said", ui.Box { w: .Hug, gap: 5.0, align: if mine { .End } else { .Start } }) { mut v =>
             if !mine {
                 v.row("who", ui.Box { w: .Hug, align: .Center, gap: 7.0, h: pt(18.0) }) { mut v =>
                     words(mut v, "n", if e.who.len() > 0 { e.who } else if e.kind == "scheduled" { "Scheduled" } else { "Another thread" }, ROW, MEDIUM, l.text)
@@ -277,7 +277,8 @@ fn entry(mut v: ui.View<Msg>, l: Look, s: State, e: muster.wire.Entry, w: f32) {
             }
             // The agent does not hear a note, so it looks like paper and not like something said to it.
             let bubble: ui.Style = ui.Style { radius: 18.0, corners: .Squircle, pad: ui.Insets.xy(15.0, 10.0), border_w: 1.0, border: .Some(if note { l.rim } else { ui.Color.clear() }), bg: .Some(if note { l.raised } else if mine { l.mine } else { l.tint(if l.dark { 0.07 } else { 0.05 }) }) }
-            v.col("b", ui.Box { w: .Hug, style: v.style(bubble) }) { mut v => plain(mut v, l, "t", e.body, READ, 22.0, l.text, most) }
+            sent_pictures(mut v, l, s, e, most, 300.0, mine)
+            if e.body.len() > 0 { v.col("b", ui.Box { w: .Hug, style: v.style(bubble) }) { mut v => plain(mut v, l, "t", e.body, READ, 22.0, l.text, most) } }
         }
     }
 }

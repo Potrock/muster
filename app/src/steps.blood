@@ -265,7 +265,7 @@ pub fn work_log(mut v: ui.View<Msg>, l: Look, g: Gauge, s: State, key: str, work
     v.col(key, ui.Box { w: pt(w), gap: 10.0 }) { mut v =>
         let i: u64 = 0
         while i < list.len() {
-            if list[i] is .Said(e) { markdown(mut v, l, "e${e.id}", e.body, g.prose, l.text, w); i += 1; continue }
+            if list[i] is .Said(e) { illustrated(mut v, l, "e${e.id}", e.body, g.prose, l.text, w, s, e.id); i += 1; continue }
             let to: u64 = i
             while to < list.len() && !(list[to] is .Said(_)) { to += 1 }
             v.col("r$i", ui.Box { w: pt(w) }) { mut v =>

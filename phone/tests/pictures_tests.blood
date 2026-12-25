@@ -1,0 +1,48 @@
+/// Pictures on the phone: a press shows one large in iOS's own viewer.
+namespace muster.phone.tests
+
+fn with_picture() -> muster.phone.Phone {
+    let p: muster.phone.Phone = signed_in([card(1, false)])
+    hand(mut p, .Open(1))
+    p.s.gallery.thread = 1
+    p.s.gallery.all = [
+        muster.app.Painting { entry: 5, path: "./out/a.png", at: "out/a.png", frame: muster.app.Frame { w: 2.0, h: 1.0 }, file: [1, 2, 3], state: .Settled },
+        muster.app.Painting { entry: 5, path: "gone.png", frame: muster.app.Frame { why: "It is not there any more." }, state: .Settled },
+    ]
+    p.s.jobs.clear()
+    p
+}
+
+test "a press on a picture hands its file to the viewer and stays on the page" {
+    let p: muster.phone.Phone = with_picture()
+    let trail: u64 = p.trail.len()
+    hand(mut p, .Enlarge(5, "./out/a.png"))
+    assert p.large == [1u8, 2, 3] && p.large_name == .Some("a.png")
+    assert p.s.page == .Thread && p.trail.len() == trail && p.s.jobs.len() == 0
+}
+
+test "a press on one that is not there asks for it again" {
+    let p: muster.phone.Phone = with_picture()
+    hand(mut p, .Enlarge(5, "gone.png"))
+    assert p.large_name is .None && p.s.jobs.len() == 1
+}
+
+fn clip() -> muster.app.Clip { muster.app.Clip { file: [1], side: 1, dots: [1, 1, 1, 255] } }
+
+test "a picture opens the composer up, and the agent can only be stopped while the message is empty" {
+    let p: muster.phone.Phone = signed_in([card(1, false)])
+    hand(mut p, .Open(1))
+    assert p.is_tight() && muster.phone.is_empty(p.s)
+    hand(mut p, .Attach)
+    assert p.s.wish is .Pictures
+    hand(mut p, .Coming(1))
+    assert !p.is_tight() && !muster.phone.is_empty(p.s) && !p.s.is_ready()
+    hand(mut p, .Coming(-1))
+    hand(mut p, .Attached([clip()]))
+    assert !p.is_tight() && p.s.is_ready()
+    hand(mut p, .Send)
+    // What is on its way still shows, but the message is empty again.
+    assert !p.is_tight() && muster.phone.is_empty(p.s) && p.s.page == .Thread
+    hear(mut p, .Sent { slot: 1 })
+    assert p.is_tight()
+}

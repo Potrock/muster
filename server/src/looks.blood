@@ -60,6 +60,7 @@ pub fn see(l: Lookout, thread: i64, what: str, path: str, was: str) -> muster.wi
             },
             w if w == "diff" => muster.wire.Sight { ready: true, diffs: [diff_of(l, thread, project, path, was, until)?] },
             w if w == "folder" => muster.wire.Sight { ready: true, folders: [folder_of(l, thread, project, path, until)?] },
+            w if w == "picture" => muster.wire.Sight { ready: true, pictures: [picture_of(l, thread, project, path, until)?] },
             _ => muster.wire.Sight { ready: true, sheets: [sheet_of(l, thread, project, path, until)?] },
         }
     } catch { Unseen.Unseen { why } => muster.wire.Sight { ready: true, why }, _ => ? }
@@ -84,7 +85,7 @@ pub fn look_once(l: Lookout, hatch: std.sync.Shared<std.sync.Mutex<Hatch>>) -> b
 /// The answers to [[muster.wire.Looks]].
 pub layer Looker(hatch: std.sync.Shared<std.sync.Mutex<Hatch>>): muster.wire.Looks needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     fn look(thread: i64, what: str, pass: str, path: str, was: str, ticket: i64) -> muster.wire.Sight fails { http.Answered } {
-        if !["changes", "diff", "folder", "file"].any({ w => w == what }) { fail missing() }
+        if !["changes", "diff", "folder", "file", "picture"].any({ w => w == what }) { fail missing() }
         let me: Member = reader(pass)?
         // The same rule as for the thread itself, every time.
         let _ = try { thread_for(.Member { id: me.id }, thread)? } catch {

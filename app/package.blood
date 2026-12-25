@@ -12,6 +12,8 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
         // Reads the Markdown agents write.
         Dep { name: "md", source: .Blood }
+        // Opens the pictures agents show.
+        Dep { name: "image", source: .Blood }
         // For the line that carries terminals and ports, which waits for several things at once.
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         // What draws a terminal, and what a terminal is.
@@ -20,5 +22,9 @@ Package {
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     // Lets the network thread wake the window; every other window call stays on the main thread.
-    ffi: Ffi { symbols: ["blood_ui_post_event"] }
+    // `shrink.c` makes pictures ready to be sent with what macOS and iOS have for it.
+    ffi: Ffi {
+        symbols: ["blood_ui_post_event", "muster_shrink"]
+        macos: Link { c_sources: ["src/shrink.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"], frameworks: ["CoreFoundation", "CoreGraphics", "ImageIO"] }
+    }
 }

@@ -80,7 +80,7 @@ priv fn threads_text(list: [Thread], here: i64) -> str {
 priv fn events_text(t: Thread, events: [Event]) -> str {
     let out: str = "Thread ${t.id}: ${t.title} (${t.project}, ${t.status})\n"
     for e in events {
-        out.push("${utc_stamp(e.at_ms)} UTC, ${speaker(e.who)}, ${e.kind}: ${clip(e.body, 1_500)}\n")
+        out.push("${utc_stamp(e.at_ms)} UTC, ${speaker(e.who)}, ${e.kind}: ${clip(if e.body.len() > 0 { e.body } else { "(only pictures)" }, 1_500)}\n")
         if e.kind == "command" && e.detail.len() > 0 { out.push("output: ${clip(e.detail, 600)}\n") }
     }
     clip(out, MAX_OUTPUT)

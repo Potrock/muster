@@ -9,6 +9,7 @@ pub struct Sheet {
     rects: Vec<ui.PaintRect> = [],
     words: Vec<(str, ui.PaintText)> = [],
     presses: Vec<Press> = [],
+    hung: Vec<Hung> = [],
     /// What a screen reader says, since it does not see what is painted.
     said: Vec<Said> = [],
 }
@@ -19,9 +20,13 @@ struct Press { x: f32, y: f32, w: f32, h: f32, msg: Msg, say: str, glyph: Option
 
 struct Said { y: f32, h: f32, words: str }
 
+/// A picture in its place.
+@derive(Copy)
+struct Hung { x: f32, y: f32, w: f32, h: f32, image: ui.ImageId }
+
 /// How a block is set. What is not `live` is only looked at: a card that is pressed as a whole.
 @derive(Copy)
-pub struct Hand { pub l: Look, pub size: f32, pub color: ui.Color, pub w: f32, pub live: bool }
+pub struct Hand { pub l: Look, pub size: f32, pub color: ui.Color, pub w: f32, pub live: bool, pub entry: i64 = 0 }
 
 /// Columns narrower than this are on a phone.
 pub const NARROW: f32 = 480.0
@@ -33,10 +38,20 @@ pub fn Hand.step(h: Hand, of: f32) -> f32 { std.f32.round(h.size * of / READ * 2
 priv fn Hand.lead(h: Hand) -> f32 { std.f32.round(h.size * 1.55) }
 
 /// A message an agent wrote. It is only worked out again when something about it has changed.
-pub fn markdown(mut v: ui.View<Msg>, l: Look, key: str, source: str, size: f32, color: ui.Color, width: f32) {
-    let h: Hand = Hand { l, size, color, w: width, live: true }
-    if v.begin_memo(key, h.stamp(source)) is .Some(open) {
+pub fn markdown(mut v: ui.View<Msg>, l: Look, key: str, source: str, size: f32, color: ui.Color, width: f32) { written(mut v, l, key, source, size, color, width, 0, []) }
+
+/// The same for what an agent wrote in the open thread, as the event `entry`, with the pictures it shows.
+pub fn illustrated(mut v: ui.View<Msg>, l: Look, key: str, source: str, size: f32, color: ui.Color, width: f32, s: State, entry: i64) {
+    written(mut v, l, key, source, size, color, width, entry, s.frames(entry))
+}
+
+priv fn written(mut v: ui.View<Msg>, l: Look, key: str, source: str, size: f32, color: ui.Color, width: f32, entry: i64, frames: [(str, Frame)]) {
+    let h: Hand = Hand { l, size, color, w: width, live: true, entry }
+    let seen: str = source.clone()
+    for (path, f) in frames { seen.push("\0$path ${f.w} ${f.h} ${f.image.raw} ${f.why}") }
+    if v.begin_memo(key, h.stamp(seen)) is .Some(open) {
         let list: Vec<Block> = blocks(source)
+        if entry != 0 { for b in mut list { if b.shape == .Picture { b.frame = .Some(frame_in(frames, b.picture)) } } }
         let sheets: Vec<Sheet> = []
         for i in 0..list.len() { sheets.push(set_block(mut v, h, list, i)) }
         draw_sheets(mut v, l, key, sheets, width)
@@ -62,6 +77,7 @@ priv fn draw_sheet(mut v: ui.View<Msg>, l: Look, ix: u64, p: Sheet, width: f32) 
     v.stack_ix(ix, ui.Box { w: pt(width), h: pt(p.h) }) { mut v =>
         for r in p.rects { let _ = v.paint_rect(r) }
         for (text, mark) in p.words { let _ = v.paint_text(text, mark) }
+        for i in 0..p.hung.len() { hang(mut v, l, i, p.hung[i]) }
         let unseen: ui.StyleId = v.style(ui.Style { color: .Some(ui.Color.clear()), skip_text_measure: true })
         for i in 0..p.said.len() {
             let s: Said = p.said[i]
@@ -124,6 +140,7 @@ priv fn Sheet.shift(mut p: Sheet, x: f32, y: f32) {
     for r in mut p.rects { r.at.x += x; r.at.y += y }
     for t in mut p.words { t.1.at.x += x; t.1.at.y += y }
     for b in mut p.presses { b.x += x; b.y += y }
+    for g in mut p.hung { g.x += x; g.y += y }
     for s in mut p.said { s.y += y }
     p.h += y
 }
@@ -165,6 +182,7 @@ pub fn set_block(mut v: ui.View<Msg>, h: Hand, list: [Block], ix: u64) -> Sheet 
         .Rule => Sheet { h: 9.0, rects: [ui.PaintRect { at: ui.Rect.new(0.0, 4.0, inner.w, 1.0), fill: h.l.line }] },
         .Code => set_code(mut v, inner, b),
         .Table => set_table(mut v, inner, b),
+        .Picture => set_picture(mut v, inner, b),
     }
     p.shift(x, gap)
     let deep: u64 = b.nest.filter({ n => n is .Item(_) }).len()
@@ -173,7 +191,7 @@ pub fn set_block(mut v: ui.View<Msg>, h: Hand, list: [Block], ix: u64) -> Sheet 
     p
 }
 
-priv fn set_words(mut v: ui.View<Msg>, h: Hand, b: Block) -> Sheet {
+fn set_words(mut v: ui.View<Msg>, h: Hand, b: Block) -> Sheet {
     let (size, ink): (f32, Ink) = if b.shape != .Head { (h.size, .Plain) } else if b.level < 3 { (h.step(TITLE), .Strong) } else if b.level == 3 { (h.size, .Strong) } else { (h.size, .Firm) }
     let lead: f32 = if size > h.size { std.f32.round(size * 1.35) } else { h.lead() }
     let runs: Vec<Run> = in_ink(b.runs, ink)

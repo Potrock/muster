@@ -1,0 +1,82 @@
+/// Pictures in a thread's folder: how they are found, made smaller, and which are never sent.
+namespace muster.tests
+
+/// A picture of `w` by `h` dots in one colour, or in noise that does not get smaller.
+fn plate(w: u32, h: u32, noisy: bool) -> Vec<u8> fails { image.Error } {
+    let dots: Vec<u8> = []
+    let x: u32 = 7
+    for _ in 0..w.to_u64() * h.to_u64() {
+        for c in 0..3u32 { x = (x * 1_103 + 12_345) % 65_521; dots.push(if noisy { (x % 256).to_u8() } else { (40 + c * 60).to_u8() }) }
+        dots.push(255)
+    }
+    image.png_encode(image.Image { w, h, pixels: move dots })?
+}
+
+/// The size of a picture and where it is, or why there is none.
+fn picture_or_why(s: Site, path: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    try {
+        let p: muster.wire.Picture = muster.picture_of(s.lookout, s.thread, s.project, path, soon())?
+        let file: Vec<u8> = std.enc.base64_decode_vec(p.data, .Standard) catch { _ => [] }
+        let open: bool = (try image.decode(file, image.Caps.default())).is_ok()
+        "${p.path} ${p.w}x${p.h}${if open { "" } else { " broken" }}"
+    } catch { muster.Unseen.Unseen { why } => "($why)", _ => ? }
+}
+
+test "a picture is found however its place is written, and is as it is now" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-pictures") { root =>
+            let s: Site = site(root)?
+            std.sys.Fs.make_dir_all("${s.folder}/out")?
+            std.sys.Fs.write("${s.folder}/out/a plate.png", plate(30, 20, false)?)?
+            for path in ["out/a plate.png", "./out/a plate.png", "out/a%20plate.png", "${s.folder}/out/a plate.png", "file://${s.folder}/out/a%20plate.png"] { assert picture_or_why(s, path)? == "out/a plate.png 30x20" }
+            std.sys.Fs.write("${s.folder}/out/a plate.png", plate(31, 20, false)?)?
+            assert picture_or_why(s, "out/a plate.png")? == "out/a plate.png 31x20"
+        }?
+    }
+}
+
+test "nothing outside the folder, behind a link or meant to be secret is sent" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-pictures") { root =>
+            let s: Site = site(root)?
+            std.sys.Fs.write("$root/other.png", plate(3, 3, false)?)?
+            std.sys.Fs.write("${s.folder}/.env", plate(3, 3, false)?)?
+            let _ = git(s.folder, "ln -s $root/other.png link.png; ln -s $root up")?
+            for path in ["$root/other.png", "../other.png", "~/other.png", "/etc/passwd"] { assert picture_or_why(s, path)?.contains("outside the thread") }
+            assert picture_or_why(s, "a/../../other.png")?.contains("no such file")
+            assert picture_or_why(s, "link.png")?.contains("does not follow links") && picture_or_why(s, "up/other.png")?.contains("does not follow links")
+            assert picture_or_why(s, ".env")?.contains("passwords") && picture_or_why(s, ".git/x.png")?.contains("no such file")
+            assert picture_or_why(s, "gone.png")?.contains("not there any more")
+        }?
+    }
+}
+
+test "what is no picture says so, and one that is too large is made smaller" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-pictures") { root =>
+            let s: Site = site(root)?
+            std.sys.write_text("${s.folder}/words.png", "not a picture")?
+            std.sys.Fs.write("${s.folder}/half.png", plate(300, 300, true)?[0..9_000].to_vec())?
+            assert picture_or_why(s, "words.png")?.contains("not a picture") && picture_or_why(s, "half.png")?.contains("not a picture")
+            std.sys.Fs.write("${s.folder}/wide.png", plate(4_000, 1_600, false)?)?
+            let wide: str = picture_or_why(s, "wide.png")?
+            assert wide == "wide.png 3162x1264"
+            std.sys.Fs.write("${s.folder}/noise.png", plate(1_500, 1_200, true)?)?
+            let noise: muster.wire.Picture = muster.picture_of(s.lookout, s.thread, s.project, "noise.png", soon())?
+            assert noise.w == 1_500 && noise.data.len() < 4_100_000
+        }?
+    }
+}
+
+test "a drawing becomes a picture, where the server can draw" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-pictures") { root =>
+            let s: Site = site(root)?
+            std.sys.write_text("${s.folder}/mark.svg", "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100'><circle cx='50' cy='50' r='40' fill='gold'/></svg>")?
+            let said: str = picture_or_why(s, "mark.svg")?
+            assert if std.sys.Fs.exists("/usr/bin/sips")? { said == "mark.svg 1600x800" } else { said.contains("cannot draw SVG") }
+            // Nothing of it stays behind.
+            assert !std.sys.Fs.exists("$root/looks/picture-${s.thread}")?
+        }?
+    }
+}
