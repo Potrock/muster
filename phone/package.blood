@@ -10,5 +10,9 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
     ]
     // What Objective-C calls, and the three functions it answers with.
-    ffi: Ffi { symbols: ["muster_*"] }
+    ffi: Ffi {
+        symbols: ["muster_*"]
+        // Tests and pictures link on a Mac, where nobody answers.
+        macos: Link { c_sources: ["src/no_iphone.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+    }
 }

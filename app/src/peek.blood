@@ -204,7 +204,7 @@ const PAUSES_MS: [u64; 6] = [40, 60, 100, 150, 250, 400]
 
 /// Asks, and asks again for a moment while the server is still looking.
 fn peer(l: Line, ask: Ask) -> News needs { http.Call } {
-    let looks: muster.wire.Looks.Client = muster.wire.Looks.Client { base: l.address.clone() }
+    let looks: muster.wire.Looks.Http.Client = muster.wire.Looks.Http.Client { base: l.address.clone() }
     let ticket: i64 = ask.ticket
     let turn: u64 = 0
     loop {

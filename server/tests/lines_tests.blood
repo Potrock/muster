@@ -106,7 +106,7 @@ fn answer_all(db: str, trust: muster.Trust, yard: std.sync.Shared<std.sync.Mutex
     let o: http.ServeOptions = http.ServeOptions {}
     loop {
         try {
-            provide { sql.sqlite.Open(db, .{}), muster.Front(muster.Terms { agents: [known("claude")], terminals: trust }), muster.wire.Api.App, muster.Switch(yard, trust), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            provide { sql.sqlite.Open(db, .{}), muster.Front(muster.Terms { agents: [known("claude")], terminals: trust }), muster.wire.Api.Http.App, muster.Switch(yard, trust), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                 let listener: std.os.Fd = http.listen_on(o.addr, 0)?
                 let port: u16 = std.sys.Net.local_port(listener) ?? 0
                 let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.from_listener(move listener, .Tcp { addr: o.addr, port }, http.ServerConfig { addr: o.addr, port, config: o.config, max_conns: 64, drain_ms: 200 })

@@ -13,7 +13,7 @@ visible to the whole team unless you make them private.
 ## Try it on one Mac
 
 You need macOS 15 or later, the Xcode Command Line Tools 16.3 or later (`xcode-select --install`),
-Blood 0.0.19 ([how to install it](https://github.com/anomalyco/blood#readme)), and at least one of the
+Blood 0.0.23 ([how to install it](https://github.com/anomalyco/blood#readme)), and at least one of the
 agents [below](#agents), signed in.
 
 ```sh
@@ -39,7 +39,7 @@ Sign in with the server address `http://127.0.0.1:4242` and the access key.
 
 The iPhone app does what the Mac app does: the inbox with its next steps and approvals, threads, new work
 and the model for it, search, schedules, projects, the board and tasks. It is not in the App Store. You build it on a Mac with
-Xcode and put it on your own iPhone, with iOS 17 or later.
+Xcode and put it on your own iPhone, with iOS 17.4 or later.
 
 1. Do the steps above once, so that Blood and the packages are there.
 2. Open `phone/ios/Muster.xcodeproj` in Xcode. Under **Signing & Capabilities**, choose your team, which can

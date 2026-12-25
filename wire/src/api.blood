@@ -1,12 +1,12 @@
 /// The calls the app can make. The server answers them with a layer; the app uses the generated
-/// `Api.Client`. `pass` is `Bearer` and the token from [[Api.sign_in]].
+/// `Api.Http.Client`. `pass` is `Bearer` and the token from [[Api.sign_in]].
 ///
 /// A request that is turned down answers with a problem document whose `detail` a person can read:
 /// 401 signed out, 404 gone or private, 409 somebody was quicker, 400 anything else.
 namespace muster.wire
 
 @derive(http.Api)
-@http.api(prefix: "/v1")
+@http.Api(prefix: "/v1")
 pub service Api {
     @http.post(path: "/session")
     fn sign_in(ask: SignIn) -> Session fails { http.Answered }

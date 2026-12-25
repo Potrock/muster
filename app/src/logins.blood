@@ -51,7 +51,7 @@ pub struct Stuck { pub entry: i64, pub agent: str }
 /// Where the logins stand, if they are on screen and that has changed.
 fn Line.look_at_doors(mut l: Line) -> Vec<News> needs { http.Call } fails { http.ClientError } {
     if !l.doors.on { return [] }
-    let now: Option<muster.wire.Logins> = try { .Some(muster.wire.Doors.Client { base: l.address.clone() }.logins(l.pass())?) } catch {
+    let now: Option<muster.wire.Logins> = try { .Some(muster.wire.Doors.Http.Client { base: l.address.clone() }.logins(l.pass())?) } catch {
         e => if reason(e).0 == 404 { .None } else { fail e },
     }
     if l.doors.told && l.doors.last == now { return [] }
@@ -60,7 +60,7 @@ fn Line.look_at_doors(mut l: Line) -> Vec<News> needs { http.Call } fails { http
 }
 
 fn move_door(l: Line, agent: str, what: DoorMove) needs { http.Call } fails { http.ClientError } {
-    let doors: muster.wire.Doors.Client = muster.wire.Doors.Client { base: l.address.clone() }
+    let doors: muster.wire.Doors.Http.Client = muster.wire.Doors.Http.Client { base: l.address.clone() }
     match what {
         .Begin => doors.begin(agent, l.pass())?,
         .HandIn { attempt, code } => doors.hand_in(agent, l.pass(), muster.wire.LoginWord { attempt, code: code.clone() })?,

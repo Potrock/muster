@@ -99,7 +99,7 @@ pub fn is_served(status: str, port: u64) -> bool {
 
 /// Whether Muster answers at an address. It is asked without the session, which is not for sending around.
 priv fn answers(address: str) -> bool needs { http.Call } {
-    let _ = muster.wire.Api.Client { base: address.clone() }.beat("Bearer ") catch { e => return reason(e).0 == 401 }
+    let _ = muster.wire.Api.Http.Client { base: address.clone() }.beat("Bearer ") catch { e => return reason(e).0 == 401 }
     false
 }
 

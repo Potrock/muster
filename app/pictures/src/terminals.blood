@@ -41,7 +41,7 @@ fn open_place(mut s: muster.app.State, name: str) {
     let ports: bool = name.starts_with("ports")
     muster.app.update(mut s, if ports { .Place(.Ports) } else { .Place(.Terminal) }, mut cmds)
     let (w, h): (f32, f32) = muster.app.pane_room(ui.Size { w: 1240.0, h: 820.0 })
-    muster.app.update(mut s, .Place(.Room { w, h, cell: 7.8, now_ns: 1_000_000 }), mut cmds)
+    muster.app.update(mut s, .Place(.Room { w, h, cell: muster.app.CELL_W, now_ns: 1_000_000 }), mut cmds)
     let two: muster.wire.Terminals = muster.wire.Terminals { terminals: [muster.wire.Terminal { id: 5, title: "npm run dev" }, muster.wire.Terminal { id: 7, title: if name == "terminal-vim" { "vim recalculate_totals.py" } else { "thread-1" } }], here: 7 }
     hear(mut s, .Joined { thread: 1 }, mut cmds)
     hear(mut s, .Said { thread: 1, down: .Terminals(if name == "terminal-none" { muster.wire.Terminals {} } else { two }) }, mut cmds)
@@ -52,7 +52,7 @@ fn open_place(mut s: muster.app.State, name: str) {
         return
     }
     if name == "terminal-none" { hear(mut s, .Said { thread: 1, down: .No { why: muster.wire.IN_SANDBOX } }, mut cmds); return }
-    let shape: muster.wire.Shape = muster.wire.Shape { rows: ((h - 20.0) / 17.0).to_u16(), cols: ((w - 32.0) / 7.8).to_u16(), dark: s.dark }
+    let shape: muster.wire.Shape = muster.wire.Shape { rows: ((h - 20.0) / 17.0).to_u16(), cols: ((w - 32.0) / muster.app.CELL_W).to_u16(), dark: s.dark }
     let screen: str = if name == "terminal-vim" { a_editor(shape.rows.to_u64(), shape.cols.to_u64()) } else { a_session() }
     hear(mut s, .Said { thread: 1, down: .Screen { id: 7, shape, bytes: std.bytes.of_str(screen) } }, mut cmds)
     hear(mut s, .Said { thread: 1, down: .Ports(muster.wire.Ports { ports: [muster.wire.Port { port: 8000, program: "python3.12" }] }) }, mut cmds)

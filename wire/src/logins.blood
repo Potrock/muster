@@ -52,7 +52,7 @@ pub struct LoginWord {
 }
 
 @derive(http.Api)
-@http.api(prefix: "/v1/logins")
+@http.Api(prefix: "/v1/logins")
 pub service Doors {
     /// Asking also has the server look again, so what changed shows a moment later.
     @http.get(path: "/")

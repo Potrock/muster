@@ -143,7 +143,8 @@ priv fn Inquiry.hear_codex(mut i: Inquiry, top: std.json.Cursor) fails { std.jso
         let id: str = m.str_or("model", m.str_or("id", "")?)?
         if id.len() == 0 { continue }
         let fast: str = ""
-        if m.opt_field("serviceTiers")? is .Some(tiers) {
+        if m.opt_field("serviceTiers")? is .Some(found) {
+            let tiers: std.json.Cursor = found
             while tiers.next_elem()? is .Some(t) { if std.text.ascii_lower_str(t.str_or("name", "")?) == "fast" { fast = t.str_or("id", "")? } }
         }
         i.found.push(Model {
@@ -182,7 +183,8 @@ pub fn dial(options: std.json.Cursor, what: str) -> Option<Dial> fails { std.jso
         let entries: std.json.Cursor = o.field("options")?
         while entries.next_elem()? is .Some(e) {
             // Some come in groups.
-            if e.opt_field("options")? is .Some(group) {
+            if e.opt_field("options")? is .Some(found) {
+                let group: std.json.Cursor = found
                 while group.next_elem()? is .Some(g) { values.push((g.str_or("value", "")?, g.str_or("name", "")?)) }
             } else { values.push((e.str_or("value", "")?, e.str_or("name", "")?)) }
         }

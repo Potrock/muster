@@ -313,7 +313,7 @@ test "files kept with Git LFS only count when they really changed" {
 
 // ---- asking for it ----
 
-fn looks() -> muster.wire.Looks.Client { muster.wire.Looks.Client { base: "http://local" } }
+fn looks() -> muster.wire.Looks.Http.Client { muster.wire.Looks.Http.Client { base: "http://local" } }
 
 test "the app asks for a look and fetches it when it is ready, and nobody else can" {
     provide { std.sys.Host, sql.sqlite.Memory } {
@@ -322,7 +322,7 @@ test "the app asks for a look and fetches it when it is ready, and nobody else c
             std.sys.write_text("${s.folder}/fresh.txt", "fresh\n")?
             let hatch: std.sync.Shared<std.sync.Mutex<muster.Hatch>> = std.sync.Shared.new_mutex<muster.Hatch>(muster.Hatch {})
             defer std.sync.Shared.release_mutex<muster.Hatch>(move hatch)
-            provide { muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.App, muster.WithLooks(hatch), http.Call.Loopback } {
+            provide { muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.Http.App, muster.WithLooks(hatch), http.Call.Loopback } {
                 let ana: str = pass_for("ana")?
                 let ben: str = pass_for("ben")?
                 assert !muster.look_once(s.lookout, hatch)

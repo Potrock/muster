@@ -141,7 +141,8 @@ priv fn place_in(name: str, body: str) -> Option<Place> fails { Adrift } {
         if state == "pending" { return .None }
         if state != "running" { fail Adrift.Asleep }
         let door: str = ""
-        if top.opt_field("routes")? is .Some(list) {
+        if top.opt_field("routes")? is .Some(found) {
+            let list: std.json.Cursor = found
             while list.next_elem()? is .Some(r) { if r.i64_or("port", 0)? == HELPER_PORT { door = r.str_or("url", "")? } }
         }
         .Some(Place { name: name.clone(), session: s.field("id")?.as_str()?, home: s.field("cwd")?.as_str()?, door, ends_ms: ends_of(s)? })

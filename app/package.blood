@@ -15,8 +15,8 @@ Package {
         // For the line that carries terminals and ports, which waits for several things at once.
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         // What draws a terminal, and what a terminal is.
-        Dep { name: "ui.terminal", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-        Dep { name: "vt", source: .Blood, caps: [.Env] }
+        Dep { name: "ui.terminal", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "vt", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     // Lets the network thread wake the window; every other window call stays on the main thread.

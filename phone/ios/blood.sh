@@ -13,7 +13,7 @@ mkdir -p "$DERIVED_FILE_DIR"
 # The renderer's source is in the package that `blood pkg fetch` downloaded.
 ui="$(blood pkg info ui | sed -n 's/^ *cached: //p')"
 [[ -f "$ui/mac/metal_mac.m" ]] || { echo "error: run 'blood pkg fetch' in the repository first"; exit 1; }
-ln -sfn "$PWD/$ui" "$DERIVED_FILE_DIR/ui"
+ln -sfn "$ui" "$DERIVED_FILE_DIR/ui"
 
 # blood is a Mac program, and Xcode's settings for the phone would confuse the compiler it calls.
 env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET blood build phone --release --emit staticlib --target "$target" \

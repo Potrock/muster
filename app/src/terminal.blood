@@ -10,6 +10,8 @@ namespace muster.app
 /// What is written in a terminal is this large.
 const CELL: f32 = 13.0
 const CELL_H: f32 = 17.0
+/// How wide a letter is in the Mac's code font at that size, until the window has measured it.
+pub const CELL_W: f32 = 8.04
 /// The heads of the page, and the row of terminals under it.
 const PLACE_HEAD: f32 = 61.0
 const TABS_H: f32 = 41.0
@@ -123,7 +125,7 @@ fn Place.shape(p: Place) -> muster.wire.Shape {
 }
 
 fn Place.metrics(p: Place) -> ui.terminal.CellMetrics {
-    ui.terminal.CellMetrics { cell_w: if p.cell > 1.0 { p.cell } else { 7.8 }, cell_h: CELL_H, ascent: 12.5, descent: 4.5, pad_x: 16.0, pad_y: 10.0 }
+    ui.terminal.CellMetrics { cell_w: if p.cell > 1.0 { p.cell } else { CELL_W }, cell_h: CELL_H, ascent: 12.5, descent: 4.5, pad_x: 16.0, pad_y: 10.0 }
 }
 
 /// Black on white and white on black as everywhere else, and colours that can be read on both.

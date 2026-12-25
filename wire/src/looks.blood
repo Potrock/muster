@@ -103,7 +103,7 @@ pub struct Sheet {
 }
 
 @derive(http.Api)
-@http.api(prefix: "/v1/looks")
+@http.Api(prefix: "/v1/looks")
 pub service Looks {
     /// `what` is `changes`, `diff`, `folder` or `file`, and `path` which of them. `was` is the place a
     /// file moved from, which a diff needs to know.

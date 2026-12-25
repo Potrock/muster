@@ -102,7 +102,7 @@ pub layer WithLooks(hatch: std.sync.Shared<std.sync.Mutex<Hatch>>): http.App nee
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
         if !(std.bytes.to_str(req.path()) ?? "").starts_with("/v1/looks/") { return http.App.handle(mut req) }
-        provide { Looker(hatch), muster.wire.Looks.App } {
+        provide { Looker(hatch), muster.wire.Looks.Http.App } {
             let router: http.Router = http.compile_app() catch { _ => return http.Response.status(500) }
             http.dispatch(router, mut req)
         }

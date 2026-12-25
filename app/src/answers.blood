@@ -35,12 +35,13 @@ priv fn Hand.lead(h: Hand) -> f32 { std.f32.round(h.size * 1.55) }
 /// A message an agent wrote. It is only worked out again when something about it has changed.
 pub fn markdown(mut v: ui.View<Msg>, l: Look, key: str, source: str, size: f32, color: ui.Color, width: f32) {
     let h: Hand = Hand { l, size, color, w: width, live: true }
-    v.memo(key, h.stamp(source)) { mut v => {
+    if v.begin_memo(key, h.stamp(source)) is .Some(open) {
         let list: Vec<Block> = blocks(source)
         let sheets: Vec<Sheet> = []
         for i in 0..list.len() { sheets.push(set_block(mut v, h, list, i)) }
         draw_sheets(mut v, l, key, sheets, width)
-    } }
+        v.end_memo(move open)
+    }
 }
 
 /// A number that differs when anything does that a message is drawn from.

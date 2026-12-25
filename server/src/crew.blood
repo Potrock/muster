@@ -626,7 +626,8 @@ priv fn run_shift(turn_id: i64, agent: Agent, office: Office) -> Next
         e => { fell([pid]); child.abort(); fail e },
     }
     if finish is .Done { see_out(move child, if agent.tongue is .Acp { 1_000_000_000 } else { 5_000_000_000 }) } else { fell([pid]); child.abort() }
-    if s.place is .Some(place) {
+    if s.place is .Some(kept) {
+        let place: Place = kept.clone()
         if !(finish is .Done) { s.settle_said()? }
         leave(place)
         let told: str = try { bring_back(office, mut place, t.id, project)? } catch {

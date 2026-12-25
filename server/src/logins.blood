@@ -663,7 +663,7 @@ pub layer Porch(hall: std.sync.Mutex<Vec<Door>>): muster.wire.Doors needs { sql.
 
 const DOORS_PATH: str = "/v1/logins"
 
-priv fn doors_router() -> http.Router needs { muster.wire.Doors } fails { http.RouteConflict } { provide { muster.wire.Doors.App } { http.compile_app()? } }
+priv fn doors_router() -> http.Router needs { muster.wire.Doors } fails { http.RouteConflict } { provide { muster.wire.Doors.Http.App } { http.compile_app()? } }
 
 /// Answers what is under `/v1/logins` and leaves everything else to the app it wraps.
 pub layer WithDoors: http.App needs { http.App, muster.wire.Doors } fails { http.RouteConflict } {
@@ -671,6 +671,6 @@ pub layer WithDoors: http.App needs { http.App, muster.wire.Doors } fails { http
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
         let path: str = std.bytes.to_str(req.path()) ?? ""
-        if path == DOORS_PATH || path.starts_with("$DOORS_PATH/") { provide { muster.wire.Doors.App } { http.dispatch(ours, mut req) } } else { http.App.handle(mut req) }
+        if path == DOORS_PATH || path.starts_with("$DOORS_PATH/") { provide { muster.wire.Doors.Http.App } { http.dispatch(ours, mut req) } } else { http.App.handle(mut req) }
     }
 }

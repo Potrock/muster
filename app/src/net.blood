@@ -95,7 +95,7 @@ pub struct Line { address: str, token: str = "", looking: i64 = 0, view: Option<
 
 pub fn Line.new(address: str) -> Line { Line { address: address.clone() } }
 
-fn Line.api(l: Line) -> muster.wire.Api.Client { muster.wire.Api.Client { base: l.address.clone() } }
+fn Line.api(l: Line) -> muster.wire.Api.Http.Client { muster.wire.Api.Http.Client { base: l.address.clone() } }
 fn Line.pass(l: Line) -> str { "Bearer ${l.token}" }
 
 /// What went wrong, in words for the person, and whether the server answered at all.
@@ -120,7 +120,7 @@ pub fn tidy_address(typed: str) -> str {
 
 /// Does one deed and returns the id of a thread it opened, or 0.
 priv fn perform(l: Line, deed: Deed) -> i64 needs { http.Call } fails { http.ClientError } {
-    let api: muster.wire.Api.Client = l.api()
+    let api: muster.wire.Api.Http.Client = l.api()
     let pass: str = l.pass()
     match deed {
         .Board { what } => match what {
@@ -155,7 +155,7 @@ priv fn perform(l: Line, deed: Deed) -> i64 needs { http.Call } fails { http.Cli
 pub fn refresh(mut l: Line, anyway: bool) -> Vec<News> needs { http.Call } {
     if l.token.len() == 0 { return [] }
     try {
-        let api: muster.wire.Api.Client = l.api()
+        let api: muster.wire.Api.Http.Client = l.api()
         if !anyway && api.beat(l.pass())?.beat == l.beat {
             let still: Vec<News> = back_online(mut l)
             add_all(mut still, l.look_at_doors()?)
@@ -207,7 +207,7 @@ pub fn handle(mut l: Line, job: Job) -> Vec<News> needs { http.Call } {
         .Appearance | .Pair { .. } => [],
         .SignIn { address, key } => {
             let to: str = tidy_address(address)
-            let made: muster.wire.Session = muster.wire.Api.Client { base: to.clone() }.sign_in(muster.wire.SignIn { key: key.trim().clone() }) catch {
+            let made: muster.wire.Session = muster.wire.Api.Http.Client { base: to.clone() }.sign_in(muster.wire.SignIn { key: key.trim().clone() }) catch {
                 e => return [.SignedOut { why: reason(e).1 }],
             }
             l = Line { address: to.clone(), token: made.token.clone() }

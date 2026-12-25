@@ -89,7 +89,7 @@ fn played_office(root: str) -> muster.Office needs { std.sys.Fs, std.sys.Process
     muster.Office { agents, work: "$root/work", env: ["PATH=/usr/bin:/bin", "HOME=$root", "BROWSER=/usr/bin/open"], tools_url: "http://127.0.0.1:1/mcp", profile: "$root/antigravity" }
 }
 
-fn doorman() -> muster.wire.Doors.Client { muster.wire.Doors.Client { base: "http://local" } }
+fn doorman() -> muster.wire.Doors.Http.Client { muster.wire.Doors.Http.Client { base: "http://local" } }
 
 fn login_of(pass: str, agent: str) -> muster.wire.Login needs { http.Call } fails { http.ClientError } {
     doorman().logins(pass)?.logins.find({ l => l.agent == agent }) ?? muster.wire.Login { agent: "nobody", name: "" }
@@ -161,7 +161,7 @@ fn note_down(path: str, b: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } 
 
 /// Tells one of the stories below over the API, with a server of its own.
 fn on_stage(hall: std.sync.Mutex<Vec<muster.Door>>, o: muster.Office, root: str, story: str) needs { std.sys.Host } fails { http.ClientError, http.RouteConflict, sql.Error, muster.Refused, std.os.Errno, std.sys.IoError, std.Malformed } {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: o.agents.clone() }), muster.wire.Api.App, muster.Porch(hall), muster.WithDoors, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: o.agents.clone() }), muster.wire.Api.Http.App, muster.Porch(hall), muster.WithDoors, http.Call.Loopback } {
         match story {
             n if n == "claude" => claude_story(hall, root)?,
             n if n == "failing" => failing_story(hall, root)?,

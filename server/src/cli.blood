@@ -514,7 +514,8 @@ priv fn Talk.hear_claude(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>
         if t.unread > 0 { return }
         let bad: bool = top.bool_or("is_error", false)? || top.str_or("subtype", "")? != "success"
         let why: str = top.str_or("result", "")?
-        if bad && why.len() == 0 && top.opt_field("errors")? is .Some(list) {
+        if bad && why.len() == 0 && top.opt_field("errors")? is .Some(found) {
+            let list: std.json.Cursor = found
             while list.next_elem()? is .Some(e) { why = e.as_str()? }
         }
         words.push(.Ended { trouble: if !bad { "" } else if why.len() == 0 { "It stopped without saying why." } else { why } })
@@ -558,7 +559,8 @@ priv fn Talk.codex_run(t: Talk) -> str {
 /// The command as the agent wrote it, without the shell Codex wraps around it.
 priv fn codex_command(item: std.json.Cursor) -> str fails { std.json.Bad } {
     let whole: str = item.str_or("command", "")?
-    if item.opt_field("commandActions")? is .Some(list) {
+    if item.opt_field("commandActions")? is .Some(found) {
+        let list: std.json.Cursor = found
         let parts: Vec<str> = []
         while list.next_elem()? is .Some(a) { parts.push(a.str_or("command", "")?) }
         if parts.len() == 1 && parts[0].len() > 0 { return parts[0].clone() }
@@ -571,7 +573,8 @@ priv fn Talk.codex_changes(t: Talk, item: std.json.Cursor) -> (str, str) fails {
     let names: Vec<str> = []
     let diff: str = ""
     let verb: str = "Edit"
-    if item.opt_field("changes")? is .Some(list) {
+    if item.opt_field("changes")? is .Some(found) {
+        let list: std.json.Cursor = found
         while list.next_elem()? is .Some(c) {
             let name: str = t.near(c.str_or("path", "a file")?)
             let kind: str = if c.opt_field("kind")? is .Some(k) { k.str_or("type", "")? } else { "" }
@@ -745,7 +748,8 @@ priv fn Talk.settle_text(mut t: Talk, mut words: Vec<Word>) {
 priv fn Talk.acp_content(t: Talk, call: std.json.Cursor) -> (str, str) fails { std.json.Bad } {
     let text: str = ""
     let diff: str = ""
-    if call.opt_field("content")? is .Some(list) {
+    if call.opt_field("content")? is .Some(found) {
+        let list: std.json.Cursor = found
         if !(list.kind()? is .Array) { return (text, diff) }
         while list.next_elem()? is .Some(c) {
             let kind: str = c.str_or("type", "")?

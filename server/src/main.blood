@@ -398,7 +398,7 @@ priv fn serve(s: Settings, hall: std.sync.Mutex<Vec<Door>>, hatch: std.sync.Shar
     if s.everywhere { options.addr = http.ANY_ADDR }
     loop {
         try {
-            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Catalogue(s.connectors.clone()), Front(Terms { agents: s.office.agents.clone(), access: s.office.access, limit: s.office.limit, push: s.apns is .Some(_), terminals: s.grounds.trust }), muster.wire.Api.App, WithTools, Porch(hall), WithDoors, WithLooks(hatch), Switch(yard, s.grounds.trust), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            provide { sql.sqlite.Open("${s.data}/muster.db", .{}), Catalogue(s.connectors.clone()), Front(Terms { agents: s.office.agents.clone(), access: s.office.access, limit: s.office.limit, push: s.apns is .Some(_), terminals: s.grounds.trust }), muster.wire.Api.Http.App, WithTools, Porch(hall), WithDoors, WithLooks(hatch), Switch(yard, s.grounds.trust), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                 settle_disk()?
                 let listener: std.os.Fd = http.listen_on(options.addr, s.port)?
                 let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.from_listener(move listener, .Tcp { addr: options.addr, port: s.port }, http.ServerConfig { addr: options.addr, port: s.port, config: options.config, max_conns: options.max_conns, drain_ms: options.drain_ms })

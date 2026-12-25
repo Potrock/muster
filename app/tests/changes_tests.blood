@@ -237,7 +237,7 @@ fn seen_by(mut l: muster.app.Line, path: str) -> muster.wire.Sight needs { http.
 }
 
 test "the network thread asks until the answer is ready, but not for long, and says what went wrong" {
-    provide { Unhurried, muster.wire.Looks.App, http.Call.Loopback } {
+    provide { Unhurried, muster.wire.Looks.Http.App, http.Call.Loopback } {
         let line: muster.app.Line = muster.app.Line.new("http://muster.test")
         assert seen_by(mut line, "a.rs").why == "file a.rs"
         assert !seen_by(mut line, "slow").ready && seen_by(mut line, "slow").ticket == 7

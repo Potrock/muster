@@ -29,13 +29,19 @@ priv fn opt_label(c: std.json.Cursor) -> Option<Label> fails { std.json.Bad, Ref
 
 priv fn strings(c: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } {
     let out: Vec<str> = []
-    if c.opt_field(name)? is .Some(list) { while list.next_elem()? is .Some(e) { out.push(e.as_str()?) } }
+    if c.opt_field(name)? is .Some(found) {
+        let list: std.json.Cursor = found
+        while list.next_elem()? is .Some(e) { out.push(e.as_str()?) }
+    }
     out
 }
 
 priv fn numbers(c: std.json.Cursor, name: str) -> Vec<i64> fails { std.json.Bad } {
     let out: Vec<i64> = []
-    if c.opt_field(name)? is .Some(list) { while list.next_elem()? is .Some(e) { out.push(e.as_i64()?) } }
+    if c.opt_field(name)? is .Some(found) {
+        let list: std.json.Cursor = found
+        while list.next_elem()? is .Some(e) { out.push(e.as_i64()?) }
+    }
     out
 }
 

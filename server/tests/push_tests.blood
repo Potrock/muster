@@ -669,7 +669,7 @@ test "the number on the icon follows what was read elsewhere" {
 }
 
 test "the desk says whether notifications come from the server, to the phone they come to" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")], push: true }), muster.wire.Api.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")], push: true }), muster.wire.Api.Http.App, http.Call.Loopback } {
         let c: Crew = crew()?
         let ana: str = pass_for("ana")?
         assert api().desk(ana, 0)?.push == "wanted"
@@ -690,7 +690,7 @@ test "the desk says whether notifications come from the server, to the phone the
 }
 
 test "without a key nothing changes, and phones look for themselves" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude")] }), muster.wire.Api.Http.App, http.Call.Loopback } {
         let _ = crew()?
         let ana: str = pass_for("ana")?
         assert api().desk(ana, 0)?.push == ""
