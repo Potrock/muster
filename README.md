@@ -153,15 +153,16 @@ them from the app, or with the command above on the server.
 **Signing in from the app.** **Agents**, in the settings of both apps, shows which
 agents the server has and whether they are signed in. **Sign in** has the server run the program's own login.
 The app opens its page in your browser. Claude Code and Antigravity end with a code to paste into the app, and
-Codex gives you a code to enter on its page. A thread that stopped because nobody was signed in offers the same,
-and then **Try again**. An attempt ends when you cancel it, after 10 minutes, or when the server stops.
+Codex gives you a code to enter on its page. The list of models offers the same for every agent nobody is signed
+in to, and the button that opens it says so when the chosen model needs it. So does a thread that stopped for
+that reason, and then **Try again**. The server's log says `an agent is not signed in`. An attempt ends when you cancel it, after 10 minutes, or when the server stops.
 
 - Only the first member added to the server can sign agents in or out, because everyone's agents work with those
   accounts. The others see where things stand and whom to ask.
 - The link and the codes are shown only to the person who began, and are never logged or stored.
 - Codex may need device code sign-in turned on in ChatGPT's security settings.
-- This was tested with scripts that play the three programs, and not yet with a real login or logout. If one
-  does not work, the command on the server still does.
+- A real login from the app was made with Antigravity. For Claude Code and Codex, and for signing out, this was
+  tested with scripts that play the programs. If one does not work, the command on the server still does.
 
 Claude Code and Codex use the login they already have on that machine. Muster does not pass them an API key
 from its own environment unless you name it in `MUSTER_AGENT_ENV`.

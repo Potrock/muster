@@ -265,3 +265,107 @@ test "a phone signs in as a phone, every time" {
     at_the_door(names)
     assert names.with({ mut list => list.len() == 2 && !list.any({ b => !b.contains("iPhone") }) })
 }
+
+// ---- where a model is chosen ----
+
+fn model(agent: str, name: str) -> muster.wire.Model { muster.wire.Model { id: "$agent/$name", agent: agent.clone(), name: if name.len() > 0 { name.clone() } else { "Antigravity" } } }
+
+/// New work about to start, on a server where nobody is signed in to Antigravity.
+fn starting() -> muster.app.State {
+    let s: muster.app.State = inbox([])
+    let d: muster.wire.Desk = desk([])
+    d.agents = [muster.wire.Agent { id: "claude", name: "Claude Code" }, muster.wire.Agent { id: "antigravity", name: "Antigravity", signed_out: true }]
+    d.models = [model("claude", "opus"), model("antigravity", "")]
+    d.usual = muster.wire.Run { model: "claude/opus" }
+    tell(mut s, .Heard(.Fresh { desk: d }))
+    tell(mut s, .Go(.New))
+    s
+}
+
+fn google(attempt: i64) -> muster.wire.Login { muster.wire.Login { agent: "antigravity", name: "Antigravity", link: "https://accounts.google.com/o?state=$attempt", ..waiting(attempt) } }
+
+test "choosing a model says who is not signed in, before the server was asked about logins and after" {
+    let s: muster.app.State = starting()
+    assert s.is_out("antigravity") && !s.is_out("claude") && !s.is_out("nobody")
+    assert !s.run_is_out(s.run_here(), "") && s.run_is_out(muster.wire.Run { model: "antigravity/" }, "") && s.run_is_out(muster.wire.Run {}, "antigravity")
+    s.jobs.clear()
+    tell(mut s, .Choosing(.Model))
+    assert s.jobs.any({ j => j is .Doors { watch: true } })
+    assert [a.id.clone() for a in s.shut()] == ["antigravity"]
+    // What only stands in for its models is no choice yet, unless it is the one in use.
+    assert [shelf.0.clone() for shelf in s.shelves()] == ["Claude Code"]
+    s.run = muster.wire.Run { model: "antigravity/" }
+    assert s.shelves().len() == 2
+    s.run = muster.wire.Run {}
+    // What the server says about logins is newer than its desk.
+    tell(mut s, .Heard(known(true, [login("claude", "out"), muster.wire.Login { agent: "antigravity", ..login("codex", "in") }])))
+    assert s.is_out("claude") && !s.is_out("antigravity") && [a.id.clone() for a in s.shut()] == ["claude"]
+    tell(mut s, .Fill(.ModelFind, "anti"))
+    assert s.shut().len() == 0 && s.shelves().len() == 1
+    s.jobs.clear()
+    tell(mut s, .Escape)
+    assert s.choosing == .Nothing && s.jobs.any({ j => j is .Doors { watch: false } })
+    // A key from the server's settings needs no sign-in, and a program that did not say is not accused.
+    tell(mut s, .Choosing(.Model))
+    tell(mut s, .Heard(known(true, [login("claude", "unknown"), muster.wire.Login { agent: "antigravity", fixed: true, ..login("codex", "out") }])))
+    assert s.shut().len() == 0
+}
+
+test "signing in works from where a model is chosen, also over a thread that waits for another sign-in" {
+    let s: muster.app.State = starting()
+    tell(mut s, .Choosing(.Model))
+    tell(mut s, .Heard(known(true, [muster.wire.Login { agent: "antigravity", ..login("codex", "out") }])))
+    s.jobs.clear()
+    tell(mut s, .Door(.Begin("antigravity")))
+    assert door_moves(mut s) == [muster.app.DoorMove.Begin]
+    tell(mut s, .Heard(known(true, [google(6)])))
+    assert s.wish == .Open { link: "https://accounts.google.com/o?state=6", copy: "" }
+    assert s.asking() == "antigravity" && s.entering().len() == 1
+    tell(mut s, .Fill(.LoginCode, "4/abc"))
+    tell(mut s, .Door(.HandIn("antigravity")))
+    assert door_moves(mut s) == [muster.app.DoorMove.HandIn { attempt: 6, code: "4/abc" }]
+
+    // The thread takes a code for Claude only. What was typed in the sheet does not stay for it.
+    let t: muster.app.State = stopped_thread()
+    tell(mut t, .Heard(known(true, [waiting(6), google(7)])))
+    assert t.asking() == "claude"
+    tell(mut t, .Choosing(.Model))
+    assert t.asking() == "antigravity"
+    tell(mut t, .Fill(.LoginCode, "4/abc"))
+    tell(mut t, .Choosing(.Nothing))
+    assert t.asking() == "claude" && t.doors.code == ""
+}
+
+test "someone who may not sign in only sees that someone else is at it" {
+    let s: muster.app.State = starting()
+    tell(mut s, .Choosing(.Model))
+    tell(mut s, .Heard(known(false, [muster.wire.Login { agent: "antigravity", stage: "waiting", who: "Ana Ortiz", ..login("codex", "out") }])))
+    assert s.shut().len() == 1 && s.entering().len() == 0 && !s.may_sign_in() && s.asking() == ""
+}
+
+test "a desk from an older server accuses nobody" {
+    let a: muster.wire.Agent = std.json.decode<muster.wire.Agent>("{\"id\":\"claude\",\"name\":\"Claude Code\"}")?
+    assert !a.signed_out
+}
+
+test "news from the server leaves an open sheet alone, whether or not anything waits in the inbox" {
+    let s: muster.app.State = starting()
+    tell(mut s, .Choosing(.Model))
+    // Signing in asks the server for something, and its answer brings a fresh desk.
+    tell(mut s, .Heard(.Fresh { desk: s.desk.clone() }))
+    assert s.choosing == .Model
+    for id in [3i64, 4i64] {
+        let d: muster.wire.Desk = desk([card(id, "resting", true)])
+        d.models = s.desk.models.clone()
+        tell(mut s, .Heard(.Fresh { desk: d }))
+        assert s.picked == id && s.choosing == .Model
+    }
+    // In the inbox it is about the thread that was picked, and goes with it.
+    let i: muster.app.State = inbox([3, 4])
+    let first: i64 = i.picked
+    tell(mut i, .Choosing(.Model))
+    tell(mut i, .Heard(.Fresh { desk: i.desk.clone() }))
+    assert i.choosing == .Model && i.picked == first
+    tell(mut i, .Heard(.Fresh { desk: desk([card(7 - first, "resting", true)]) }))
+    assert i.picked == 7 - first && i.choosing == .Nothing
+}

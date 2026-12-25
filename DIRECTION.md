@@ -63,7 +63,7 @@ a shared inbox, a memory, a board, and room to run many at once.
 | Notifications on a closed iPhone, sent by the server | Works on a real iPhone |
 | Claude Code, Codex and Antigravity on the server | Works |
 | Message board and tasks for people and agents | Works |
-| Signing agents in from the app | Built, not yet used for a real login |
+| Signing agents in from the app | Used for a real login to Antigravity, not yet to Claude Code or Codex |
 | What an agent changed, and the files in its folder | Works. For sandboxes it was only tried with made-up ones |
 | A terminal in a thread's folder, and its ports in your own browser | Works on the Mac with a server on the same machine. Not tried with one far away or behind HTTPS. Not in sandboxes or on the iPhone yet |
 | Sandboxes on Vercel for Claude Code and Codex | Built, not yet run against Vercel itself |

@@ -407,6 +407,30 @@ pub fn newly_in(hall: std.sync.Mutex<Vec<Door>>, agent: str) -> bool {
     })
 }
 
+/// Whether nobody is signed in to `agent`, as of a look no older than `since`. Nothing while there has not
+/// been one, and then the door is asked for it.
+pub fn is_out(hall: std.sync.Mutex<Vec<Door>>, agent: str, since: i64) -> Option<bool> {
+    hall.with({ mut list =>
+        let out: Option<bool> = .Some(false)
+        for i in 0..list.len() {
+            if list[i].agent.id != agent || !(list[i].presence is .Used) || list[i].fixed { continue }
+            if list[i].looked_ms < since { list[i].wanted = true; out = .None } else { out = .Some(list[i].seen is .Out) }
+        }
+        out
+    })
+}
+
+/// Writes down for the apps whether nobody is signed in to `agent`.
+pub fn note_out(agent: str, out: bool) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"UPDATE crew SET signed_out = $out WHERE id = $agent")?
+        touch(tx)?
+    })?
+}
+
+/// The agents nobody is signed in to, by id.
+pub fn agents_out() -> Vec<str> needs { sql.Db } fails { sql.Error } { sql.column<str>(sql"SELECT id FROM crew WHERE signed_out = 1")? }
+
 // ---- running the programs ----
 
 /// How long things may take.

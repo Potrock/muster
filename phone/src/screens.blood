@@ -97,7 +97,7 @@ pub fn screen(ph: Phone, mut v: ui.View<muster.app.Msg>) {
             } else { pane(mut v, p, pane_key(ph, here)) { mut v => show(mut v, p, ph, here) } }
         }
         if s.page != .SignIn && !two && ph.room.on_edge() && ph.room.keyboard <= ph.room.bottom { rail(mut v, p, ph) }
-        if s.set.panel != .None { panel(mut v, high, ph) } else if s.choosing == .Model { model_sheet(mut v, low, s) } else if s.choosing == .Access { access_sheet(mut v, low, s) } else if s.snoozing != 0 { snooze_sheet(mut v, low, s) } else if s.post_menu == MENU { pages_menu(mut v, ph.pen(list, ph.beside()).on_ground(), s, ph.section()) } else if s.post_menu < 0 { page_sheet(mut v, low, s) } else if s.post_menu > 0 { post_sheet(mut v, low, s) }
+        if s.set.panel != .None { panel(mut v, high, ph) } else if s.choosing == .Model { model_sheet(mut v, high, ph) } else if s.choosing == .Access { access_sheet(mut v, low, s) } else if s.snoozing != 0 { snooze_sheet(mut v, low, s) } else if s.post_menu == MENU { pages_menu(mut v, ph.pen(list, ph.beside()).on_ground(), s, ph.section()) } else if s.post_menu < 0 { page_sheet(mut v, low, s) } else if s.post_menu > 0 { post_sheet(mut v, low, s) }
         if s.notice.len() > 0 && s.page != .SignIn { notice(mut v, p, s.notice) }
     }
 }
@@ -299,7 +299,7 @@ fn page_sheet(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) {
     let .Some(c) = s.card(s.open) else { return }
     sheet(mut v, p, c.title, about(s, c), .PostMenu(s.post_menu)) { mut v =>
         if s.desk.models.len() > 0 {
-            choice(mut v, p, "model", "Model: ${run_label(s, c.run, c.agent)}", .Bolt, ink, .Choosing(.Model))
+            choice(mut v, p, "model", "Model: ${run_label(s, c.run, c.agent)}", if s.run_is_out(c.run, c.agent) { .Warn } else { .Bolt }, ink, .Choosing(.Model))
             choice(mut v, p, "access", "Permission: ${muster.wire.access_name(s.access_of(c.run))}", .Shield, ink, .Choosing(.Access))
         }
         if s.tally().open {

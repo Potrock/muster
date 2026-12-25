@@ -419,3 +419,96 @@ test "a turn that failed for want of a sign-in says which agent, for the app to 
         assert e.kind == "trouble" && e.detail == "sign-in claude"
     }
 }
+
+/// Claude Code that nobody is signed in to, Codex that is signed in and names no models, and Antigravity
+/// with one model for whoever is signed in.
+const SHUT_CLAUDE: str = r#"#!/bin/sh
+[ "$1 $2" = "auth status" ] && { echo '{"loggedIn":false}'; exit 1; }
+exit 1
+"#
+const DUMB_CODEX: str = r#"#!/bin/sh
+while read -r line; do
+  case "$line" in
+  *'"account/read"'*) echo '{"id":2,"result":{"account":{"type":"chatgpt","planType":"plus"}}}';;
+  *'"model/list"'*) exit 0;;
+  esac
+done
+"#
+const SHUT_AGY: str = r#"#!/bin/sh
+while read -r line; do
+  number=$(echo "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+  *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}';;
+  *'"authenticate"'*) if [ -f "$GEMINI_HOME/in" ]; then echo "{\"jsonrpc\":\"2.0\",\"id\":$number,\"result\":{}}"; else echo "{\"jsonrpc\":\"2.0\",\"id\":$number,\"error\":{\"code\":-32603,\"message\":\"No browser is available here\"}}"; fi;;
+  *'"session/new"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"neon","options":[{"value":"neon","name":"Gemini Neon"}]}]}}';;
+  esac
+done
+"#
+
+/// What the server's output says, once it says `words` or enough time has gone by.
+fn heard(root: str, words: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..200 {
+        let log: str = std.sys.Fs.read_text("$root/log") ?? ""
+        if log.contains(words) { return log }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    std.sys.Fs.read_text("$root/log") ?? ""
+}
+
+fn count_of(text: str, words: str) -> u64 { text.split(words).len() - 1 }
+
+test "the log and the apps are told which agents nobody is signed in to, and only the others are called silent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("muster-logins") { root =>
+            let o: muster.Office = played_office(root)?
+            put_script("$root/claude", SHUT_CLAUDE)?
+            put_script("$root/codex", DUMB_CODEX)?
+            put_script("$root/agy", SHUT_AGY)?
+            provide { sql.sqlite.Open("$root/muster.db", .{}) } { muster.migrate()?; muster.enlist(o.agents)?; assert muster.agents_out()?.len() == 0 }
+            let hall: std.sync.Mutex<Vec<muster.Door>> = std.sync.Mutex.new(muster.doors(o))
+            defer { let _ = std.sync.Mutex.into_inner(move hall) }
+            scope {
+                let keeping: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for at in 0..3 { keeping.push_linear(fork { provide { std.sys.Host } { muster.keep_door(hall, at, o, "$root/logins", muster.Patience {}) } }) }
+                keeping.push_linear(fork { provide { std.sys.Host } { provide { Overheard(root) } { muster.keep_models(root, o, hall) } } })
+                let end: Option<()> = try shut_story(hall, root)
+                Vec.drain_with(move keeping) { move k => std.tasks.Task.cancel(move k) }
+                assert end is .Some(_)
+            }
+        }?
+    }
+}
+
+fn shut_story(hall: std.sync.Mutex<Vec<muster.Door>>, root: str) needs { std.sys.Host } fails { sql.Error, std.sys.IoError } {
+    let _ = heard(root, "did not say which models")
+    let _ = heard(root, "\"agent\":\"antigravity\"")
+    let log: str = heard(root, "\"agent\":\"claude\"")
+    assert count_of(log, "an agent is not signed in") == 2 && count_of(log, "did not say which models") == 1
+    for line in log.lines() { if line.contains("did not say which models") { assert line.contains("codex") } }
+    provide { sql.sqlite.Open("$root/muster.db", .{}) } {
+        let out: Vec<str> = muster.agents_out()?
+        assert out.len() == 2 && out.contains("claude") && out.contains("antigravity")
+        let before: i64 = muster.beat()?
+        // Somebody signs in, and its door finds that out.
+        std.sys.write_text("$root/antigravity/in", "")?
+        hall.with({ mut list => list[2].fresh = true; list[2].wanted = true })
+        let later: str = heard(root, "\"models\"")
+        assert later.contains("\"count\":\"1\"")
+        for _ in 0..100 { if muster.agents_out()? == ["claude"] { break }; std.sys.Clock.sleep(std.time.millis(100)) }
+        assert muster.agents_out()? == ["claude"] && muster.beat()? > before
+        assert muster.models_of([known("antigravity")])?[0].name == "Gemini Neon"
+        assert count_of(std.sys.Fs.read_text("$root/log") ?? "", "did not say which models") == 1
+    }
+}
+
+test "the desk says which agents nobody is signed in to" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.Fs.Empty, sql.sqlite.Memory, muster.Front(muster.Terms { agents: [known("claude"), known("antigravity")] }), muster.wire.Api.Http.App, http.Call.Loopback } {
+        let _ = crew()?
+        muster.enlist([known("claude"), known("antigravity")])?
+        let ben: str = pass_for("ben")?
+        muster.note_out("antigravity", true)?
+        assert [a.signed_out for a in api().desk(ben, 0)?.agents] == [false, true]
+        muster.note_out("antigravity", false)?
+        assert !api().desk(ben, 0)?.agents.any({ a => a.signed_out })
+    }
+}

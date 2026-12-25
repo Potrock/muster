@@ -50,3 +50,71 @@ test "a code typed on the phone is handed in with Return, and the keyboard goes 
     hand(mut p, .Escape)
     assert p.s.page == .You && !p.s.doors.watching
 }
+
+/// The phone on the page for new work, on a server where nobody is signed in to Antigravity.
+fn shut_out() -> muster.phone.Phone {
+    let p: muster.phone.Phone = signed_in([card(1, false)])
+    let d: muster.wire.Desk = desk(2, [card(1, false)])
+    d.agents = [muster.wire.Agent { id: "claude", name: "Claude Code" }, muster.wire.Agent { id: "antigravity", name: "Antigravity", signed_out: true }]
+    d.models = [muster.wire.Model { id: "claude/opus", agent: "claude", name: "Opus", efforts: ["low", "high"], effort: "high" }, muster.wire.Model { id: "antigravity/", agent: "antigravity", name: "Antigravity" }]
+    d.usual = muster.wire.Run { model: "claude/opus", effort: "high" }
+    hear(mut p, .Fresh { desk: d })
+    hand(mut p, .Go(.New))
+    p
+}
+
+/// What the logins are while Antigravity waits for a code, or before.
+fn google(stage: str, may: bool) -> muster.app.News {
+    let l: muster.wire.Login = muster.wire.Login { agent: "antigravity", name: "Antigravity", state: "out" }
+    if stage.len() > 0 { l = muster.wire.Login { stage: stage.clone(), who: "Ana", attempt: 7, link: if stage == "waiting" { "https://accounts.google.com/o" } else { "" }, asks: stage == "waiting", ..l } }
+    .Doors { logins: .Some(muster.wire.Logins { logins: [muster.wire.Login { agent: "claude", name: "Claude Code", state: "in" }, l], may, keeper: "Ana" }) }
+}
+
+test "the model on the phone says when its agent is not signed in" {
+    let p: muster.phone.Phone = shut_out()
+    assert muster.phone.run_label(p.s, muster.wire.Run { model: "claude/opus", effort: "high" }, "") == "Opus, High"
+    assert muster.phone.run_label(p.s, muster.wire.Run { model: "antigravity/" }, "") == "Antigravity, not signed in"
+}
+
+test "a sign-in from the sheet with the models has its box where iOS looks for it, in every shape" {
+    let p: muster.phone.Phone = shut_out()
+    hand(mut p, .Choosing(.Model))
+    hear(mut p, google("", true))
+    let out: ui.Id = ui.key("phone").child("sheet").child("card").child("rest").child("in").child("shut").child("outantigravity")
+    for scale in [1.0f32, 1.6f32] {
+        p.scale = scale
+        for room in [muster.phone.Room {}, COVER, OPEN, TALL, LAPTOP] {
+            fold(mut p, room)
+            let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, room.w, room.h)
+            let shell: ui.FakeShell = ui.FakeShell {}
+            for _ in 0..3 { let _ = w.step_outline(p, mut shell, ui.OutlineText {}); w.invalidate() }
+            let one: ui.Id = out.child("top").child("in")
+            let .Some(r) = w.rect_of(if w.rect_of(one) is .Some(_) { one } else { out.child("in") }) else { assert false; return }
+            // The way in is there without scrolling.
+            assert r.h >= 44.0 && r.y >= 0.0 && r.y + r.h <= room.h
+        }
+    }
+    p.scale = 1.0
+    fold(mut p, muster.phone.Room {})
+    hand(mut p, .Door(.Begin("antigravity")))
+    hear(mut p, google("starting", true))
+    hear(mut p, google("waiting", true))
+    assert p.s.wish == .Open { link: "https://accounts.google.com/o", copy: "" }
+    for room in [muster.phone.Room {}, muster.phone.Room { keyboard: 336.0 }, muster.phone.Room { keyboard: 304.0, ..COVER }, muster.phone.Room { keyboard: 264.0, ..OPEN }, muster.phone.Room { keyboard: 350.0, ..TALL }, muster.phone.Room { keyboard: 350.0, ..LAPTOP }] {
+        fold(mut p, room)
+        let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, room.w, room.h)
+        let shell: ui.FakeShell = ui.FakeShell {}
+        for _ in 0..3 { let _ = w.step_outline(p, mut shell, ui.OutlineText {}); w.invalidate() }
+        let .Some(r) = w.rect_of(muster.phone.field_id(p, .LoginCode)) else { assert false; return }
+        // The keyboard leaves it in view.
+        assert r.y >= 0.0 && r.y + r.h <= room.h - room.keyboard
+    }
+    let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+    p.s.jobs.clear()
+    p.write(.LoginCode, "4/abc", 20.0, mut cmds)
+    p.submit(.LoginCode, mut cmds)
+    assert p.s.jobs.any({ j => j is .Do { deed: .Door { agent: "antigravity", what: .HandIn { attempt: 7, code: "4/abc" } } } })
+    // Back closes the sheet, and nothing more is asked about logins.
+    hand(mut p, .Escape)
+    assert p.s.choosing == .Nothing && p.s.page == .New && !p.s.doors.watching
+}

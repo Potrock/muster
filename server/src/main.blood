@@ -246,7 +246,7 @@ priv fn sign_in_agent(id: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
 }
 
 /// Waits for the disk on every commit, so a step that was reported done stays done.
-priv fn settle_disk() needs { sql.sqlite.Sqlite } fails { sql.Error } {
+pub fn settle_disk() needs { sql.sqlite.Sqlite } fails { sql.Error } {
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
 }
 
@@ -309,40 +309,6 @@ priv fn worker(s: Settings, number: i64) needs { std.sys.Clock, std.sys.Random, 
             sql.Error.Busy => std.sys.Clock.sleep(std.time.millis(25 + 10 * number)),
             e => pause_after("opening a worker connection", "$e"),
         }
-    }
-}
-
-/// How long what an agent said of its models is good for, and how soon to ask again when it said nothing.
-const FRESH_MS: i64 = 3_600_000
-const AGAIN_MS: i64 = 120_000
-
-/// Keeps the list of models up to date until the process ends.
-priv fn keep_models(s: Settings, hall: std.sync.Mutex<Vec<Door>>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    let due: Vec<i64> = [0 for _ in s.office.agents]
-    let silent: Vec<bool> = [false for _ in s.office.agents]
-    loop {
-        if std.tasks.scope_cancelled() { break }
-        for i in 0..due.len() {
-            let agent: Agent = s.office.agents[i]
-            if !newly_in(hall, agent.id) && now_ms() < due[i] { continue }
-            let models: Vec<Model> = ask_models(agent, s.office)
-            if std.tasks.scope_cancelled() { break }
-            due[i] = now_ms() + (if models.len() > 0 { FRESH_MS } else { AGAIN_MS })
-            if models.len() == 0 {
-                // Often nobody has signed in yet. Once is enough to say so.
-                if !silent[i] { log_event("warn", "an agent did not say which models it has", [("agent", agent.id.clone())]) }
-                silent[i] = true
-                continue
-            }
-            silent[i] = false
-            try {
-                provide { sql.sqlite.Open("${s.data}/muster.db", .{}) } {
-                    settle_disk()?
-                    if stock(agent.id, models)? { log_event("info", "models", [("agent", agent.id.clone()), ("count", "${models.len()}")]) }
-                }
-            } catch { _ => due[i] = now_ms() + 1_000 }
-        }
-        std.sys.Clock.sleep(std.time.millis(500))
     }
 }
 
@@ -517,7 +483,7 @@ pub fn main() -> u8 {
                 for number in 0..WORKERS {
                     crew.push_linear(fork { provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: s.private_network, allow_private_ips: s.private_network }) } { worker(s, number) } })
                 }
-                crew.push_linear(fork { provide { std.sys.Host } { keep_models(s, hall) } })
+                crew.push_linear(fork { provide { std.sys.Host } { keep_models(s.data, s.office, hall) } })
                 for at in 0..known_agents().len() {
                     crew.push_linear(fork { provide { std.sys.Host } { keep_door(hall, at, s.office, "$data/logins", Patience {}) } })
                 }

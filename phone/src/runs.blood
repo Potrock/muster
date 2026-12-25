@@ -2,9 +2,10 @@
 /// Mac's code in [[muster.app.State]].
 namespace muster.phone
 
-/// `Opus, Medium`.
+/// `Opus, Medium`, or `Opus, not signed in`.
 pub fn run_label(s: muster.app.State, run: muster.wire.Run, agent: str) -> str {
     let name: str = s.model_name(run, agent)
+    if s.run_is_out(run, agent) { return "$name, not signed in" }
     let effort: str = muster.wire.effort_name(run.effort)
     "$name${if effort.len() > 0 { ", $effort" } else { "" }}${if run.fast { ", Fast" } else { "" }}"
 }
@@ -14,19 +15,24 @@ pub fn run_chips(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) {
     if s.desk.models.len() == 0 { return }
     let run: muster.wire.Run = s.run_here()
     heading(mut v, p, "l-run", "Model and permission")
-    let list: Vec<Chip> = [Chip { key: "model", label: run_label(s, run, ""), on: false, msg: .Choosing(.Model), glyph: .Some(.Bolt) }]
+    let list: Vec<Chip> = [Chip { key: "model", label: run_label(s, run, ""), on: false, msg: .Choosing(.Model), glyph: .Some(if s.run_is_out(run, "") { .Warn } else { .Bolt }), warn: s.run_is_out(run, "") }]
     let access: str = s.access_of(run)
     if access.len() > 0 { list.push(Chip { key: "access", label: muster.wire.access_name(access), on: access == "full", msg: .Choosing(.Access), glyph: .Some(.Shield) }) }
     chips(mut v, p, "run", list, p.col())
 }
 
 /// The models, and under them how hard and how fast the chosen one works.
-fn model_sheet(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) {
+fn model_sheet(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
+    let s: muster.app.State = ph.s
+    let entering: Vec<muster.wire.Login> = s.entering()
+    if entering.len() > 0 { entering_sheet(mut v, p, ph, entering); return }
     let l: muster.app.Look = p.l
     let run: muster.wire.Run = s.run_here()
     let w: f32 = p.dock_w() - 16.0
     let working: bool = s.card(s.run_thread()) is .Some(c) && (muster.app.busy(c) || c.status == "waiting")
     sheet(mut v, p, "Model", if working { "Changes take effect with its next turn" } else { "The agent follows from it" }, .Choosing(.Nothing)) { mut v =>
+        let shut: Vec<muster.wire.Agent> = s.shut()
+        if shut.len() > 0 { v.col("shut", ui.Box { w: muster.app.pt(w), gap: 8.0, pad: ui.Insets { bottom: 4.0 } }) { mut v => for a in shut { shut_card(mut v, p, ph, a, w) } } }
         let shelves: Vec<(str, Vec<muster.wire.Model>)> = s.shelves()
         let rows: u64 = 0
         for shelf in shelves { rows += shelf.1.len() }
@@ -34,14 +40,19 @@ fn model_sheet(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) {
         let whole: f32 = rows.to_f32() * p.z(56.0) + shelves.len().to_f32() * p.z(30.0) + (if older { p.z(50.0) } else { 0.0 })
         // The rest of the sheet has to fit as well, and grows with the type.
         let most: f32 = p.h * 0.8 - p.z(340.0)
+        for a in shut { most -= shut_height(mut v, p, ph, a, w) }
         // Where that leaves room for no more than a model or two, the sheet moves as one.
-        let cut: bool = whole >= most && most >= p.z(150.0)
+        let cut: bool = whole >= most && most >= p.z(100.0)
         v.stack("list", ui.Box { w: muster.app.pt(w), h: muster.app.pt(if cut { most } else { whole }) }) { mut v =>
             v.scroll("models", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.col("in", ui.Box { w: muster.app.pt(w), pad: ui.Insets { bottom: if cut { 18.0 } else { 0.0 } } }) { mut v =>
                     for (agent, models) in shelves {
-                        v.row("g$agent", ui.Box { h: muster.app.pt(p.z(30.0)), align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v => muster.app.words(mut v, "t", agent, p.z(13.5), muster.app.SEMIBOLD, l.soft) }
-                        for m in models { pick(mut v, p, "m${m.id}", m.name, m.about, m.id == run.model, .ChooseModel(m.id.clone())) }
+                        let out: bool = s.is_out(models[0].agent)
+                        v.row("g$agent", ui.Box { h: muster.app.pt(p.z(30.0)), align: .Center, gap: 7.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                            muster.app.words(mut v, "t", agent, p.z(13.5), muster.app.SEMIBOLD, l.soft)
+                            if out { muster.app.words(mut v, "out", "Not signed in", p.z(13.5), muster.app.SEMIBOLD, l.amber) }
+                        }
+                        for m in models { pick(mut v, p, "m${m.id}", m.name, m.about, m.id == run.model, .ChooseModel(m.id.clone()), out) }
                     }
                     if older { choice(mut v, p, "older", if s.older_models { "Hide older models" } else { "Older models" }, if s.older_models { .Down } else { .Chevron }, l.soft, .OlderModels(!s.older_models)) }
                 }
@@ -85,14 +96,14 @@ fn access_sheet(mut v: ui.View<muster.app.Msg>, p: Pen, s: muster.app.State) {
 }
 
 /// One of a list of which one holds.
-priv fn pick(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, name: str, about: str, on: bool, move msg: muster.app.Msg) {
+priv fn pick(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, name: str, about: str, on: bool, move msg: muster.app.Msg, faint: bool = false) {
     let w: f32 = p.dock_w() - 16.0
     let style: ui.Style = ui.Style { radius: 16.0, corners: .Squircle, pad: ui.Insets.xy(14.0, 0.0), bg: if on { .Some(p.l.accent_wash) } else { .None }, pressed_bg: .Some(p.l.tint(0.1)) }
     v.row(key, ui.Box { w: muster.app.pt(w), h: muster.app.pt(p.z(56.0)), align: .Center, gap: 10.0, style: v.style(style) }) { mut v =>
         v.on_click(move msg)
         v.describe(if on { ui.SELECTED } else { 0 }, "")
         v.col("what", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
-            muster.app.line(mut v, "t", name, p.z(16.5), muster.app.MEDIUM, p.l.text, w - 60.0)
+            muster.app.line(mut v, "t", name, p.z(16.5), muster.app.MEDIUM, if faint { p.l.faint } else { p.l.text }, w - 60.0)
             if about.len() > 0 { muster.app.line(mut v, "a", about, p.z(13.5), muster.app.REGULAR, p.l.soft, w - 60.0) }
         }
         v.space()

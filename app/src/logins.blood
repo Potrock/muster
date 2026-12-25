@@ -36,8 +36,10 @@ pub struct DoorState {
     /// attempt before that one.
     pub entering: str = "",
     pub before: i64 = 0,
-    /// The code being typed or pasted.
+    /// The code being typed or pasted, and the agent and the attempt it is for.
     pub code: str = "",
+    pub code_agent: str = "",
+    pub code_attempt: i64 = 0,
     /// The agent that is about to be signed out, once that is confirmed.
     pub leaving: str = "",
 }
@@ -79,6 +81,31 @@ pub fn State.login(s: State, agent: str) -> Option<muster.wire.Login> {
 /// Whether this member may sign agents in and out.
 pub fn State.may_sign_in(s: State) -> bool { if s.doors.known is .Some(k) { k.may } else { false } }
 
+/// Whether nobody is signed in to `agent` on the server. While logins are on screen that is known at once.
+pub fn State.is_out(s: State, agent: str) -> bool {
+    if s.doors.watching && s.login(agent) is .Some(d) && d.state.len() > 0 { return d.state == "out" && !d.fixed }
+    s.desk.agents.any({ a => a.id == agent && a.signed_out })
+}
+
+/// Whether nothing can come of `run`, or of the agent of a thread that names no model, for want of a sign-in.
+pub fn State.run_is_out(s: State, run: muster.wire.Run, agent: str) -> bool {
+    if s.model(run.model) is .Some(m) { return s.is_out(m.agent) }
+    let pair = run.model.split_once("/") catch { _ => return s.is_out(agent) }
+    s.is_out(pair.before)
+}
+
+/// The agents to offer a sign-in to where a model is chosen: all that need one, or those being looked for.
+pub fn State.shut(s: State) -> Vec<muster.wire.Agent> {
+    let wanted: str = std.text.ascii_lower_str(s.model_find.trim())
+    [a.clone() for a in s.desk.agents if s.is_out(a.id) && std.text.ascii_lower_str(a.name).contains(wanted)]
+}
+
+/// The agents whose sign-in this person has under way. Where a model is chosen, that comes first.
+pub fn State.entering(s: State) -> Vec<muster.wire.Login> {
+    let .Some(k) = s.doors.known else { return [] }
+    [d.clone() for d in k.logins if d.attempt != 0 && is_moving(d)]
+}
+
 /// What to say to a member who may not.
 pub fn State.ask_keeper(s: State) -> str {
     let keeper: str = if s.doors.known is .Some(k) { k.keeper.clone() } else { "" }
@@ -90,10 +117,12 @@ pub fn State.ask_keeper(s: State) -> str {
 pub fn State.asking(s: State) -> str {
     if !s.doors.watching { return "" }
     let .Some(k) = s.doors.known else { return "" }
-    let shown: str = if s.page == .Thread && s.stuck() is .Some(at) { at.agent } else { "" }
+    // Over a thread, the sheet with the models shows all of them.
+    let one: bool = s.page == .Thread && s.choosing != .Model
+    let shown: str = if one && s.stuck() is .Some(at) { at.agent } else { "" }
     let agent: str = ""
     let latest: i64 = 0
-    for d in k.logins { if d.asks && d.attempt > latest && (s.page != .Thread || d.agent == shown) { agent = d.agent.clone(); latest = d.attempt } }
+    for d in k.logins { if d.asks && d.attempt > latest && (!one || d.agent == shown) { agent = d.agent.clone(); latest = d.attempt } }
     agent
 }
 
@@ -164,30 +193,27 @@ pub const OLD_SERVER: str = "This server is older than the app and cannot sign a
 
 /// Asks about the logins for as long as they are on screen, and forgets what was half done after that.
 fn State.watch_doors(mut s: State) {
-    let on: bool = s.page == .Agents || (s.page == .Thread && s.stuck() is .Some(_))
-    if on == s.doors.watching { return }
-    s.doors.watching = on
-    s.jobs.push(.Doors { watch: on })
-    if !on { s.doors.entering = ""; s.doors.code = ""; s.doors.leaving = "" }
+    let on: bool = s.page == .Agents || s.choosing == .Model || (s.page == .Thread && s.stuck() is .Some(_))
+    if on != s.doors.watching {
+        s.doors.watching = on
+        s.jobs.push(.Doors { watch: on })
+        if !on { s.doors.entering = ""; s.doors.code = ""; s.doors.leaving = "" }
+    }
+    // A code belongs to one attempt.
+    let agent: str = s.asking()
+    let attempt: i64 = if s.login(agent) is .Some(d) { d.attempt } else { 0 }
+    if agent != s.doors.code_agent || attempt != s.doors.code_attempt { s.doors.code = ""; s.doors.code_agent = agent; s.doors.code_attempt = attempt }
 }
 
 fn State.hear_doors(mut s: State, logins: Option<muster.wire.Logins>) {
-    let was: (str, i64) = s.code_for()
     s.doors.old = logins is .None
     s.doors.known = logins.clone()
-    // A code belongs to one attempt.
-    if s.code_for() != was { s.doors.code = "" }
     if s.page == .Thread && s.ended { s.to_end = true }
     let .Some(d) = s.login(s.doors.entering) else { return }
     if d.attempt == s.doors.before || d.stage == "starting" { return }
     s.doors.entering = ""
     // With a code to type, the person has to see it before the browser covers it.
     if d.stage == "waiting" && d.code.len() == 0 { s.show_page(d) }
-}
-
-priv fn State.code_for(s: State) -> (str, i64) {
-    let agent: str = s.asking()
-    (agent.clone(), if s.login(agent) is .Some(d) { d.attempt } else { 0 })
 }
 
 priv fn State.show_page(mut s: State, d: muster.wire.Login) {
@@ -276,7 +302,7 @@ fn login_steps(mut v: ui.View<Msg>, l: Look, s: State, d: muster.wire.Login, w: 
         if d.stage != "waiting" || d.link.len() == 0 {
             v.row("wait", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
                 spinner(mut v, "spin", 14.0, l.accent)
-                words(mut v, "t", login_wait(d), ROW, REGULAR, l.soft)
+                line(mut v, "t", login_wait(d), ROW, REGULAR, l.soft, w - 24.0 - (if d.attempt != 0 { 84.0 } else { 0.0 }))
                 v.space()
                 if d.attempt != 0 { push_button(mut v, l, "stop", "Cancel", "", .Quiet, .Door(.Cancel(d.agent.clone()))) }
             }
@@ -296,7 +322,7 @@ fn login_steps(mut v: ui.View<Msg>, l: Look, s: State, d: muster.wire.Login, w: 
             else {
                 let ready: bool = s.doors.code.trim().len() > 0
                 if here { push_button(mut v, l, "go", "Finish signing in", "", if ready { .Primary } else { .Plain }, .Door(.HandIn(d.agent.clone()))) }
-                push_button(mut v, l, "open", "Open the page again", "", .Plain, .Door(.Show(d.agent.clone())))
+                push_button(mut v, l, "open", if w < 420.0 { "Open page again" } else { "Open the page again" }, "", .Plain, .Door(.Show(d.agent.clone())))
             }
             push_button(mut v, l, "stop", "Cancel", "", .Quiet, .Door(.Cancel(d.agent.clone())))
         }
@@ -317,5 +343,22 @@ fn way_in(mut v: ui.View<Msg>, l: Look, s: State, thread: i64, agent: str, w: f3
         if within { push_button(mut v, l, "again", "Try again", "", .Primary, .Mark(thread, "retry")) }
         if offer { push_button(mut v, l, "enter", if within { "Sign in again" } else { "Sign in to ${d.name}" }, "", if within { .Quiet } else { .Primary }, .Door(.Begin(d.agent.clone()))) }
         if !within { push_button(mut v, l, "again", "Try again", "", .Plain, .Mark(thread, "retry")) }
+    }
+}
+
+/// What stands over the models for an agent nobody is signed in to: that, and the way in.
+fn shut_card(mut v: ui.View<Msg>, l: Look, s: State, a: muster.wire.Agent, w: f32) {
+    let inner: f32 = w - 28.0
+    let d: Option<muster.wire.Login> = s.login(a.id)
+    let moving: bool = d is .Some(x) && is_moving(x)
+    v.col("out${a.id}", ui.Box { w: pt(w), gap: 10.0, style: v.style(ui.Style { bg: .Some(l.amber_wash), border: .Some(l.amber.with_alpha(0.28)), border_w: 1.0, radius: 12.0, corners: .Squircle, pad: ui.Insets.xy(14.0, 10.0) }) }) { mut v =>
+        v.row("top", ui.Box { w: pt(inner), h: pt(30.0), align: .Center, gap: 8.0 }) { mut v =>
+            icon(mut v, "g", .Warn, 15.0, l.amber)
+            line(mut v, "t", "${a.name} is not signed in", ROW, MEDIUM, l.text, inner - 110.0)
+            v.space()
+            if s.may_sign_in() && !moving { push_button(mut v, l, "in", "Sign in", "", .Primary, .Door(.Begin(a.id.clone()))) }
+        }
+        if d is .Some(x) { login_steps(mut v, l, s, x, inner) }
+        if s.doors.known is .Some(k) { if !k.may && !moving { plain(mut v, l, "ask", s.ask_keeper(), LABEL, 18.0, l.soft, inner) } }
     }
 }

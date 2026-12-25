@@ -258,7 +258,7 @@ fn show_field(mut h: Held) {
     let .Some(range) = h.surface.window.scroll_range_for(list.bits) else { return }
     let (from, to): (f32, f32) = free(h, field)
     let floor: f32 = to - (if h.app.room.keyboard > to_edge(h, to) { h.app.room.keyboard - to_edge(h, to) } else { 0.0 })
-    let low: f32 = r.y + r.h + 104.0 - (if field == .LoginCode { composer_top(h) ?? floor } else { floor })
+    let low: f32 = r.y + r.h + 104.0 - (if field == .LoginCode && !over_models(h.app.s) { composer_top(h) ?? floor } else { floor })
     let high: f32 = r.y - (from + 14.0)
     let by: f32 = if high < 0.0 { high } else if low > 0.0 { if low < high { low } else { high } } else { 0.0 }
     if by != 0.0 && h.surface.window.eph.scroll_by(list, by, range.most, h.now_ns) { h.surface.window.invalidate() }
@@ -379,15 +379,15 @@ pub fn muster_wants(handle: u64, mut out: [u8]) -> u64 {
     let s: muster.app.State = h.app.s
     let shown: Vec<Shown> = []
     let covered: bool = is_covered(s)
-    if !covered || s.set.panel != .None {
+    if !covered || s.set.panel != .None || over_models(s) {
         for i in 0..FIELDS.len() {
             // Of a page that waits under something nothing can be typed in.
-            if FIELDS[i].on_panel() != covered { continue }
+            if (FIELDS[i].on_panel() || (FIELDS[i] == .LoginCode && over_models(s))) != covered { continue }
             let .Some(r) = h.surface.window.rect_of(field_id(h.app, FIELDS[i])) else { continue }
             let (from, to): (f32, f32) = free(h, FIELDS[i])
             let text: str = h.app.text(FIELDS[i])
             // In a thread the composer floats over what scrolls, and over this one with it.
-            let end: f32 = if FIELDS[i] == .LoginCode { composer_top(h) ?? to } else { to }
+            let end: f32 = if FIELDS[i] == .LoginCode && !covered { composer_top(h) ?? to } else { to }
             shown.push(Shown { field: i.to_i64(), x: r.x.to_f64(), y: r.y.to_f64(), w: r.w.to_f64(), h: r.h.to_f64(), from: from.to_f64(), to: end.to_f64(), size: (std.f32.round(TYPED * h.app.scale * 2.0) / 2.0).to_f64(), text: if text != h.typed[i] { .Some(text) } else { .None } })
         }
     }
@@ -421,7 +421,7 @@ pub fn muster_wants(handle: u64, mut out: [u8]) -> u64 {
 /// Between which heights nothing floats over the page that `field` is on.
 fn free(h: Held, field: Field) -> (f32, f32) {
     let p: Phone = h.app
-    if field.on_panel() { return if h.surface.window.rect_of(ui.key("phone").child("sheet").child("card").child("rest")) is .Some(r) { (r.y, r.y + r.h) } else { (0.0, p.room.h) } }
+    if field.on_panel() || (field == .LoginCode && over_models(p.s)) { return if h.surface.window.rect_of(ui.key("phone").child("sheet").child("card").child("rest")) is .Some(r) { (r.y, r.y + r.h) } else { (0.0, p.room.h) } }
     let here: Place = p.place()
     let (list, main): (Frame, Frame) = p.room.panes()
     let beside: bool = p.two() && (is_list(here) && field != .Composer || field == .Find || field == .ChannelName || field == .WatchPrompt || (field == .Composer && (here.page == .Board || here.page == .Tasks)))

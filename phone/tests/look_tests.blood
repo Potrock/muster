@@ -131,6 +131,32 @@ test "every part of the settings can be read, in light and dark" {
     }
 }
 
+test "a sign-in where a model is chosen can be read on the phone" {
+    let shut: muster.wire.Login = muster.wire.Login { agent: "codex", name: "Codex", state: "out" }
+    for (may, l) in [(true, shut.clone()), (false, shut.clone()), (true, muster.wire.Login { stage: "failed", why: "Codex did not accept the sign-in.", ..shut.clone() }), (true, muster.wire.Login { stage: "waiting", who: "Ana", attempt: 5, link: "https://auth.openai.com/codex/device", code: "KQ4X-7TRMB", ..shut.clone() })] {
+        for dark in [false, true] {
+            for room in [muster.phone.Room {}, OPEN] {
+                let p: muster.phone.Phone = asked(.New, dark)
+                p.room = room
+                p.s.desk.agents = [muster.wire.Agent { id: "codex", name: "Codex", signed_out: true }]
+                p.s.desk.models = [muster.wire.Model { id: "codex/sol", agent: "codex", name: "Sol", about: "For most work" }]
+                p.s.run = muster.wire.Run { model: "codex/sol" }
+                p.s.doors.watching = true
+                p.s.doors.known = .Some(muster.wire.Logins { logins: [l.clone()], may, keeper: "Ana" })
+                for sheet in [muster.app.Choice.Nothing, .Model] {
+                    p.s.choosing = sheet
+                    let w: ui.Scene<muster.app.Msg> = drawn(p)
+                    let found: Vec<ui.LayoutFinding> = []
+                    ui.lint_contrast(w, ui.ContrastConfig { theme: if dark { .Dark } else { .Light } }, mut found)
+                    let said: Vec<str> = ["${f.detail} ${f.measured}" for f in found]
+                    assert std.text.join(said, "\n") == ""
+                    assert !w.wants_frame()
+                }
+            }
+        }
+    }
+}
+
 const TABLE: str = "| Step | Cluster | Time | Rows | What it does |\n|---|:-:|--:|--:|---|\n| `load_prices` | a | **5h 48m** | 80,331,904 | Looks up every price by `sku \\| region`, without an index |\n| 🙂 | b |"
 
 test "a table on the phone stays in its column on every shape, and is heard row by row" {

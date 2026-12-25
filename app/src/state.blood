@@ -432,9 +432,9 @@ priv fn State.settle_pick(mut s: State, before: [i64]) {
 
 priv fn State.pick(mut s: State, thread: i64) {
     if thread == 0 && s.page == .Inbox { s.draft.focused = false }
+    // A sheet over the inbox is about the thread that was picked. Over any other page it has nothing to do with it.
+    if s.page == .Inbox && s.picked != thread { s.snoozing = 0; s.choosing = .Nothing }
     s.picked = thread
-    s.snoozing = 0
-    s.choosing = .Nothing
     if s.page == .Inbox { s.write_to(thread) }
 }
 

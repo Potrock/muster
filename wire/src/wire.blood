@@ -133,6 +133,8 @@ pub struct Schedule {
 pub struct Agent {
     pub id: str,
     pub name: str,
+    /// Nobody is signed in to it on the server, so nothing can be done with it until someone is.
+    pub signed_out: bool = false,
 }
 
 /// A model to work with. Which agent does the work follows from it.

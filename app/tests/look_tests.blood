@@ -324,3 +324,47 @@ test "every field the keyboard is moved to is where it is looked for" {
         assert (panel, holds(s, [at])) == (panel, [true])
     }
 }
+
+/// The sheet with the models over a page, as each state of a sign-in leaves it.
+fn sheets(dark: bool, tail: str) -> Vec<(str, muster.app.State)> {
+    let out: Vec<(str, muster.app.State)> = []
+    let shut: muster.wire.Login = muster.wire.Login { agent: "antigravity", name: "Antigravity$tail", state: "out" }
+    let claude: muster.wire.Login = muster.wire.Login { agent: "claude", name: "Claude Code$tail", state: "out" }
+    for (name, may, l) in [
+        ("unknown", true, muster.wire.Login { state: "", ..shut.clone() }), ("out", true, shut.clone()), ("ask", false, shut.clone()), ("starting", true, muster.wire.Login { stage: "starting", who: "Ana", attempt: 5, ..shut.clone() }),
+        ("code", true, muster.wire.Login { stage: "waiting", who: "Ana", attempt: 5, link: "https://accounts.google.com/o", asks: true, ..shut.clone() }), ("watching", false, muster.wire.Login { stage: "waiting", who: "Ana$tail", ..shut.clone() }),
+        ("failed", true, muster.wire.Login { stage: "failed", who: "Ana", attempt: 5, why: "Antigravity did not accept the sign-in. Start again, and use the new link.", ..shut.clone() }),
+    ] {
+        let s: muster.app.State = furnished(.New, dark, tail)
+        s.desk.agents = [muster.wire.Agent { id: "claude", name: "Claude Code$tail", signed_out: true }, muster.wire.Agent { id: "antigravity", name: "Antigravity$tail", signed_out: true }]
+        s.desk.models = [muster.wire.Model { id: "claude/opus", agent: "claude", name: "Opus$tail", about: "For most work$tail", efforts: ["low", "high"], effort: "high" }, muster.wire.Model { id: "antigravity/", agent: "antigravity", name: "Antigravity$tail" }]
+        s.run = muster.wire.Run { model: "claude/opus", effort: "high", access: "ask" }
+        s.to_agent = true
+        s.choosing = .Model
+        s.doors = muster.app.DoorState { watching: true, known: .Some(muster.wire.Logins { may, keeper: "Ana Ortiz$tail", logins: [claude.clone(), l.clone()] }) }
+        out.push((name.clone(), s.clone()))
+        // The page under it, whose button says it too.
+        s.choosing = .Nothing
+        if name == "out" { out.push(("closed", s)) }
+    }
+    out
+}
+
+test "a sign-in where a model is chosen can be read, and its words stay where they belong" {
+    for dark in [false, true] {
+        for tail in ["", LONG] {
+            for (name, s) in sheets(dark, tail) {
+                for (across, tall) in [(1240.0f32, 820.0f32), (880.0f32, 560.0f32)] {
+                    let w: ui.Scene<muster.app.Msg> = ui.Scene.open<muster.app.Msg>(2048, across, tall)
+                    let shell: ui.FakeShell = ui.FakeShell {}
+                    for _ in 0..2 { let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw) }
+                    let found: Vec<ui.LayoutFinding> = []
+                    ui.lint_contrast(w, ui.ContrastConfig { theme: if dark { .Dark } else { .Light } }, mut found)
+                    let said: Vec<str> = ["${f.detail} ${f.measured}" for f in found]
+                    assert ("$name $dark", std.text.join(said, "\n")) == ("$name $dark", "")
+                    assert ("$name $across", std.text.join(spilled(w), "\n")) == ("$name $across", "")
+                }
+            }
+        }
+    }
+}

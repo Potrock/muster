@@ -275,6 +275,70 @@ pub fn ask_models(agent: Agent, office: Office) -> Vec<Model> needs { std.sys.Cl
     i.found
 }
 
+/// How long what an agent said of its models is good for, and how soon to ask again when it said nothing.
+const FRESH_MS: i64 = 3_600_000
+const AGAIN_MS: i64 = 120_000
+
+/// What is known of one agent while the list of models is kept.
+priv struct Shelf {
+    agent: Agent,
+    due: i64 = 0,
+    /// It said nothing when it was last asked, and since when the reason is being looked for. 0 when it is not.
+    silent: bool = false,
+    puzzled: i64 = 0,
+    /// What the apps were told about its login.
+    out: bool = false,
+}
+
+/// Keeps the list of models up to date, and with it which agents nobody is signed in to, until the scope ends.
+pub fn keep_models(data: str, office: Office, hall: std.sync.Mutex<Vec<Door>>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let shelves: Vec<Shelf> = [Shelf { agent: a.clone() } for a in office.agents]
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        for i in 0..shelves.len() {
+            mind_login(mut shelves[i], data, hall)
+            let fresh: bool = newly_in(hall, shelves[i].agent.id)
+            if !fresh && now_ms() < shelves[i].due { continue }
+            // If it says nothing now, that has another reason than before.
+            if fresh { shelves[i].silent = false }
+            let began: i64 = now_ms()
+            let models: Vec<Model> = ask_models(shelves[i].agent, office)
+            if std.tasks.scope_cancelled() { break }
+            shelves[i].due = now_ms() + (if models.len() > 0 { FRESH_MS } else { AGAIN_MS })
+            // A login can end, or begin at the server, without anyone looking.
+            if models.len() > 0 || !shelves[i].silent { let _ = is_out(hall, shelves[i].agent.id, began) }
+            // Once is enough to say that it is silent.
+            if models.len() == 0 { if !shelves[i].silent { shelves[i].puzzled = began }; shelves[i].silent = true; continue }
+            shelves[i].silent = false
+            shelves[i].puzzled = 0
+            try {
+                provide { sql.sqlite.Open("$data/muster.db", .{}) } {
+                    settle_disk()?
+                    if stock(shelves[i].agent.id, models)? { log_event("info", "models", [("agent", shelves[i].agent.id.clone()), ("count", "${models.len()}")]) }
+                }
+            } catch { _ => shelves[i].due = now_ms() + 1_000 }
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+/// Tells the apps and the log when nobody is signed in to an agent. Only for one that is signed in, or that
+/// does not say, is it news that it named no models.
+priv fn mind_login(mut shelf: Shelf, data: str, hall: std.sync.Mutex<Vec<Door>>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let id: str = shelf.agent.id.clone()
+    let out: bool = is_out(hall, id, 0) ?? false
+    if out != shelf.out {
+        let told: bool = try { provide { sql.sqlite.Open("$data/muster.db", .{}) } { settle_disk()?; note_out(id, out)? }; true } catch { _ => false }
+        if !told { return }
+        shelf.out = out
+        if out { log_event("warn", "an agent is not signed in", [("agent", id.clone())]) }
+    }
+    if shelf.puzzled == 0 { return }
+    let .Some(why) = is_out(hall, id, shelf.puzzled) else { return }
+    shelf.puzzled = 0
+    if !why { log_event("warn", "an agent did not say which models it has", [("agent", id)]) }
+}
+
 // ---- remembering ----
 
 const MODEL_COLUMNS: str = "agent, id, name, about, efforts, effort, fast, older FROM models"

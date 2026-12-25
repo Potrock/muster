@@ -381,6 +381,11 @@ CREATE TABLE settings (
 );
 """
 
+/// Whether the last look at an agent's login found nobody signed in.
+const SCHEMA_11: str = """
+ALTER TABLE crew ADD COLUMN signed_out INTEGER NOT NULL DEFAULT 0;
+"""
+
 @derive(sql.Row, Eq, Show)
 pub struct Id { pub id: i64 }
 
@@ -568,6 +573,7 @@ pub fn migrate(last: i64 = 1_000) needs { sql.Db } fails { sql.Error } {
         sql.Migration { version: 8, name: "trails", up: SCHEMA_8 },
         sql.Migration { version: 9, name: "invites", up: SCHEMA_9 },
         sql.Migration { version: 10, name: "settings", up: SCHEMA_10 },
+        sql.Migration { version: 11, name: "signed-out", up: SCHEMA_11 },
     ]
     let _ = sql.migrate(all.filter({ m => m.version <= last }))?
     sql.exec_script(GUARDS)?

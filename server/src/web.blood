@@ -258,6 +258,7 @@ priv fn desk_wire(me: Member, open: i64, terms: Terms) -> muster.wire.Desk needs
     }
     let first: bool = match keeper()? { .Some(k) => k.id == me.id, .None => false }
     let shells: bool = terms.terminals.covers(me.id)?
+    let out: Vec<str> = agents_out()?
     muster.wire.Desk {
         beat: now_beat,
         now_ms: now_ms(),
@@ -267,7 +268,7 @@ priv fn desk_wire(me: Member, open: i64, terms: Terms) -> muster.wire.Desk needs
         inbox,
         schedules,
         thread,
-        agents: [muster.wire.Agent { id: a.id.clone(), name: a.name.clone() } for a in terms.agents],
+        agents: [muster.wire.Agent { id: a.id.clone(), name: a.name.clone(), signed_out: out.contains(a.id) } for a in terms.agents],
         channels: [muster.wire.Channel { id: h.id, path: h.path.clone(), project: h.project_id, topics: h.topics, unread: h.unread, follows: h.follows } for h in channels(me.id)?],
         board: board_items(me)?,
         models: [model_wire(m) for m in models_of(terms.agents)?],

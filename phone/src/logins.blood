@@ -1,8 +1,13 @@
 /// Signing the server's agents in and out, as the phone draws it. What it means is up to the app.
 namespace muster.phone
 
-/// Where the box for a sign-in's code is: on the agent's card, or in the thread that stopped for it.
+/// Whether the sheet with the models is what lies over the page.
+pub fn over_models(s: muster.app.State) -> bool { s.choosing == .Model && s.set.panel == .None }
+
+/// Where the box for a sign-in's code is: on the agent's card, in the thread that stopped for it, or in the
+/// sheet with the models.
 fn code_box(p: Phone, page: ui.Id) -> ui.Id {
+    if over_models(p.s) { return ui.key("phone").child("sheet").child("card").child("rest").child("in").child("in${p.s.asking()}").child("steps").child("code") }
     if p.s.page == .Thread && p.s.stuck() is .Some(k) { return page.child("log${p.s.open}").child("column").child("e${k.entry}").child("steps").child("code") }
     page.child("list").child("column").child("d${p.s.asking()}").child("steps").child("code")
 }
@@ -90,4 +95,63 @@ fn way_in(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, thread: i64, agent:
     if within { button(mut v, p, "again", "Try again", .Primary, w, .Mark(thread, "retry")) }
     if s.may_sign_in() && muster.app.has_login(d) { button(mut v, p, "enter", if within { "Sign in again" } else { "Sign in to ${d.name}" }, if within { .Quiet } else { .Primary }, w, .Door(.Begin(d.agent.clone()))) }
     if !within { button(mut v, p, "again", "Try again", .Plain, w, .Mark(thread, "retry")) }
+}
+
+/// How wide the button is that shares a line with what it is for.
+const ENTER_W: f32 = 74.0
+
+/// Whether there is no more to say about `a` than fits on one line with the button.
+priv fn is_short(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, a: muster.wire.Agent, w: f32) -> bool {
+    if !ph.s.may_sign_in() || (ph.s.login(a.id) is .Some(d) && (muster.app.is_moving(d) || muster.app.login_trouble(d).len() > 0)) { return false }
+    v.measure_text("${a.name} is not signed in", ui.Font.sized(p.z(15.5), muster.app.REGULAR)) + 17.0 + 20.0 + p.z(ENTER_W) <= w - 28.0
+}
+
+/// About how much room [[shut_card]] takes, with the air after it.
+fn shut_height(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, a: muster.wire.Agent, w: f32) -> f32 {
+    if is_short(mut v, p, ph, a, w) { p.z(48.0) + 34.0 } else if ph.s.may_sign_in() { p.z(74.0) + 42.0 } else { p.z(44.0) + 42.0 }
+}
+
+/// What stands over the models for an agent nobody is signed in to: that, and the way in.
+fn shut_card(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, a: muster.wire.Agent, w: f32) {
+    let s: muster.app.State = ph.s
+    let l: muster.app.Look = p.l
+    let inner: f32 = w - 28.0
+    let d: Option<muster.wire.Login> = s.login(a.id)
+    let what: str = "${a.name} is not signed in"
+    let beside: bool = is_short(mut v, p, ph, a, w)
+    v.col("out${a.id}", ui.Box { w: muster.app.pt(w), gap: 10.0, style: v.style(ui.Style { bg: .Some(l.amber_wash), border: .Some(l.amber.with_alpha(0.28)), border_w: 1.0, radius: 18.0, corners: .Squircle, pad: ui.Insets.xy(14.0, 12.0) }) }) { mut v =>
+        if beside {
+            v.row("top", ui.Box { w: muster.app.pt(inner), align: .Center, gap: 9.0 }) { mut v =>
+                muster.app.icon(mut v, "g", .Warn, 17.0, l.amber)
+                muster.app.words(mut v, "t", what, p.z(15.5), muster.app.REGULAR, l.text)
+                v.space()
+                button(mut v, p, "in", "Sign in", .Primary, p.z(ENTER_W), .Door(.Begin(a.id.clone())))
+            }
+            return
+        }
+        v.row("top", ui.Box { w: muster.app.pt(inner), gap: 9.0 }) { mut v =>
+            sign(mut v, p, .Warn, 15.5, l.amber)
+            say(mut v, p, "t", what, 15.5, l.text, inner - 26.0)
+        }
+        if d is .Some(x) {
+            if muster.app.is_moving(x) { login_steps(mut v, p, ph, x, inner); return }
+            let why: str = muster.app.login_trouble(x)
+            if why.len() > 0 { say(mut v, p, "why", why, 14.5, l.red, inner) }
+        }
+        if s.may_sign_in() { button(mut v, p, "in", "Sign in", .Primary, inner, .Door(.Begin(a.id.clone()))) }
+        else if s.doors.known is .Some(_) { say(mut v, p, "ask", s.ask_keeper(), 14.5, l.soft, inner) }
+    }
+}
+
+/// A sign-in under way, in place of the models. With the keyboard up there is no room for both.
+fn entering_sheet(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, list: [muster.wire.Login]) {
+    let w: f32 = p.dock_w() - 16.0
+    sheet(mut v, p, if list.len() == 1 { "Sign in to ${list[0].name}" } else { "Sign in" }, "The models come back when this is done", .Choosing(.Nothing)) { mut v =>
+        for d in list {
+            v.col("in${d.agent}", ui.Box { w: muster.app.pt(w), gap: 10.0, pad: ui.Insets { left: 14.0, right: 14.0, top: 2.0, bottom: 8.0 } }) { mut v =>
+                if list.len() > 1 { muster.app.line(mut v, "name", d.name, p.z(15.5), muster.app.SEMIBOLD, p.l.text, w - 28.0) }
+                login_steps(mut v, p, ph, d, w - 28.0)
+            }
+        }
+    }
 }

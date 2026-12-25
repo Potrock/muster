@@ -70,7 +70,8 @@ fn State.set_run(mut s: State, thread: i64, run: muster.wire.Run) {
 }
 
 /// The models that match what is being looked for, by agent, the one in use when the sheet opened first.
-/// Older ones only when asked for, or in use.
+/// Older ones only when asked for, or in use. An agent nobody is signed in to has none to show until it named
+/// some, unless it is in use.
 pub fn State.shelves(s: State) -> Vec<(str, Vec<muster.wire.Model>)> {
     let wanted: str = std.text.ascii_lower_str(s.model_find.trim())
     let out: Vec<(str, Vec<muster.wire.Model>)> = []
@@ -81,7 +82,7 @@ pub fn State.shelves(s: State) -> Vec<(str, Vec<muster.wire.Model>)> {
         let list: Vec<muster.wire.Model> = []
         let whole: bool = std.text.ascii_lower_str(a.name).contains(wanted)
         for m in s.desk.models {
-            if m.agent != a.id { continue }
+            if m.agent != a.id || (m.id == "${a.id}/" && m.id != now && s.is_out(a.id)) { continue }
             let hit: bool = whole || std.text.ascii_lower_str(m.name).contains(wanted) || std.text.ascii_lower_str(m.id).contains(wanted)
             if hit && (!m.older || s.older_models || m.id == now || wanted.len() > 0) { list.push(m.clone()) }
         }
@@ -97,14 +98,16 @@ fn run_tools(mut v: ui.View<Msg>, l: Look, s: State, tight: bool) {
     if s.desk.models.len() == 0 { return }
     let run: muster.wire.Run = s.run_here()
     let agent: str = if s.card(s.run_thread()) is .Some(c) { c.agent.clone() } else { "" }
+    let out: bool = s.run_is_out(run, agent)
     v.row("model", ui.Box { w: .Hug, h: pt(28.0), align: .Center, gap: 5.0, style: v.style(chooser(l, s.choosing == .Model)) }) { mut v =>
         v.on_click(.Choosing(.Model))
-        if run.fast { icon(mut v, "fast", .Bolt, 12.0, l.accent) }
-        let _ = facts(mut v, [Fact { key: "t", text: s.model_name(run, agent), face: MEDIUM, color: l.text }], 0.0, if tight { 104.0 } else { 200.0 })
-        if run.effort.len() > 0 { words(mut v, "e", muster.wire.effort_name(run.effort), LABEL, REGULAR, l.soft) }
+        if out { icon(mut v, "out", .Warn, 13.0, l.amber) } else if run.fast { icon(mut v, "fast", .Bolt, 12.0, l.accent) }
+        let _ = facts(mut v, [Fact { key: "t", text: s.model_name(run, agent), face: MEDIUM, color: l.text }], 0.0, if tight && out { 84.0 } else if tight || out { 104.0 } else { 200.0 })
+        if out { if !tight { words(mut v, "e", "Not signed in", LABEL, MEDIUM, l.amber) } }
+        else if run.effort.len() > 0 { words(mut v, "e", muster.wire.effort_name(run.effort), LABEL, REGULAR, l.soft) }
         icon(mut v, "g", .Down, 11.0, l.faint)
     }
-    v.describe(0, "Model and reasoning")
+    v.describe(0, if out { "Model and reasoning. Its agent is not signed in on the server." } else { "Model and reasoning" })
     let access: str = s.access_of(run)
     if access.len() > 0 {
         v.row("access", ui.Box { w: .Hug, h: pt(28.0), align: .Center, gap: 5.0, style: v.style(chooser(l, s.choosing == .Access)) }) { mut v =>
@@ -156,11 +159,17 @@ fn model_sheet(mut v: ui.View<Msg>, l: Look, s: State, tall: f32) {
             v.scroll("models", ui.Box { w: pt(list_w), h: .Fill }) { mut v =>
                 v.col("in", ui.Box { w: pt(list_w), gap: 12.0, pad: ui.Insets.all(10.0) }) { mut v =>
                     let shelves: Vec<(str, Vec<muster.wire.Model>)> = s.shelves()
-                    if shelves.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v => words(mut v, "t", "No model by that name.", ROW, REGULAR, l.faint) } }
+                    let shut: Vec<muster.wire.Agent> = s.shut()
+                    for a in shut { shut_card(mut v, l, s, a, list_w - 20.0) }
+                    if shelves.len() == 0 && shut.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v => words(mut v, "t", "No model by that name.", ROW, REGULAR, l.faint) } }
                     for (agent, models) in shelves {
                         v.col("g$agent", ui.Box { gap: 1.0 }) { mut v =>
-                            v.row("head", ui.Box { h: pt(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => words(mut v, "t", agent, LABEL, REGULAR, l.faint) }
-                            for m in models { model_row(mut v, l, m, m.id == run.model, list_w - 20.0) }
+                            let out: bool = s.is_out(models[0].agent)
+                            v.row("head", ui.Box { h: pt(24.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                                words(mut v, "t", elide(mut v, agent, ui.Font.sized(LABEL, REGULAR), list_w - 40.0 - (if out { 96.0 } else { 0.0 })), LABEL, REGULAR, l.faint)
+                                if out { words(mut v, "out", "Not signed in", LABEL, MEDIUM, l.amber) }
+                            }
+                            for m in models { model_row(mut v, l, m, m.id == run.model, out, list_w - 20.0) }
                         }
                     }
                     if s.model_find.trim().len() == 0 && s.desk.models.any({ m => m.older }) {
@@ -183,11 +192,12 @@ fn row_style(l: Look, on: bool) -> ui.Style {
     ui.Style { radius: 10.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 0.0), bg: if on { .Some(l.tint(0.07)) } else { .None }, hover_bg: .Some(l.tint(if on { 0.07 } else { 0.05 })) }
 }
 
-fn model_row(mut v: ui.View<Msg>, l: Look, m: muster.wire.Model, on: bool, w: f32) {
+/// `out` when nobody is signed in to its agent. It can still be chosen, for when somebody is.
+fn model_row(mut v: ui.View<Msg>, l: Look, m: muster.wire.Model, on: bool, out: bool, w: f32) {
     v.row("m${m.id}", ui.Box { h: pt(if m.about.len() > 0 { 46.0 } else { 34.0 }), align: .Center, gap: 8.0, style: v.style(row_style(l, on)) }) { mut v =>
         v.on_click(.ChooseModel(m.id.clone()))
         v.col("what", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
-            line(mut v, "t", m.name, ROW, MEDIUM, l.text, w - 60.0)
+            line(mut v, "t", m.name, ROW, MEDIUM, if out { l.faint } else { l.text }, w - 60.0)
             if m.about.len() > 0 { line(mut v, "a", m.about, LABEL, REGULAR, l.faint, w - 60.0) }
         }
         v.space()

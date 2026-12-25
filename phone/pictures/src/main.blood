@@ -29,15 +29,16 @@ fn scene(name: str, shape: str, dark: bool) -> muster.phone.Phone {
         n if n == "typing" || n == "thread-menu" || n == "snooze" || n == "large" => "thread",
         n if n == "threads" || n == "you" || n == "schedule-form" || n == "inbox-typing" || n == "inbox-large" => "inbox",
         n if n == "joining" => "sign-in",
+        n if n == "models-typing" => "models-way-in",
         n if n.starts_with("set-") || n.starts_with("project") || n.starts_with("panel-") => "inbox",
         n if n == "pages" => "working",
         n if n == "post-menu" || n == "topic-task" => "topic",
         _ => name.clone(),
     }
-    let typing: bool = name == "typing" || name == "inbox-typing"
+    let typing: bool = name == "typing" || name == "inbox-typing" || name == "models-typing"
     let p: muster.phone.Phone = muster.phone.Phone { s: muster.pictures.scene(base, dark), live: false, room: room(shape, typing) }
     if name == "topic" || name == "topic-task" { p.s.post_menu = 0 }
-    if typing { p.s.draft = muster.app.Draft.new("Open the pull request, but leave the refund email to me. I want to check the wording with support first."); p.s.draft.focused = true }
+    if name == "models-typing" { p.s.doors.code = "4/0AX4XfWh" } else if typing { p.s.draft = muster.app.Draft.new("Open the pull request, but leave the refund email to me. I want to check the wording with support first."); p.s.draft.focused = true }
     if name == "large" || name == "inbox-large" { p.scale = 1.6 }
     if name == "thread-menu" { p.s.post_menu = -1 }
     if name == "snooze" { p.s.snoozing = 1 }
@@ -125,7 +126,7 @@ pub fn main() -> u8 {
         let only: str = std.sys.Env.arg(1) ?? ""
         let shape: str = std.sys.Env.arg(2) ?? ""
         let shapes: Vec<str> = if shape == "duo" { [x.clone() for x in SHAPES] } else { [shape] }
-        let names: Vec<str> = ["inbox", "inbox-board", "approval", "clear", "threads", "thread", "unfolded", "working", "asking", "wondering", "told", "running", "finished", "stopped", "steps", "output", "change", "asks", "typing", "inbox-typing", "large", "inbox-large", "thread-menu", "snooze", "new", "models", "permission", "changing", "search", "schedules", "schedule-form", "you", "sign-in", "joining", "pages", "board", "channel", "topic", "post-menu", "tasks", "agents", "signing-in", "signed-out", "way-in", "back-in", "ask", "changes", "diff", "files", "file", "no-changes", "answer", "answer-marks", "answer-links", "answer-wide", "answer-half", "answer-draft", "answer-picture", "attach", "attach-new", "attach-sending", "inbox-answer"]
+        let names: Vec<str> = ["inbox", "inbox-board", "approval", "clear", "threads", "thread", "unfolded", "working", "asking", "wondering", "told", "new-out", "models-out", "models-way-in", "models-typing", "models-ask", "running", "finished", "stopped", "steps", "output", "change", "asks", "typing", "inbox-typing", "large", "inbox-large", "thread-menu", "snooze", "new", "models", "permission", "changing", "search", "schedules", "schedule-form", "you", "sign-in", "joining", "pages", "board", "channel", "topic", "post-menu", "tasks", "agents", "signing-in", "signed-out", "way-in", "back-in", "ask", "changes", "diff", "files", "file", "no-changes", "answer", "answer-marks", "answer-links", "answer-wide", "answer-half", "answer-draft", "answer-picture", "attach", "attach-new", "attach-sending", "inbox-answer"]
         for x in SETTINGS { names.push(x.clone()) }
         for name in names {
             if only.len() > 0 && only != "all" && only != name { continue }
