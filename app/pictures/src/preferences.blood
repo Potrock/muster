@@ -1,0 +1,56 @@
+/// The settings, a project's page and what floats over them, for the Mac's pictures.
+namespace muster.pictures
+
+const SETTINGS: [str; 20] = [
+    "set-general", "set-look", "set-alerts", "set-projects", "set-devices", "set-people", "set-server", "set-archive", "set-keys", "set-old", "set-guest",
+    "project", "project-typed", "project-guest", "folder", "key", "doubt", "rename", "more", "by-project",
+]
+
+/// Fills in what the settings show, and turns to the one called `name`.
+fn set_scene(mut s: muster.app.State, name: str) {
+    let guest: bool = name.contains("guest")
+    s.desk.keeper = !guest
+    s.desk.server = "Studio Mac"
+    let shops: Vec<muster.wire.Project> = [
+        muster.wire.Project { id: 1, slug: "storefront", name: "Storefront", color: 1, mark: "🛒", code: true, folder: "/Users/mira/code/storefront", base: "main", fresh: true, setup: "npm install", run: muster.wire.Run { model: "claude/opus", effort: "high" },
+            actions: [muster.wire.Action { name: "Dev server", command: "npm run dev" }, muster.wire.Action { name: "Tests", command: "npm test" }] },
+        muster.wire.Project { id: 2, slug: "billing", name: "Billing", color: 3, code: true, folder: "/Users/mira/code/billing" },
+        muster.wire.Project { id: 3, slug: "data-pipeline", name: "Data pipeline", color: 7, mark: "DP" },
+        muster.wire.Project { id: 4, slug: "old-shop", name: "The old shop", archived: true },
+    ]
+    if guest { for p in mut shops { p.folder = ""; p.setup = ""; p.actions = [] } }
+    s.desk.projects = shops
+    for i in 6..8 { s.desk.cards[i].archived = name == "set-archive" }
+    s.set.known = .Some(muster.wire.Setup {
+        may: !guest, keeper: if guest { "Tomás Rey" } else { "Mira Okafor" }, server: muster.wire.ServerLook { name: "Studio Mac", access: "edits" }, limit: "full", terminals: "first", push: true, open: true,
+        people: [muster.wire.Teammate { id: 1, handle: "mira", name: "Mira Okafor", keeper: !guest }, muster.wire.Teammate { id: 2, handle: "tomas", name: "Tomás Rey", keeper: guest }],
+        devices: [muster.wire.SignedIn { id: 1, name: "Mac", since_ms: NOW - 9000 * MIN, here: true }, muster.wire.SignedIn { id: 2, name: "iPhone", since_ms: NOW - 3000 * MIN, push: true }, muster.wire.SignedIn { id: 3 }],
+    })
+    s.set.server_name = "Studio Mac"
+    let section: Option<muster.app.Section> = match name {
+        "set-general" => .Some(.General), "set-look" => .Some(.Look), "set-alerts" => .Some(.Alerts), "set-projects" | "folder" => .Some(.Projects), "set-devices" | "doubt" => .Some(.Devices),
+        "set-people" | "set-old" | "key" => .Some(.People), "set-server" | "set-guest" => .Some(.Server), "set-archive" => .Some(.Archive), "set-keys" => .Some(.Keys), _ => .None,
+    }
+    if section is .Some(at) { s.page = .Settings; s.set.section = at }
+    if name == "set-old" { s.set.known = .None; s.set.old = true }
+    if name.starts_with("project") {
+        s.page = .Project
+        s.set.project = 1
+        let p: muster.wire.Project = s.desk.projects[0].clone()
+        s.set.look = muster.wire.ProjectLook { name: p.name.clone(), color: p.color, mark: p.mark.clone(), run: p.run.clone() }
+        s.set.code = muster.wire.ProjectCode { folder: p.folder.clone(), base: p.base.clone(), fresh: p.fresh, setup: p.setup.clone(), actions: p.actions.clone() }
+        s.set.was_look = s.set.look.clone()
+        s.set.was_code = s.set.code.clone()
+        s.set.places = .Some(muster.wire.Places { path: p.folder.clone(), repo: true, branches: ["main", "release-4.2", "checkout-rewrite"] })
+        if name == "project-typed" { s.set.look.name = "Storefront and checkout" }
+    }
+    if name == "folder" {
+        s.set.panel = .Folder
+        s.set.path = "/Users/mira/code/storefront"
+        s.set.places = .Some(muster.wire.Places { path: "/Users/mira/code/storefront", up: "/Users/mira/code", repo: true, branches: ["main"], items: [muster.wire.Spot { name: "api" }, muster.wire.Spot { name: "docs" }, muster.wire.Spot { name: "themes", repo: true }, muster.wire.Spot { name: "web" }] })
+    }
+    if name == "key" { s.set.panel = .Key; s.set.key_for = "Ana Ortiz"; s.set.key = "mk_example_example_example_example_example_example" }
+    if name == "doubt" { s.set.panel = .Doubt; s.set.doubt = .Some(.DropDevice { id: 0 }) }
+    if name == "rename" || name == "more" { s.set.renaming = 1; s.set.title = "Customers charged twice after a retry"; s.set.panel = if name == "more" { .More } else { .Rename }; for i in 0..s.desk.cards.len() { if s.desk.cards[i].id == 1 { s.desk.cards[i].project = 1 } } }
+    if name == "by-project" { s.desk.prefs.by_project = true }
+}

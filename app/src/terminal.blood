@@ -52,6 +52,8 @@ pub enum PlaceMsg {
     Wake,
     Focus,
     New,
+    /// Runs one of the project's commands in a new terminal.
+    Do(str),
     Take(i64),
     /// Asks whether to really end one, or takes the question back when it is 0.
     Doubt(i64),
@@ -98,6 +100,8 @@ pub struct Place {
     /// Output that came over this line, and how much of it the server knows about.
     pub got: u64 = 0,
     said: u64 = 0,
+    /// The command to type into the terminal that was just asked for.
+    begin: str = "",
     unsent: Vec<u8> = [],
     unsent_ns: u64 = 0,
     stirred: bool = false,
@@ -285,6 +289,15 @@ fn State.about_place(mut s: State, move what: PlaceMsg, mut cmds: ui.Cmds<Msg>) 
         },
         .Focus => if s.page == .Terminal { cmds.focus(pane_id()) },
         .New => { s.place.leave(.New); s.place.go(); cmds.after(std.time.millis(20), .Place(.Focus)) },
+        .Do(command) => {
+            // The menu it is on closes with the change of page.
+            if s.page == .Terminal { let _ = s.close_panel() } else { s.enter_place(.Terminal) }
+            if s.page != .Terminal { return }
+            s.place.leave(.New)
+            s.place.begin = command
+            s.place.go()
+            cmds.after(std.time.millis(20), .Place(.Focus))
+        },
         .Take(id) => { if id != s.place.shown || !s.place.live { s.place.leave(.One(id)); s.place.go() }; cmds.after(std.time.millis(20), .Place(.Focus)) },
         .Doubt(id) => { s.place.doubt = id; if id == 0 { cmds.after(std.time.millis(20), .Place(.Focus)) } },
         .End(id) => { s.place.doubt = 0; s.place.say(.End { id }); cmds.after(std.time.millis(20), .Place(.Focus)) },
@@ -334,6 +347,7 @@ priv fn Place.leave(mut p: Place, want: Want) {
     p.asked = false
     p.why = ""
     p.doubt = 0
+    p.begin = ""
 }
 
 priv fn Place.cell_at(p: Place, x: f32, y: f32) -> (u64, u64) {
@@ -419,6 +433,8 @@ priv fn State.hear_down(mut s: State, move down: muster.wire.Down, mut cmds: ui.
         .Terminals(t) => { s.place.list = t.terminals.clone(); s.place.listed = true; if s.page == .Terminal { s.place.go() } },
         .Screen { id, shape, bytes } => {
             s.place.show(id, shape, bytes, now)
+            let command: str = std.mem.take(mut s.place.begin)
+            if command.len() > 0 { s.place.send(std.bytes.of_str("$command\r"), now) }
             if s.place.unsent.len() > 0 {
                 let kept: Vec<u8> = std.mem.take(mut s.place.unsent)
                 if now < s.place.unsent_ns + UNSENT_NS { s.place.send(kept, now) }
@@ -449,6 +465,7 @@ priv fn State.hear_down(mut s: State, move down: muster.wire.Down, mut cmds: ui.
             s.place.asked = false
             if s.place.live { s.notice = why; return }
             s.place.want = .None
+            s.place.begin = ""
             s.place.why = why
             s.place.refused = true
         },
@@ -579,6 +596,16 @@ priv fn tabs(mut v: ui.View<Msg>, l: Look, s: State, w: f32) {
             v.describe(if on { ui.SELECTED } else { 0 }, "")
         }
         icon_button(mut v, l, "new", "New terminal", .Plus, false, .Place(.New))
+        v.space()
+        let acts: Vec<muster.wire.Action> = if s.card(s.open) is .Some(c) && s.project_of(c.project) is .Some(p) { p.actions.clone() } else { [] }
+        let left: f32 = w - 80.0 - s.place.list.len().to_f32() * (most + 52.0)
+        for i in 0..acts.len() {
+            let size: f32 = wide(mut v, acts[i].name, LABEL, REGULAR) + 44.0
+            if size > left { break }
+            left -= size
+            pill(mut v, l, "do$i", acts[i].name, .Terminal, false, .Place(.Do(acts[i].command.clone())))
+            v.describe(0, "Run ${acts[i].name}")
+        }
     }
     v.rect("under", ui.Box { h: pt(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
 }

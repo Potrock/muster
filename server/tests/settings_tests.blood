@@ -1,0 +1,489 @@
+/// What people set from the app, who may set it, and what follows from it.
+namespace muster.tests
+
+fn study() -> muster.wire.Settings.Http.Client { muster.wire.Settings.Http.Client { base: "http://local" } }
+
+fn shop() -> muster.Terms { muster.Terms { agents: [known("claude"), known("codex")], access: .Ask, limit: .Edits, terminals: .First } }
+
+fn premises(root: str) -> muster.Premises {
+    muster.Premises { terms: shop(), lookout: muster.Lookout { work: "$root/work", rooms: "", env: ["PATH=/usr/bin:/bin", "HOME=$root"] }, home: root.clone() }
+}
+
+/// What a call was answered with: 200 and nothing, or the status and the sentence.
+fn answer<T>(did: Result<T, http.ClientError>) -> (u16, str) { match did { .Ok(_) => (200, ""), .Err(e) => refusal(e) } }
+
+fn only_ana(a: (u16, str)) -> bool { a.0 == 403 && a.1.starts_with("Only Ana Ortiz") }
+
+/// Lets the work in a thread be over.
+fn rest(thread: i64, status: str = "resting") needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE turns SET state = 'done' WHERE thread_id = $thread".exec()?
+    let _ = sql"UPDATE threads SET status = $status WHERE id = $thread".exec()?
+}
+
+fn age(thread: i64, days: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE threads SET updated_ms = updated_ms - ${days * 86_400_000} WHERE id = $thread".exec()?
+}
+
+fn archived(member: i64, thread: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    muster.roster(member, 0)?.any({ c => c.id == thread && c.archived })
+}
+
+fn try_archive(member: i64, thread: i64) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    try { muster.archive_thread(member, thread)?; "done" } catch { muster.Refused.Invalid { why } => why, muster.Refused.Missing => "missing", muster.Refused.SignedOut | muster.Refused.TooLate => "other", _ => ? }
+}
+
+fn try_open(c: Crew, project: i64) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    try { let _ = muster.open_thread(muster.Opening { project, owner: c.ana, title: "", prompt: "Go", agent: "claude" })?; "done" } catch { muster.Refused.Invalid { why } => why, muster.Refused.Missing => "missing", muster.Refused.SignedOut | muster.Refused.TooLate => "other", _ => ? }
+}
+
+test "a database from before the settings keeps everything, and what is new starts out empty" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        muster.migrate(9)?
+        let _ = sql"INSERT INTO members(handle, name, key_hash, created_ms, usual) VALUES('ana', 'Ana Ortiz', 'k', 1, '')".exec()?
+        let _ = sql"INSERT INTO sessions(id_hash, member_id, expires_ms) VALUES('s', 1, 99)".exec()?
+        let _ = sql"INSERT INTO projects(slug, name, folder) VALUES('web', 'Web', '/src/web')".exec()?
+        let _ = sql"INSERT INTO threads(project_id, owner_id, title, audience, agent, created_ms, updated_ms) VALUES(1, 1, 'Old', 'org', 'claude', 5, 6)".exec()?
+        muster.migrate()?
+        muster.migrate()?
+        let p: muster.Project = muster.project_by_id(1)?
+        assert p == muster.Project { id: 1, slug: "web", name: "Web", color: 0, mark: "", run: "", folder: "/src/web", base: "", fresh: false, setup: "", actions: "", archived: false }
+        assert sql"SELECT archived_ms + setup FROM threads".scalar<i64>()? == 0
+        assert sql"SELECT device FROM sessions".scalar<str>()? == "" && sql"SELECT since_ms FROM sessions".scalar<i64>()? == 0
+        assert muster.prefs_of(1)? == muster.wire.Prefs {}
+        assert muster.server_setting("name")? == ""
+    }
+}
+
+// ---- the archive ----
+
+test "a thread is put away when its work is over, and anything that happens there brings it back" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let t: i64 = opened(c, "harbour", false)?
+        for busy in ["queued", "running"] {
+            let _ = sql"UPDATE threads SET status = $busy WHERE id = $t".exec()?
+            assert try_archive(c.ana, t)?.contains("at work")
+        }
+        let _ = sql"UPDATE threads SET status = 'waiting' WHERE id = $t".exec()?
+        assert try_archive(c.ana, t)?.contains("waits for an answer")
+        assert !archived(c.ana, t)?
+
+        rest(t)?
+        report(t, "finish", "Done")?
+        assert muster.roster(c.ana, 0)?[0].needs_you()
+        assert try_archive(c.ana, t)? == "done"
+        assert archived(c.ana, t)? && archived(c.ben, t)?
+        assert !muster.roster(c.ana, 0)?[0].unread && !muster.roster(c.ana, 0)?[0].needs_you()
+        assert muster.live_threads(.Org, 10)?.len() == 0
+        // Somebody writes there, in the same moment even.
+        muster.say(c.ben, t, "One more thing", false)?
+        assert !archived(c.ana, t)? && muster.roster(c.ana, 0)?[0].needs_you()
+
+        assert try_archive(c.ana, t)? == "done"
+        muster.restore_thread(c.ben, t)?
+        assert !archived(c.ana, t)?
+        // Trying again after a failure is no event, but work all the same.
+        rest(t, "failed")?
+        assert try_archive(c.ana, t)? == "done"
+        muster.retry(c.ana, t)?
+        assert !archived(c.ana, t)?
+    }
+}
+
+test "putting somebody else's thread away does not make it one's own, and a private one is missing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let t: i64 = opened(c, "harbour", false)?
+        rest(t)?
+        // Ben has nothing to do with this thread, and clearing it up does not change that.
+        assert try_archive(c.ben, t)? == "done"
+        assert !muster.roster(c.ben, 0)?[0].follows
+        let secret: i64 = opened(c, "payroll", true)?
+        rest(secret)?
+        assert try_archive(c.ben, secret)? == "missing"
+        let none: Option<()> = try muster.restore_thread(c.ben, secret)
+        assert none is .None
+    }
+}
+
+test "a quiet thread goes to the archive by itself, after as many days as each member likes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let quiet: i64 = opened(c, "quiet", false)?
+        let pinned: i64 = opened(c, "pinned", false)?
+        let news: i64 = opened(c, "news", false)?
+        let busy: i64 = opened(c, "busy", false)?
+        for t in [quiet, pinned, news] { rest(t)? }
+        muster.set_pinned(c.ana, pinned, true)?
+        report(news, "finish", "Look at this")?
+        for t in [quiet, pinned, news, busy] { age(t, 15)? }
+        assert [archived(c.ana, t)? for t in [quiet, pinned, news, busy]] == [true, false, false, false]
+        // Nobody asked Ben to look at the one with news.
+        assert archived(c.ben, news)? && archived(c.ben, pinned)?
+        muster.mark_read(c.ana, news)?
+        assert archived(c.ana, news)?
+
+        muster.set_prefs(c.ana, muster.wire.Prefs { quiet_days: 0 })?
+        assert !archived(c.ana, quiet)? && archived(c.ben, quiet)?
+        muster.set_prefs(c.ana, muster.wire.Prefs { quiet_days: 20 })?
+        assert !archived(c.ana, quiet)?
+        muster.set_prefs(c.ana, muster.wire.Prefs { quiet_days: 15 })?
+        assert archived(c.ana, quiet)?
+        // Taking it out counts as recent, for everyone.
+        muster.restore_thread(c.ana, quiet)?
+        assert !archived(c.ana, quiet)? && !archived(c.ben, quiet)?
+    }
+}
+
+test "the archive takes no room from the threads people work with" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let live: i64 = opened(c, "live", false)?
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            for i in 0..230 { let _ = tx.exec(sql"INSERT INTO threads(project_id, owner_id, title, audience, agent, status, created_ms, updated_ms, archived_ms) VALUES(${c.project}, ${c.ana}, ${"Old $i"}, 'org', 'claude', 'resting', 1, 9999999999999, 1)")? }
+        })?
+        let list: Vec<muster.Card> = muster.roster(c.ana, 0)?
+        assert list[0].id == live && !list[0].archived
+        assert list.len() == 201 && list[1..].to_vec().all({ x => x.archived })
+    }
+}
+
+test "a thread gets another title from whoever can see it" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.Fs.Empty, sql.sqlite.Memory, muster.Front(shop()), muster.wire.Api.Http.App, http.Call.Loopback } {
+        let c: Crew = crew()?
+        let (ana, ben): (str, str) = (pass_for("ana")?, pass_for("ben")?)
+        let t: i64 = opened(c, "harbour", false)?
+        let secret: i64 = opened(c, "payroll", true)?
+        let was: i64 = api().beat(ana)?.beat
+        api().rename(t, ben, muster.wire.Words { body: "  Harbour\nlights " })?
+        assert api().desk(ana, 0)?.cards.any({ x => x.id == t && x.title == "Harbour lights" }) && api().beat(ana)?.beat > was
+        assert answer(try api().rename(secret, ben, muster.wire.Words { body: "x" })).0 == 404
+        assert answer(try api().rename(t, ben, muster.wire.Words { body: " " })) == (400, "The title is empty.")
+        assert answer(try api().rename(t, ben, muster.wire.Words { body: "x".repeat(141) })).0 == 400
+        // The same goes for the archive.
+        rest(t)?
+        rest(secret)?
+        api().mark(t, "archive", ben)?
+        assert api().desk(ana, 0)?.cards.any({ x => x.id == t && x.archived })
+        api().mark(t, "restore", ben)?
+        assert !api().desk(ana, 0)?.cards.any({ x => x.archived })
+        assert answer(try api().mark(secret, "archive", ben)).0 == 404
+    }
+}
+
+// ---- projects ----
+
+test "an archived project takes no new work, its schedules rest, and its threads are not listed" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let c: Crew = crew()?
+        let other: i64 = muster.add_project("app", "App")?
+        let t: i64 = opened(c, "harbour", false)?
+        let pick: muster.Pick = muster.Pick { agent: "claude" }
+        let s: i64 = muster.add_automation(c.ana, c.project, "Sweep", "Sweep up", 60, muster.now_ms() - 3 * 3_600_000, pick)?
+        muster.archive_project(c.project, true)?
+        assert muster.roster(c.ana, 0)?.len() == 0 && muster.live_threads(.Org, 10)?.len() == 0
+        assert try_open(c, c.project)?.contains("archived") && try_open(c, other)? == "done" && try_open(c, 99)? == "Choose a project."
+        let added: Option<i64> = try muster.add_automation(c.ana, c.project, "Again", "Go", 60, 1, pick)
+        let soon: Option<()> = try muster.run_automation_soon(s)
+        assert added is .None && soon is .None
+        assert muster.start_due_automations()? == 0
+        // It still opens by its number, for whoever has a link to it.
+        assert muster.thread_for(.Member { id: c.ben }, t)?.title == "harbour"
+        // A channel without a project of its own goes to one that is in use.
+        let channel: i64 = muster.open_channel("talk", 0)?
+        assert sql"SELECT project_id FROM channels WHERE id = $channel".scalar<i64>()? == other
+
+        muster.archive_project(c.project, false)?
+        // What was missed meanwhile is not made up for.
+        assert muster.start_due_automations()? == 0
+        assert muster.automations()?[0].next_ms > muster.now_ms()
+        assert muster.roster(c.ana, 0)?.len() == 2 && try_open(c, c.project)? == "done"
+        let gone: Option<()> = try muster.archive_project(99, true)
+        assert gone is .None
+    }
+}
+
+test "a project gets a slug of its own from its name" {
+    assert muster.slug_of("Web Shop 2") == "web-shop-2" && muster.slug_of("  Été — São ") == "t-s-o" && muster.slug_of("日本") == "project"
+    assert muster.slug_of("A name that goes on for far too long to be typed").len() <= 20
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = crew()?
+        for _ in 0..3 { let _ = muster.add_named_project("Web!", "")? }
+        assert [p.slug.clone() for p in muster.projects()? if p.name == "Web!"] == ["web-2", "web-3", "web-4"]
+    }
+}
+
+test "a mark is an emoji or two letters, and a branch is nothing but a branch" {
+    for good in ["", "W", "Wb", "é", "🚀", "👩‍👩‍👧‍👦", "🇨🇦", "👍🏽", "1️⃣"] { assert muster.valid_mark(good) }
+    for bad in ["Web", "a b", "a\n", "🚀🚀🚀", "\u{202e}a", "\u{200b}"] { assert !muster.valid_mark(bad) }
+    for good in ["main", "feature/x-1", "release_2.0", "日本"] { assert muster.valid_branch(good) }
+    for bad in ["", "-f", "--upload-pack=x", "a..b", "a b", "a:b", "x^", "a~1", "a/", "/a", "a.lock", "@{u}", "HEAD", "a\nb", ".x", "a//b"] { assert !muster.valid_branch(bad) }
+}
+
+test "how a project looks is for every member to change, and only within what there is" {
+    provide { std.sys.Host, sql.sqlite.Memory, muster.Front(shop()), muster.Study(premises("/")), muster.wire.Api.Http.App, muster.WithSettings, http.Call.Loopback } {
+        let c: Crew = crew()?
+        let _ = shelf()?
+        let ben: str = pass_for("ben")?
+        let look: muster.wire.ProjectLook = muster.wire.ProjectLook { name: " Shop ", color: 3, mark: "🛒", run: muster.wire.Run { model: "codex/sol", effort: "ultra", access: "edits" } }
+        study().set_look(c.project, ben, look)?
+        let p: muster.wire.Project = api().desk(ben, 0)?.projects[0]
+        assert p.name == "Shop" && p.color == 3 && p.mark == "🛒" && p.run == look.run && p.slug == "web" && !p.code
+        for bad in [
+            muster.wire.ProjectLook { name: " " },
+            muster.wire.ProjectLook { name: "x".repeat(61) },
+            muster.wire.ProjectLook { name: "a\nb" },
+            muster.wire.ProjectLook { name: "x", color: 9 },
+            muster.wire.ProjectLook { name: "x", color: -1 },
+            muster.wire.ProjectLook { name: "x", mark: "Web" },
+            muster.wire.ProjectLook { name: "x", run: muster.wire.Run { model: "codex/gone" } },
+            muster.wire.ProjectLook { name: "x", run: muster.wire.Run { access: "full" } },
+        ] { assert answer(try study().set_look(c.project, ben, bad)).0 == 400 }
+        assert answer(try study().set_look(99, ben, look)).0 == 404
+        assert answer(try study().set_look(c.project, "Bearer no", look)).0 == 401
+        // An effort without a model means nothing.
+        study().set_look(c.project, ben, muster.wire.ProjectLook { name: "Shop", run: muster.wire.Run { effort: "high" } })?
+        assert api().desk(ben, 0)?.projects[0].run == muster.wire.Run {}
+        study().mark_project(c.project, "archive", ben)?
+        assert api().desk(ben, 0)?.projects[0].archived
+        study().mark_project(c.project, "restore", ben)?
+        assert !api().desk(ben, 0)?.projects[0].archived
+        assert answer(try study().mark_project(c.project, "burn", ben)).0 == 404
+    }
+}
+
+test "where a project works is for the keeper alone, who gets told what is wrong with it" {
+    provide { std.sys.Host, sql.sqlite.Memory } { std.test.with_temp_dir("muster-settings") { root => provide { muster.Front(shop()), muster.Study(premises(root)), muster.wire.Api.Http.App, muster.WithSettings, http.Call.Loopback } {
+        let c: Crew = crew()?
+        let (ana, ben): (str, str) = (pass_for("ana")?, pass_for("ben")?)
+        std.sys.Fs.make_dir_all("$root/shop/src")?
+        std.sys.Fs.make_dir_all("$root/plain")?
+        let _ = git("$root/shop", "git init -q -b main . && git commit -q --allow-empty -m first && git branch next && git update-ref refs/remotes/origin/far main")?
+        let real: str = std.sys.Fs.resolve("$root/shop")?
+        let code: muster.wire.ProjectCode = muster.wire.ProjectCode { folder: "~/shop/src", base: "next", setup: "npm install\nnpm run build", actions: [muster.wire.Action { name: "Dev server", command: "npm run dev" }] }
+        assert only_ana(answer(try study().set_code(c.project, ben, code)))
+        study().set_code(c.project, ana, code)?
+        // The top of the repository is what counts.
+        let p: muster.wire.Project = api().desk(ana, 0)?.projects[0]
+        assert p.code && p.folder == real && p.base == "next" && p.setup == code.setup && p.actions == code.actions && !p.fresh
+        // Others hear that there is code, and nothing that says where or what runs.
+        let q: muster.wire.Project = api().desk(ben, 0)?.projects[0]
+        assert q.code && q.folder == "" && q.setup == "" && q.actions.len() == 0 && q.base == "next"
+
+        let many: Vec<muster.wire.Action> = [muster.wire.Action { name: "a$i", command: "x" } for i in 0..21]
+        for (bad, why) in [
+            (muster.wire.ProjectCode { folder: "$root/plain" }, "not a git repository"),
+            (muster.wire.ProjectCode { folder: "$root/gone" }, "no folder"),
+            (muster.wire.ProjectCode { folder: "shop" }, "whole path"),
+            (muster.wire.ProjectCode { folder: "$root/shop", base: "gone" }, "no branch called gone"),
+            (muster.wire.ProjectCode { folder: "$root/shop", base: "--help" }, "not the name of a branch"),
+            (muster.wire.ProjectCode { folder: "$root/shop", fresh: true }, "no origin"),
+            (muster.wire.ProjectCode { base: "main" }, "repository first"),
+            (muster.wire.ProjectCode { setup: "x".repeat(4_001) }, "longer than"),
+            (muster.wire.ProjectCode { actions: many }, "at most 20"),
+            (muster.wire.ProjectCode { actions: [muster.wire.Action { name: "x", command: " " }] }, "a name and a command"),
+        ] {
+            let (status, said): (u16, str) = answer(try study().set_code(c.project, ana, bad))
+            assert status == 400 && said.contains(why)
+        }
+        // Nothing of that has changed anything.
+        assert api().desk(ana, 0)?.projects[0] == p
+        // A branch that only the origin has is one as well.
+        study().set_code(c.project, ana, muster.wire.ProjectCode { folder: "$root/shop", base: "far" })?
+
+        assert only_ana(answer(try study().add_project(ben, muster.wire.AddProject { name: "Mine", folder: "$root/shop" })))
+        let theirs: i64 = study().add_project(ben, muster.wire.AddProject { name: "Mine" })?.id
+        assert muster.project_by_id(theirs)?.slug == "mine" && muster.project_by_id(theirs)?.folder == ""
+        assert muster.project_by_id(study().add_project(ana, muster.wire.AddProject { name: "Mine", folder: "$root/shop" })?.id)?.folder == real
+        assert answer(try study().add_project(ana, muster.wire.AddProject { name: "Mine", folder: "$root/plain" })).0 == 400
+    } }? }
+}
+
+test "the keeper can look for a folder, and sees neither hidden ones nor links" {
+    provide { std.sys.Host, sql.sqlite.Memory } { std.test.with_temp_dir("muster-settings") { root => provide { muster.Front(shop()), muster.Study(premises(root)), muster.wire.Api.Http.App, muster.WithSettings, http.Call.Loopback } {
+        let _ = crew()?
+        let (ana, ben): (str, str) = (pass_for("ana")?, pass_for("ben")?)
+        for d in ["b shop", "Apps", ".secret"] { std.sys.Fs.make_dir_all("$root/$d")? }
+        std.sys.write_text("$root/file", "x")?
+        let _ = git(root, "ln -s /etc link")?
+        let _ = git("$root/b shop", "git init -q -b main . && git commit -q --allow-empty -m first && git branch next && git branch muster/thread-1 && git update-ref refs/remotes/origin/far main && git update-ref refs/remotes/origin/main main")?
+        assert only_ana(answer(try study().places(ben, "")))
+        let real: str = std.sys.Fs.resolve(root)?
+        let home: muster.wire.Places = study().places(ana, "")?
+        assert home.path == real && !home.repo && home.note == "" && real.starts_with(home.up)
+        assert home.items == [muster.wire.Spot { name: "Apps" }, muster.wire.Spot { name: "b shop", repo: true }]
+        let shop: muster.wire.Places = study().places(ana, "$real/b shop")?
+        assert shop.repo && shop.up == real && shop.items.len() == 0
+        assert shop.branches[0] == "main" && shop.branches.len() == 3 && shop.branches.any({ b => b == "next" }) && shop.branches.any({ b => b == "far" })
+        assert study().places(ana, "/")?.up == ""
+        assert answer(try study().places(ana, "$root/gone")).0 == 400
+        assert answer(try study().places(ana, "$root/file")).0 == 400
+        assert answer(try study().places(ana, "Apps")).0 == 400
+        for i in 0..505 { std.sys.Fs.create_dir("$root/Apps/d$i")? }
+        let many: muster.wire.Places = study().places(ana, "$root/Apps")?
+        assert many.items.len() == 500 && many.note.contains("505")
+    } }? }
+}
+
+// ---- people and devices ----
+
+test "the keeper lets people in, and everyone can change their own key without losing their place" {
+    provide { std.sys.Host, sql.sqlite.Memory, muster.Front(shop()), muster.Study(premises("/")), muster.wire.Api.Http.App, muster.WithSettings, http.Call.Loopback } {
+        let c: Crew = crew()?
+        let (ana, ben): (str, str) = (pass_for("ana")?, pass_for("ben")?)
+        assert only_ana(answer(try study().add_person(ben, muster.wire.NewTeammate { handle: "cat", name: "Cat" })))
+        let key: str = study().add_person(ana, muster.wire.NewTeammate { handle: "cat", name: "Cat" })?.key
+        assert api().sign_in(muster.wire.SignIn { key })?.name == "Cat"
+        for bad in [muster.wire.NewTeammate { handle: "cat", name: "Again" }, muster.wire.NewTeammate { handle: "No Good", name: "x" }, muster.wire.NewTeammate { handle: "dan", name: " " }] {
+            assert answer(try study().add_person(ana, bad)).0 == 400
+        }
+        let s: muster.wire.Setup = study().setup(ben)?
+        assert !s.may && s.keeper == "Ana Ortiz" && [p.handle.clone() for p in s.people] == ["ana", "ben", "cat"] && s.people[0].keeper && !s.people[1].keeper
+        assert study().setup(ana)?.may
+
+        // Ben's own: where he asks from he stays signed in, and nowhere else.
+        let own: str = study().new_key(c.ben, ben)?.key
+        let phone: str = "Bearer ${api().sign_in(muster.wire.SignIn { key: own.clone() })?.token}"
+        let next: str = study().new_key(c.ben, ben)?.key
+        assert api().beat(ben)?.beat >= 0
+        assert answer(try api().beat(phone)).0 == 401
+        assert answer(try api().sign_in(muster.wire.SignIn { key: own })).0 == 403
+        assert api().sign_in(muster.wire.SignIn { key: next })?.name == "Ben Achebe"
+        // Somebody else's is only for the keeper, and ends all they have.
+        assert only_ana(answer(try study().new_key(c.ana, ben)))
+        let _ = study().new_key(c.ben, ana)?
+        assert answer(try api().beat(ben)).0 == 401
+        assert answer(try study().new_key(99, ana)).0 == 404
+    }
+}
+
+test "everyone sees where they are signed in, and signs out only their own" {
+    provide { std.sys.Host, sql.sqlite.Memory, muster.Front(shop()), muster.Study(premises("/")), muster.wire.Api.Http.App, muster.WithSettings, http.Call.Loopback } {
+        let _ = crew()?
+        let key: str = muster.rekey_member("ana")?
+        let mac: str = api().sign_in(muster.wire.SignIn { key: key.clone(), device: "Mac\nmini" })?.token
+        let phone: str = api().sign_in(muster.wire.SignIn { key: key.clone(), device: "i".repeat(200) })?.token
+        let old: str = api().sign_in(muster.wire.SignIn { key })?.token
+        let ben: str = pass_for("ben")?
+        muster.add_device(phone, 1, "aa11", "stamp", false)?
+        let list: Vec<muster.wire.SignedIn> = study().setup("Bearer $mac")?.devices
+        assert list.len() == 3 && list[0].here && list[0].name == "Mac mini" && list[0].since_ms > 0 && !list[0].push
+        let .Some(there) = list.find({ d => d.push }) else { assert false; return }
+        assert there.name.len() < 70 && !there.here && list.any({ d => d.name == "" })
+        assert study().setup(ben)?.devices.len() == 1
+        assert answer(try study().drop_device(there.id, ben)).0 == 404
+        study().drop_device(there.id, "Bearer $mac")?
+        assert answer(try api().beat("Bearer $phone")).0 == 401
+        assert sql"SELECT count(*) FROM devices".scalar<i64>()? == 0
+        assert answer(try study().drop_device(there.id, "Bearer $mac")).0 == 404
+        study().drop_device(0, "Bearer $mac")?
+        assert answer(try api().beat("Bearer $old")).0 == 401
+        assert study().setup("Bearer $mac")?.devices.len() == 1 && api().beat(ben)?.beat >= 0
+    }
+}
+
+// ---- preferences and the server ----
+
+test "a member's preferences are the same on all their devices and nobody else's" {
+    provide { std.sys.Host, sql.sqlite.Memory, muster.Front(shop()), muster.Study(premises("/")), muster.wire.Api.Http.App, muster.WithSettings, http.Call.Loopback } {
+        let _ = crew()?
+        let (ana, ben): (str, str) = (pass_for("ana")?, pass_for("ben")?)
+        let mine: muster.wire.Prefs = muster.wire.Prefs { look: "dark", text: 4, wide: true, unfolded: true, send: "command", by_project: true, quiet_days: 365, news: "asks" }
+        let was: i64 = api().beat(ben)?.beat
+        study().set_prefs(ben, mine)?
+        assert api().desk(ben, 0)?.prefs == mine && api().beat(ben)?.beat > was
+        assert api().desk(ana, 0)?.prefs == muster.wire.Prefs {} && api().desk(ana, 0)?.prefs.quiet_days == 14
+        for bad in [
+            muster.wire.Prefs { look: "pink" }, muster.wire.Prefs { text: 5 }, muster.wire.Prefs { text: -3 }, muster.wire.Prefs { send: "x" },
+            muster.wire.Prefs { news: "all" }, muster.wire.Prefs { quiet_days: -1 }, muster.wire.Prefs { quiet_days: 366 },
+        ] { assert answer(try study().set_prefs(ben, bad)).0 == 400 }
+        assert api().desk(ben, 0)?.prefs == mine
+        assert api().desk(ana, 0)?.keeper && !api().desk(ben, 0)?.keeper
+    }
+}
+
+test "what agents may do by themselves is the keeper's to set, counts at once, and never passes the limit" {
+    provide { std.sys.Host, sql.sqlite.Memory, muster.Front(shop()), muster.Study(premises("/")), muster.wire.Api.Http.App, muster.WithSettings, http.Call.Loopback } {
+        let c: Crew = crew()?
+        let (ana, ben): (str, str) = (pass_for("ana")?, pass_for("ben")?)
+        assert only_ana(answer(try study().set_server(ben, muster.wire.ServerLook { name: "x" })))
+        let id: i64 = muster.open_thread(muster.Opening { project: c.project, owner: c.ana, title: "", prompt: "Go", agent: "claude" })?
+        let t: muster.Thread = muster.thread_by_id(id)?
+        let .Some(turn) = muster.claim_turn()? else { assert false; return }
+        let o: muster.Office = office("/w", 0)
+        assert muster.reach(t, turn, o)? == .Ask && api().desk(ben, 0)?.usual.access == "ask"
+        study().set_server(ana, muster.wire.ServerLook { name: "Workshop", access: "edits" })?
+        assert muster.reach(t, turn, o)? == .Edits
+        let d: muster.wire.Desk = api().desk(ben, 0)?
+        assert d.usual.access == "edits" && d.server == "Workshop"
+        assert study().setup(ben)?.server == muster.wire.ServerLook { name: "Workshop", access: "edits" } && study().setup(ben)?.limit == "edits"
+        for bad in [muster.wire.ServerLook { access: "full" }, muster.wire.ServerLook { access: "root" }, muster.wire.ServerLook { name: "x".repeat(61) }] {
+            assert answer(try study().set_server(ana, bad)).0 == 400
+        }
+        // A limit that was lowered since holds as well, and so does the way back.
+        o.limit = .Ask
+        assert muster.reach(t, turn, o)? == .Ask
+        study().set_server(ana, muster.wire.ServerLook {})?
+        assert api().desk(ben, 0)?.usual.access == "ask" && api().desk(ben, 0)?.server == ""
+        // An agent that asks for leave gets it when the keeper has allowed as much in the meantime.
+        let terms: muster.Terms = muster.Terms { agents: [known("claude")], access: .Ask, limit: .Full }
+        let _ = ask_leave(id, "Run a command", "make")?
+        sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(sql"INSERT INTO settings(key, value) VALUES('access', 'full')")? })?
+        muster.choose_run(c.ana, id, muster.Pick { agent: "claude" }, terms)?
+        assert muster.open_approvals(id)?.len() == 0
+    }
+}
+
+// ---- what new work starts with ----
+
+fn runs_with(thread: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let t: muster.Thread = muster.thread_by_id(thread)?
+    "${t.agent}/${t.model} ${t.effort} ${if t.fast { "fast" } else { "-" }} ${t.access}".trim().clone()
+}
+
+test "work starts with what the project says, and otherwise with what its member used last" {
+    provide { std.sys.Host, sql.sqlite.Memory, muster.Front(shop()), muster.Study(premises("/")), muster.wire.Api.Http.App, muster.WithSettings, http.Call.Loopback } {
+        let c: Crew = crew()?
+        let _ = shelf()?
+        muster.enlist([known("claude"), known("codex")])?
+        let ana: str = pass_for("ana")?
+        muster.remember_run(c.ana, muster.wire.Run { model: "claude/fable", effort: "high", fast: true })?
+        assert runs_with(api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Go" })?.id)? == "claude/fable high fast"
+
+        study().set_look(c.project, ana, muster.wire.ProjectLook { name: "Web", run: muster.wire.Run { model: "codex/sol", effort: "ultra", access: "edits" } })?
+        assert runs_with(api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Go" })?.id)? == "codex/sol ultra - edits"
+        // Whatever somebody chooses goes first.
+        assert runs_with(api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Go", run: muster.wire.Run { model: "claude/opus" } })?.id)? == "claude/opus  -"
+        assert runs_with(api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Go", run: muster.wire.Run { access: "ask" } })?.id)? == "codex/sol ultra - ask"
+        assert runs_with(api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Go", agent: "claude" })?.id)? == "claude/  -"
+        let _ = api().add_schedule(ana, muster.wire.NewSchedule { project: c.project, title: "Sweep", prompt: "Sweep", every_min: 60 })?
+        assert api().desk(ana, 0)?.schedules[0].run == muster.wire.Run { model: "codex/sol", effort: "ultra", access: "edits" }
+
+        // Called in on the board, the agent is the one that was named. What the project allows is not passed on.
+        let v: muster.Voice = muster.Voice { member: c.ana }
+        let named: i64 = muster.post_topic(v, muster.NewTopic { channel: "web", body: "@codex have a look", project: c.project })?
+        assert runs_with(sql"SELECT thread_id FROM topic_threads WHERE topic_id = $named".scalar<i64>()?)? == "codex/sol ultra -"
+        let other: i64 = muster.post_topic(v, muster.NewTopic { channel: "web", body: "@claude have a look", project: c.project })?
+        assert runs_with(sql"SELECT thread_id FROM topic_threads WHERE topic_id = $other".scalar<i64>()?)? == "claude/opus  -"
+
+        // A model that is not offered any more does not stand in the way.
+        let _ = muster.stock("codex", [model("codex", "terra", "[]", "")])?
+        assert runs_with(api().open(ana, muster.wire.NewThread { project: c.project, prompt: "Go" })?.id)? == "claude/opus  - edits"
+    }
+}
+
+test "a thread that an agent opens goes on with the same model, or with the project's where nobody chose one" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, News } {
+        let c: Crew = crew()?
+        let t: muster.Terms = shelf()?
+        muster.enlist(t.agents)?
+        let _ = opened(c, "harbour", false)?
+        let from: muster.Thread = muster.thread_by_id(1)?
+        let ask: muster.Call = muster.Call { id: 1, turn_id: 1, thread_id: 1, call_key: "k", tool: "open_thread", input: "{\"title\":\"Sub\",\"prompt\":\"Do\"}", state: "running", approved: false, failed: false, output: "" }
+        assert runs_with(muster.perform(muster.Desk { thread: from.clone(), hops: 0 }, ask)?.amount)? == "claude/  -"
+        muster.set_project_look(t, c.project, muster.wire.ProjectLook { name: "Web", run: muster.wire.Run { model: "codex/sol", access: "edits" } })?
+        assert runs_with(muster.perform(muster.Desk { thread: from.clone(), hops: 0 }, ask)?.amount)? == "codex/sol  -"
+        from.model = "fable"
+        assert runs_with(muster.perform(muster.Desk { thread: from.clone(), hops: 0 }, ask)?.amount)? == "claude/fable  -"
+    }
+}

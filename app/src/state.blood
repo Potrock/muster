@@ -4,14 +4,14 @@ namespace muster.app
 /// `Threads` and `You` are what the Mac keeps in its sidebar: pages of their own on a phone.
 /// The last six are about the folder of the open thread, which stays open behind them.
 @derive(Copy, Eq, Show)
-pub enum Page { SignIn, Inbox, Thread, New, Search, Schedules, Board, Topic, Tasks, Threads, You, Agents, Changes, Diff, Files, Sheet, Terminal, Ports }
+pub enum Page { SignIn, Inbox, Thread, New, Search, Schedules, Board, Topic, Tasks, Threads, You, Agents, Settings, Project, Changes, Diff, Files, Sheet, Terminal, Ports }
 
 @derive(Copy, Eq, Show)
-pub enum Scope { Yours, Everyone, Snoozed }
+pub enum Scope { Yours, Everyone, Snoozed, Archived }
 
 /// The forms' single-line boxes.
 @derive(Copy, Eq, Show)
-pub enum Box { Address, Key, Find, Title, ProjectName, ChannelName, LabelText, WatchPrompt, ModelFind, LoginCode }
+pub enum Box { Address, Key, Find, Title, ChannelName, LabelText, WatchPrompt, ModelFind, LoginCode, Set(Slot) }
 
 pub enum Msg {
     Go(Page),
@@ -54,8 +54,6 @@ pub enum Msg {
     Every(i64),
     ScheduleForm(bool),
     MarkSchedule(i64, str),
-    ProjectForm(bool),
-    AddProject,
     CopyText(str),
     /// Asks for pictures to go with the message, or takes in the ones that were chosen, or takes one out.
     Attach,
@@ -99,6 +97,8 @@ pub enum Msg {
     Place(PlaceMsg),
     /// Something about connecting a phone.
     Pair(PairMsg),
+    /// Something about settings and projects.
+    Set(SetMsg),
     Dismiss,
     Tick,
     /// Nothing happened, but the window should take another turn.
@@ -154,8 +154,6 @@ pub struct State {
     pub schedule_form: bool = false,
     pub title: str = "",
     pub every: i64 = 1440,
-    pub project_form: bool = false,
-    pub project_name: str = "",
     /// The channel on screen, as in [[Msg.Channel]], and the topic that is open.
     pub channel: str = "",
     pub topic: i64 = 0,
@@ -178,10 +176,15 @@ pub struct State {
     pub doors: DoorState = DoorState {},
     pub pairing: Pairing = Pairing {},
     pub place: Place = Place {},
+    pub set: SetState = SetState {},
+    /// How large everything is drawn on the Mac, in thousandths.
+    pub scale: u64 = 1000,
     /// Something that went wrong, shown until it is read.
     pub notice: str = "",
     pub offline: bool = false,
+    /// What is drawn, and what the device itself uses.
     pub dark: bool = false,
+    pub device_dark: bool = false,
     pub active: bool = true,
     /// Move the keyboard to the composer once the thread just started is there to show one.
     pub keep_typing: bool = false,
@@ -225,11 +228,22 @@ pub fn State.roster(s: State) -> Vec<(str, Vec<muster.wire.Card>)> {
     let rest: Vec<muster.wire.Card> = []
     for c in s.desk.cards {
         if s.project != 0 && c.project != s.project { continue }
-        let shown: bool = match s.scope { .Yours => c.follows && !c.snoozed, .Everyone => true, .Snoozed => c.snoozed }
-        if !shown { continue }
+        let shown: bool = match s.scope { .Yours => c.follows && !c.snoozed, .Everyone => true, .Snoozed => c.snoozed, .Archived => true }
+        if !shown || c.archived != (s.scope == .Archived) { continue }
         if c.pinned { pinned.push(c.clone()) } else if needs_you(c) { needy.push(c.clone()) } else if busy(c) { working.push(c.clone()) } else { rest.push(c.clone()) }
     }
-    [("Pinned", pinned), ("Needs you", needy), ("Working", working), ("Recent", rest)]
+    if s.scope == .Archived { for c in needy { rest.push(c.clone()) }; for c in working { rest.push(c.clone()) }; return [("Archived", rest)] }
+    if !s.desk.prefs.by_project { return [("Pinned", pinned), ("Needs you", needy), ("Working", working), ("Recent", rest)] }
+    // What needs somebody still comes first within each project, and the projects are in the order of the list of them.
+    let out: Vec<(str, Vec<muster.wire.Card>)> = [("Pinned", pinned)]
+    for p in s.projects() {
+        let mine: Vec<muster.wire.Card> = []
+        for c in needy { if c.project == p.id { mine.push(c.clone()) } }
+        for c in working { if c.project == p.id { mine.push(c.clone()) } }
+        for c in rest { if c.project == p.id { mine.push(c.clone()) } }
+        out.push((p.name.clone(), mine))
+    }
+    out
 }
 
 /// The threads waiting for this member, in the order the inbox lists them.
@@ -247,7 +261,7 @@ priv fn State.queue(s: State) -> Vec<muster.wire.Card> {
 }
 
 /// Whether plain letters are shortcuts right now, rather than something being typed.
-pub fn State.keys_are_free(s: State) -> bool { !s.draft.focused && !s.project_form && s.asking().len() == 0 && (s.page == .Inbox || s.page == .Thread) }
+pub fn State.keys_are_free(s: State) -> bool { !s.draft.focused && s.set.panel == .None && s.asking().len() == 0 && (s.page == .Inbox || s.page == .Thread) }
 
 /// The thread that shortcuts and next steps act on.
 pub fn State.subject(s: State) -> i64 { if s.page == .Thread { s.open } else if s.page == .Inbox { s.picked } else { 0 } }
@@ -351,6 +365,7 @@ priv fn State.write_to(mut s: State, thread: i64) {
 
 /// Changes page. The composer of the page being left goes away without ever hearing that it lost the keyboard.
 fn State.turn_to(mut s: State, page: Page) {
+    s.leave_settings(page)
     if s.page != page { s.draft.focused = false }
     s.page = page
 }
@@ -452,6 +467,9 @@ priv fn State.send(mut s: State) {
     s.draft.focused = focused
 }
 
+/// Whether this member wants to be notified of a thread that needs them and has this status.
+pub fn tells(p: muster.wire.Prefs, status: str) -> bool { p.news != "off" && (p.news != "asks" || status == "waiting" || status == "failed") }
+
 /// The start of `text`, cut at a space.
 pub fn clip_words(text: str, most: u64) -> str {
     let out: str = ""
@@ -488,9 +506,10 @@ priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
         .Offline { yes } => s.offline = yes,
         .Sighted { ask, sight } => s.sighted(ask, move sight),
         .Painted { ask, shot } => s.painted(ask, move shot),
-        .Dark { yes } => s.dark = yes,
+        .Dark { yes } => { s.device_dark = yes; s.settle_look() },
         .Doors { logins } => s.hear_doors(logins),
         .Pair { what } => s.hear_pair(move what),
+        .Tuned { what } => s.hear_tuned(move what, mut cmds),
         .Sent { slot } => s.sent(slot),
         .Found { text, found } => if text == s.find.trim() { s.found = found; s.found_for = text },
         .Opened { thread } => { s.turn_to(.Thread); s.draft.focused = false; s.keep_typing = true; s.open = thread; s.writing_to = thread; s.thread = .None; s.unfolded = []; s.to_end = true; },
@@ -520,12 +539,13 @@ priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
             let first: bool = s.desk.beat < 0
             if !s.active && !first {
                 for c in desk.cards {
-                    if !needs_you(c) || before.contains(c.id) { continue }
+                    if !needs_you(c) || before.contains(c.id) || !tells(desk.prefs, c.status) { continue }
                     let word: str = ""
                     for i in desk.inbox { if i.thread == c.id { word = i.word.clone() } }
                     s.alerts.push(Alert { thread: c.id, title: c.title.clone(), body: clip_words(if word.len() > 0 { word } else { "Has something for you" }, 160) })
                 }
                 for b in desk.board {
+                    if !tells(desk.prefs, if b.why == "blocked" { "waiting" } else { "" }) { continue }
                     if s.desk.board.any({ o => o.topic.id == b.topic.id && o.word == b.word && o.why == b.why }) { continue }
                     s.alerts.push(Alert { thread: 0, title: "#${b.topic.channel}", body: clip_words(if b.why == "blocked" && b.topic.task.len() > 0 { b.topic.task[0].note } else { b.word }, 160), topic: b.topic.id })
                 }
@@ -534,7 +554,10 @@ priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
             if desk.thread.len() > 0 && desk.thread[0].id == s.open { s.thread = .Some(desk.thread[0].clone()) }
             s.desk = desk
             s.order = [c.id for c in s.queue()]
-            if s.into == 0 && s.desk.projects.len() > 0 { s.into = s.desk.projects[0].id }
+            s.settle_look()
+            s.settle_project(false)
+            // One that was archived takes no more work.
+            if s.into == 0 || !(s.project_of(s.into) is .Some(p) && !p.archived) { let open: Vec<muster.wire.Project> = s.projects(); s.into = if open.len() > 0 { open[0].id } else { 0 } }
             // The one chosen may have been taken off the server since.
             if s.agent.len() > 0 && s.agent_name(s.agent).len() == 0 { s.agent = "" }
             s.settle_pick(before)
@@ -552,7 +575,7 @@ priv fn State.hear(mut s: State, move news: News, mut cmds: ui.Cmds<Msg>) {
 
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
-        .Heard(news) => s.hear(move news, mut cmds),
+        .Heard(news) => { s.hear(move news, mut cmds); s.settle_look() },
         .Go(page) => {
             s.choosing = .Nothing
             if page != .Thread { s.leave_thread() }
@@ -568,6 +591,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if page == .New { s.write_to(0); if s.project != 0 { s.into = s.project }; cmds.focus(composer_id(.New)) }
             if page == .Inbox { s.write_to(s.picked); cmds.focus(ui.Id.none()) }
             if page == .Search { cmds.focus(find_id()) }
+            if page == .Settings || page == .Project || page == .You { s.tune(.Read) }
         },
         .Open(thread) => { if s.on_board() { s.close_forms(); s.board = .None; s.jobs.push(.See { view: .None }) }; s.open_thread(thread); cmds.focus(ui.Id.none()) },
         .Show(scope) => s.scope = scope,
@@ -583,12 +607,12 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             .Address => s.address = text,
             .Key => s.key = text,
             .Title => s.title = text,
-            .ProjectName => s.project_name = text,
             .ChannelName => s.channel_name = text,
             .LabelText => s.label_text = text,
             .WatchPrompt => s.watch_prompt = text,
             .ModelFind => s.model_find = text,
             .LoginCode => s.doors.code = text,
+            .Set(slot) => s.write_slot(slot, text),
             .Find => {
                 s.find = text
                 let words: str = s.find.trim().clone()
@@ -605,11 +629,13 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Escape => {
             if s.choosing != .Nothing { s.choosing = .Nothing; cmds.focus(composer_id(s.page)) }
             else if s.snoozing != 0 { s.snoozing = 0 }
-            else if s.project_form { s.project_form = false }
+            else if s.close_panel() {}
             else if s.editing != 0 { s.stop_editing(); cmds.focus(ui.Id.none()) }
             else if s.channel_form || s.label_form || s.assigning || s.watch_form || s.post_menu != 0 { s.close_forms() }
             else if s.draft.focused { cmds.focus(ui.Id.none()) }
             else if s.page == .Topic { cmds.send(.Go(s.back)) }
+            else if s.page == .Project && s.set.back == .Settings { cmds.send(.Go(.Settings)) }
+            else if is_settings(s.page) { cmds.send(.Set(.Leave)) }
             // The thread is still open behind its folder, where it was.
             else if is_peek(s.page) || is_place(s.page) { s.turn_to(.Thread); s.to_end = s.ended }
             else if s.page != .Inbox && s.page != .SignIn { cmds.send(.Go(.Inbox)) }
@@ -625,7 +651,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Mark(thread, mark) => {
             if thread == 0 { return }
             s.do(.Mark { thread, mark: mark.clone() })
-            if mark == "unread" && s.page == .Thread { cmds.send(.Go(.Inbox)) }
+            if (mark == "unread" || mark == "archive") && s.page == .Thread { cmds.send(.Go(.Inbox)) }
         },
         .Decide(approval, approve) => s.do(.Decide { approval, approve, choice: -1 }),
         .Choose(approval, choice) => s.do(.Decide { approval, approve: true, choice }),
@@ -667,11 +693,6 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Every(minutes) => s.every = minutes,
         .ScheduleForm(yes) => { s.schedule_form = yes; s.draft.focused = false; s.write_to(if yes { -1 } else { 0 }); if yes { cmds.focus(composer_id(.Schedules)) } },
         .MarkSchedule(schedule, mark) => s.do(.MarkSchedule { schedule, mark }),
-        .ProjectForm(yes) => { s.project_form = yes; s.project_name = ""; if yes { cmds.focus(ui.key("window").child("body").child("side").child("rest").child("in").child("projects").child("name")) } },
-        .AddProject => if s.project_name.trim().len() > 0 {
-            s.do(.AddProject { ask: muster.wire.NewProject { slug: slug_of(s.project_name), name: s.project_name.trim().clone() } })
-            s.project_form = false
-        },
         .Channel(path) => {
             s.channel = path
             s.channel_form = false
@@ -739,6 +760,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.as_task = false
             s.doors = DoorState {}
             s.pairing = Pairing {}
+            s.set = SetState {}
             s.close_forms()
         },
         .Window(info) => {
@@ -747,6 +769,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .Door(what) => s.door(what),
         .Pair(what) => s.pair(what),
+        .Set(what) => s.settings(move what, mut cmds),
         .Place(what) => s.about_place(move what, mut cmds),
         .Dismiss => s.notice = "",
         .Tick => s.now_ms += 1000,

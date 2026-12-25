@@ -20,11 +20,14 @@ for p in /proc/[0-9]*; do grep -qz '^MUSTER_TURN=' "$p/environ" 2>/dev/null && k
 [ -n "$found" ] || exit 0; sleep 0.5; done; exit 0"#
 
 /// Puts a copy of a repository in `$1/work`, on the branch `$3`: from that branch if there is one
-/// already, and otherwise from what is checked out. Prints the commit it starts from.
+/// already, and otherwise from the commit `$4` or, without that, from what is checked out. Prints the
+/// commit it starts from. Git hands out a commit only by a name, so `$4` has one for the moment.
 const PACK: str = r#"set -e
 mkdir -p "$1/work"; cd "$1/work"; git init -q .
 from=HEAD; git -C "$2" rev-parse -q --verify "refs/heads/$3^{commit}" > /dev/null && from="refs/heads/$3"
+name="refs/muster/pack-${3##*-}"; [ "$from" != HEAD ] || [ -z "$4" ] || { git -C "$2" update-ref "$name" "$4"; from=$name; }
 git fetch -q --depth 50 --no-tags "file://$2" "$from"
+[ "$from" != "$name" ] || git -C "$2" update-ref -d "$name"
 git checkout -q -b "$3" FETCH_HEAD
 git config user.name "$(git -C "$2" config user.name || echo Muster)"
 git config user.email "$(git -C "$2" config user.email || echo muster@localhost)"
@@ -65,7 +68,7 @@ for i in $(seq 100); do (exec 3<> "/dev/tcp/127.0.0.1/$2") 2>/dev/null && exit 0
 tail -c 1000 "$log" >&2; exit 1"#
 
 /// Runs a script on the server's own machine.
-priv fn at_home(text: str, args: [str], env: [str], most: u64) -> Ran needs { std.sys.Process } fails { Blocked } {
+priv fn at_home(text: str, args: [str], env: [str], most: u64, wait_ms: i64 = 300_000) -> Ran needs { std.sys.Process } fails { Blocked } {
     let cmd: std.sys.Command = std.sys.command("/bin/sh")
     for a in ["-c", text.clone(), "sh"] { std.sys.arg(mut cmd, a) }
     for a in args { std.sys.arg(mut cmd, a) }
@@ -73,7 +76,7 @@ priv fn at_home(text: str, args: [str], env: [str], most: u64) -> Ran needs { st
     // Large files a repository keeps elsewhere stay there, and nothing may stop to ask for a password.
     for v in ["GIT_LFS_SKIP_SMUDGE=1", "GIT_TERMINAL_PROMPT=0", "COPYFILE_DISABLE=1"] { all.push(v.clone()) }
     cmd.env = .Some(all)
-    std.sys.timeout(mut cmd, 300_000_000_000)
+    std.sys.timeout(mut cmd, wait_ms.to_u64() * 1_000_000)
     let done: std.sys.BytesOutput = std.sys.run_bytes(cmd, most) catch { std.sys.IoError { kind, .. } => fail Blocked { why: "Muster could not run a program it needs: $kind." } }
     Ran { output: std.sys.decode_utf8_lossy(done.stdout).trim().clone(), errors: std.sys.decode_utf8_lossy(done.stderr).trim().clone(), exit: if done.status is .Code { code } { code.to_i64() } else { -1 } }
 }
@@ -96,27 +99,33 @@ priv fn sandbox_name(thread: i64) -> str needs { sql.Db, std.sys.Random } fails 
 
 priv fn branch_of(thread: i64) -> str { "muster/thread-$thread" }
 
-/// Wakes the thread's sandbox and makes sure the project's code is in it.
-priv fn move_in(office: Office, t: Thread, project: str) -> Place
+/// Wakes the thread's sandbox and makes sure the project's code is in it. The [[Station]] has only what
+/// that says of the place and of where the work begins.
+priv fn move_in(office: Office, turn: Turn, t: Thread, r: Recipe) -> Station
     needs { sql.Db, std.sys.Random, std.sys.Process, std.sys.Fs, Hands } fails { sql.Error, std.os.Errno, Blocked }
 {
+    let project: str = r.folder.clone()
     let name: str = sandbox_name(t.id)?
     try {
         let place: Place = Hands.open(name)?
         let _ = run_awake(mut place, script(SWEEP, [], 20_000))?
         let there: Ran = run_awake(mut place, script("mkdir -p work && { [ ! -d work/.git ] || echo code; }", [], 20_000))?
         if there.exit != 0 { fail stuck("The thread's sandbox has no room to work in: ${one_line(there.errors, 300)}") }
-        if project.len() == 0 || there.output.trim() == "code" { return place }
+        if project.len() == 0 || there.output.trim() == "code" { return Station { folder: "", place: .Some(place) } }
+        let there_already: bool = at_home("git -C \"$$1\" rev-parse -q --verify \"refs/heads/$$2\"", [project.clone(), branch_of(t.id)], office.env, 1_000)?.exit == 0
+        let (start, late): (str, str) = if there_already { ("", "") } else { start_of(office, turn, r)? }
+        show(turn.id, "Waking its sandbox")?
         let crate_at: str = "${office.work}/packing-${t.id}"
         defer { std.sys.Fs.remove_tree(crate_at) ?? () }
-        let packed: Ran = at_home(PACK, [crate_at.clone(), project.clone(), branch_of(t.id)], office.env, 20_000)?
+        let packed: Ran = at_home(PACK, [crate_at.clone(), project.clone(), branch_of(t.id), start.clone()], office.env, 20_000)?
         if packed.exit != 0 { fail stuck("Muster could not make a copy of $project: ${one_line(packed.errors, 400)}") }
         let archive: Vec<u8> = std.sys.Fs.read("$crate_at/code.tgz")?
         if archive.len() > MAX_SENT { fail stuck("The code in $project is ${archive.len() / 1_048_576} MB compressed, and Muster sends at most ${MAX_SENT / 1_048_576} MB to a sandbox.") }
+        owe_setup(t.id, r)?
         Hands.put(place, archive)?
         let base: str = packed.output.clone()
         let _ = sql"UPDATE sandboxes SET base = $base WHERE thread_id = ${t.id}".exec()?
-        place
+        Station { folder: "", place: .Some(place), began: start, late }
     } catch {
         Adrift.Asleep => fail blocked_by(.Asleep),
         Adrift.Trouble { why } => fail blocked_by(.Trouble { why }),
@@ -206,17 +215,23 @@ struct Station {
     rules: str = "",
     /// The file with a [[ToolNote]], to be removed afterwards.
     note: str = "",
+    /// The commit its branch starts from, when that was made just now.
+    began: str = "",
+    /// What to tell the thread when that may not be the newest.
+    late: str = "",
 }
 
 /// Gets the place ready where `agent` will work on `turn`.
-priv fn take_post(office: Office, agent: Agent, turn: Turn, t: Thread, project: str) -> Station
+priv fn take_post(office: Office, agent: Agent, turn: Turn, t: Thread, r: Recipe) -> Station
     needs { sql.Db, std.sys.Random, std.sys.Process, std.sys.Fs, Hands } fails { sql.Error, std.os.Errno, Blocked }
 {
-    let .Some(account) = office.sandboxes else { return Station { folder: workplace(office, t, project)? } }
+    let .Some(account) = office.sandboxes else { return workplace(office, turn, r)? }
     // Its program would do everything on this machine.
     if agent.tongue is .Acp { fail stuck("${agent.name} cannot work in a sandbox.") }
     show(turn.id, "Waking its sandbox")?
-    let place: Place = move_in(office, t, project)?
+    let inside: Station = move_in(office, turn, t, r)?
+    let .Some(there) = inside.place else { fail stuck("The thread's sandbox did not open.") }
+    let place: Place = there.clone()
     // It stays empty. Claude Code finds its conversations by the folder it was started in.
     let folder: str = "${office.work}/away-${t.id}"
     try {
@@ -225,7 +240,7 @@ priv fn take_post(office: Office, agent: Agent, turn: Turn, t: Thread, project: 
             show(turn.id, "Setting up Codex in its sandbox")?
             let (url, key): (str, str) = open_helper(mut place, agent.program, turn.id, office.env)?
             show(turn.id, "")?
-            return Station { folder, place: .Some(place), away: .Helper { url, key } }
+            return Station { folder, place: .Some(place), away: .Helper { url, key }, began: inside.began, late: inside.late }
         }
         let note: str = "${office.notes}/turn-${turn.id}.json"
         make_profile(office.notes)?
@@ -233,7 +248,7 @@ priv fn take_post(office: Office, agent: Agent, turn: Turn, t: Thread, project: 
         std.sys.Fs.write(note, text.to_vec())?
         let rules: str = house_rules(mut place)
         show(turn.id, "")?
-        Station { folder, place: .Some(place), away: .Tools { command: [office.muster.clone(), "hands", note.clone()] }, rules, note }
+        Station { folder, place: .Some(place), away: .Tools { command: [office.muster.clone(), "hands", note.clone()] }, rules, note, began: inside.began, late: inside.late }
     } catch {
         std.sys.IoError { kind, .. } => fail stuck("Muster could not make a folder for this thread: $kind."),
         _ => ?,

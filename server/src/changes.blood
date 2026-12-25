@@ -172,17 +172,17 @@ fn Lookout.ground(l: Lookout, thread: i64, project: str, until_ms: i64) -> Groun
 // ---- where its work began ----
 
 /// Remembers where a thread's work begins, the first time an agent starts on it. Later on the
-/// project moves, and this could only be guessed.
-pub fn begin_trail(l: Lookout, thread: i64, project: str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+/// project moves, and this could only be guessed. `began` is the commit, if its branch was made just now.
+pub fn begin_trail(l: Lookout, thread: i64, project: str, began: str = "") needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error } {
     if project.len() == 0 || sql"SELECT count(*) FROM trails WHERE thread_id = $thread AND base != ''".scalar<i64>()? > 0 { return }
     let until: i64 = now_ms() + 10_000
-    let base: str = try {
+    let base: str = if is_commit(began) { began.clone() } else { try {
         let tip: str = if l.away { sql"SELECT base FROM sandboxes WHERE thread_id = $thread".scalar_opt<str>()? ?? "" }
             else if l.folder(thread) is .Some(folder) { (l.checked_out(project, folder, until)? ?? ("", "")).0 }
             else { "" }
         let parted: str = l.fork_of(project, tip, l.commit(project, "HEAD", until)?, until)?
         if parted.len() > 0 { parted } else { tip }
-    } catch { Unseen.Unseen { .. } => return, _ => ? }
+    } catch { Unseen.Unseen { .. } => return, _ => ? } }
     if !is_commit(base) { return }
     let _ = sql"INSERT INTO trails(thread_id, base) VALUES($thread, $base) ON CONFLICT(thread_id) DO UPDATE SET base = excluded.base WHERE trails.base = ''".exec()?
 }
@@ -197,8 +197,16 @@ fn Lookout.base(l: Lookout, thread: i64, project: str, tip: str, until_ms: i64) 
     let parted: str = l.fork_of(project, tip, l.commit(project, "HEAD", until_ms)?, until_ms)?
     if began.len() == 0 { return if parted.len() > 0 { parted } else { tip } }
     // Merging the thread's work into the project does not make that work disappear.
-    if parted.len() == 0 || parted == tip { return began }
-    if l.fork_of(project, began, parted, until_ms)? == began || l.fork_of(project, began, tip, until_ms)? != began { parted } else { began }
+    let from: str = if parted.len() == 0 || parted == tip { began.clone() } else if l.fork_of(project, began, parted, until_ms)? == began || l.fork_of(project, began, tip, until_ms)? != began { parted } else { began.clone() }
+    // The branch the project's threads start from need not be the one checked out. What the thread took in
+    // from there since is not its own work either.
+    let home: str = sql"SELECT p.base FROM projects p JOIN threads t ON t.project_id = p.id WHERE t.id = $thread".scalar_opt<str>()? ?? ""
+    if home.len() == 0 { return from }
+    for r in ["refs/heads/$home", "refs/remotes/origin/$home"] {
+        let there: str = l.fork_of(project, tip, l.commit(project, r, until_ms)?, until_ms)?
+        if there.len() > 0 && there != tip && there != from && l.fork_of(project, from, there, until_ms)? == from { from = there }
+    }
+    from
 }
 
 // ---- the room ----

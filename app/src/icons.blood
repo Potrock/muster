@@ -3,7 +3,7 @@
 namespace muster.app
 
 @derive(Copy, Eq)
-pub enum Glyph { Inbox, Search, Clock, Compose, Check, Pin, Snooze, Send, Stop, Retry, Lock, Terminal, Arrow, Chevron, Down, Plus, Close, Branch, Bolt, Warn, Out, Copy, Note, Board, Tasks, Hash, Bell, More, Back, Shield, Eye, Globe, Tool, File, Folder, Phone, Left, Pages, Picture }
+pub enum Glyph { Inbox, Search, Clock, Compose, Check, Pin, Snooze, Send, Stop, Retry, Lock, Terminal, Arrow, Chevron, Down, Plus, Close, Branch, Bolt, Warn, Out, Copy, Note, Board, Tasks, Hash, Bell, More, Back, Shield, Eye, Globe, Tool, File, Folder, Phone, Left, Pages, Gear, People, Look, Archive, Keys, Server, Laptop, Picture }
 
 pub fn icon(mut v: ui.View<Msg>, key: str, glyph: Glyph, size: f32, ink: ui.Color) {
     let k: f32 = size / 24.0
@@ -92,6 +92,41 @@ pub fn icon(mut v: ui.View<Msg>, key: str, glyph: Glyph, size: f32, ink: ui.Colo
             .File => { bent(mut c, k, pen, 2.4, [(6.0, 3.5), (13.5, 3.5), (18.5, 8.5), (18.5, 20.5), (6.0, 20.5), (6.0, 3.5)]); path(mut c, k, pen, [(13.0, 4.0), (13.0, 9.0), (18.0, 9.0)], []) },
             .Folder => bent(mut c, k, pen, 2.4, [(3.5, 5.5), (9.5, 5.5), (12.0, 8.0), (20.5, 8.0), (20.5, 19.0), (3.5, 19.0), (3.5, 5.5)]),
             .Phone => { bent(mut c, k, pen, 3.0, [(7.0, 3.0), (17.0, 3.0), (17.0, 21.0), (7.0, 21.0), (7.0, 3.0)]); path(mut c, k, pen, [(10.8, 18.0), (13.2, 18.0)], []) },
+            // Two sliders, which say settings and stay clear at a small size.
+            .Gear => {
+                path(mut c, k, pen, [(4.0, 8.0), (12.4, 8.0)], [(17.6, 8.0), (20.0, 8.0)])
+                path(mut c, k, pen, [(4.0, 16.0), (6.4, 16.0)], [(11.6, 16.0), (20.0, 16.0)])
+                ring(mut c, k, pen, 15.0, 8.0, 2.6)
+                ring(mut c, k, pen, 9.0, 16.0, 2.6)
+            },
+            .People => {
+                ring(mut c, k, pen, 9.0, 8.5, 3.4)
+                c.arc(at(k, 9.0, 20.0), 6.0 * k, 3.14159, 6.28318, pen)
+                c.arc(at(k, 15.8, 8.5), 3.2 * k, -1.35, 1.35, pen)
+                c.arc(at(k, 15.0, 20.0), 6.0 * k, 5.0, 6.28318, pen)
+            },
+            // A disc, half of it filled.
+            .Look => { ring(mut c, k, pen, 12.0, 12.0, 8.5); path(mut c, k, pen, [(12.0, 3.5), (12.0, 20.5)], []); for x in [14.6f32, 17.2] { let h: f32 = std.f32.sqrt(72.0 - (x - 12.0) * (x - 12.0)) - 0.8; path(mut c, k, pen, [(x, 12.0 - h), (x, 12.0 + h)], []) } },
+            .Server => {
+                for y in [4.5f32, 13.0] {
+                    bent(mut c, k, pen, 1.8, [(4.0, y), (20.0, y), (20.0, y + 6.5), (4.0, y + 6.5), (4.0, y)])
+                    path(mut c, k, pen, [(7.6, y + 3.25), (7.7, y + 3.25)], [])
+                }
+            },
+            .Laptop => {
+                bent(mut c, k, pen, 1.6, [(5.0, 5.5), (19.0, 5.5), (19.0, 15.5), (5.0, 15.5), (5.0, 5.5)])
+                path(mut c, k, pen, [(2.8, 18.8), (21.2, 18.8)], [])
+            },
+            .Archive => {
+                bent(mut c, k, pen, 1.6, [(3.5, 4.5), (20.5, 4.5), (20.5, 9.0), (3.5, 9.0), (3.5, 4.5)])
+                bent(mut c, k, pen, 2.4, [(5.0, 9.0), (5.0, 19.5), (19.0, 19.5), (19.0, 9.0)])
+                path(mut c, k, pen, [(10.0, 13.0), (14.0, 13.0)], [])
+            },
+            .Keys => {
+                bent(mut c, k, pen, 2.6, [(3.0, 6.5), (21.0, 6.5), (21.0, 17.5), (3.0, 17.5), (3.0, 6.5)])
+                path(mut c, k, pen, [(8.0, 14.3), (16.0, 14.3)], [])
+                for x in [7.0f32, 10.4, 13.7, 17.0] { c.arc(at(k, x, 10.2), 0.5 * k, 0.0, 6.28318, pen) }
+            },
             .Note => bent(mut c, k, pen, 2.4, [(5.0, 5.0), (19.0, 5.0), (19.0, 16.0), (12.0, 16.0), (8.0, 20.0), (8.0, 16.0), (5.0, 16.0), (5.0, 5.0)]),
         }
     }

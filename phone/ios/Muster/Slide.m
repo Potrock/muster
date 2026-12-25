@@ -20,7 +20,8 @@
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event { return nil; }
 
-- (BOOL)moving { return self.tracking || self.dragging || self.decelerating; }
+// iOS also says it is tracking after a touch that was not for this one, and goes on saying so.
+- (BOOL)moving { return self.panGestureRecognizer.numberOfTouches > 0 || self.dragging || self.decelerating; }
 
 - (void)fit:(CGRect)frame at:(CGFloat)at most:(CGFloat)most {
     // Only what a finger does is news.

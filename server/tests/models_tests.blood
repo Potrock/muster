@@ -134,11 +134,11 @@ test "an agent woken by another agent may do no more than the server gives by it
         let t: muster.Thread = muster.thread_by_id(id)?
         let .Some(turn) = muster.claim_turn()? else { assert false; return }
         let o: muster.Office = office("/w", 0)
-        assert muster.reach(t, turn, o) == .Full
+        assert muster.reach(t, turn, o)? == .Full
         o.limit = .Edits
-        assert muster.reach(t, turn, o) == .Edits
+        assert muster.reach(t, turn, o)? == .Edits
         turn.hops = 1
-        assert muster.reach(t, turn, o) == .Ask
+        assert muster.reach(t, turn, o)? == .Ask
     }
 }
 

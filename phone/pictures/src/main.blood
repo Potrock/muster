@@ -29,6 +29,7 @@ fn scene(name: str, shape: str, dark: bool) -> muster.phone.Phone {
         n if n == "typing" || n == "thread-menu" || n == "snooze" || n == "large" => "thread",
         n if n == "threads" || n == "you" || n == "schedule-form" || n == "inbox-typing" || n == "inbox-large" => "inbox",
         n if n == "joining" => "sign-in",
+        n if n.starts_with("set-") || n.starts_with("project") || n.starts_with("panel-") => "inbox",
         n if n == "pages" => "working",
         n if n == "post-menu" || n == "topic-task" => "topic",
         _ => name.clone(),
@@ -46,9 +47,77 @@ fn scene(name: str, shape: str, dark: bool) -> muster.phone.Phone {
     if name == "joining" { p.offered(muster.wire.invite_link("http://miras-macbook-pro.tail1a2b3c.ts.net:4242", "0123456789abcdef0123456789abcdef")) }
     if name == "diff" { p.trail = [muster.phone.Place { page: .Changes, thread: 1 }] }
     if name == "file" { p.trail = [muster.phone.Place { page: .Files, thread: 1, path: p.s.peek.folder.clone() }] }
+    if name == "you" || name.starts_with("set-") || name.starts_with("project") || name.starts_with("panel-") { settle(mut p, name) }
     if name == "schedule-form" { p.s.page = .Schedules; p.s.schedule_form = true }
     p
 }
+
+/// Fills in what the settings show, and opens the one that `name` says.
+fn settle(mut p: muster.phone.Phone, name: str) {
+    let now: i64 = p.s.now_ms
+    let day: i64 = 86_400_000
+    let keeper: bool = !name.ends_with("-guest")
+    let base: str = name.replace("-guest", "").clone()
+    p.s.desk.server = "Studio"
+    p.s.desk.keeper = keeper
+    p.s.desk.push = "on"
+    for i in 0..p.s.desk.projects.len() {
+        if p.s.desk.projects[i].id == 1 { p.s.desk.projects[i].mark = "🛒"; p.s.desk.projects[i].color = 1 }
+        if keeper { p.s.desk.projects[i].folder = "/Users/mira/code/${p.s.desk.projects[i].slug}" }
+        if p.s.desk.projects[i].id == 2 {
+            p.s.desk.projects[i].run = muster.wire.Run { model: "claude/opus", effort: "high", access: "edits" }
+            if keeper {
+                p.s.desk.projects[i].base = "main"
+                p.s.desk.projects[i].fresh = true
+                p.s.desk.projects[i].setup = "npm install"
+                p.s.desk.projects[i].actions = [muster.wire.Action { name: "Dev server", command: "npm run dev" }, muster.wire.Action { name: "Tests", command: "npm test" }]
+            }
+        }
+    }
+    p.s.desk.projects.push(muster.wire.Project { id: 9, slug: "old", name: "Old storefront", archived: true })
+    for i in 0..3u64 {
+        let c: muster.wire.Card = p.s.desk.cards[i].clone()
+        c.id = 90 + i.to_i64()
+        c.title = ["Move invoices to the new template", "Why was the nightly export empty?", "Rename the staging buckets"][i].clone()
+        c.archived = true
+        c.updated_ms = now - (i.to_i64() * 9 + 16) * day
+        p.s.desk.cards.push(c)
+    }
+    p.s.set.known = .Some(muster.wire.Setup {
+        may: keeper, keeper: if keeper { "Mira Okafor" } else { "Tomas Rey" }, server: muster.wire.ServerLook { name: "Studio", access: "ask" }, limit: "full", terminals: "first", push: true, open: true,
+        people: [muster.wire.Teammate { id: p.s.desk.me.id, handle: "mira", name: "Mira Okafor", keeper }, muster.wire.Teammate { id: 2, handle: "tomas", name: "Tomas Rey", keeper: !keeper }, muster.wire.Teammate { id: 3, handle: "ana", name: "Ana Ortiz" }],
+        devices: [muster.wire.SignedIn { id: 1, name: "iPhone", since_ms: now - 3 * day, here: true, push: true }, muster.wire.SignedIn { id: 2, name: "Mac", since_ms: now - 41 * day }, muster.wire.SignedIn { id: 3, name: "iPhone", since_ms: now - 200 * day, push: true }],
+    })
+    p.s.set.server_name = "Studio"
+    let you: muster.phone.Place = muster.phone.Place { page: .You }
+    p.trail = [you]
+    p.s.page = .You
+    if base == "you" { p.trail = [] }
+    for (key, at) in [("set-look", muster.app.Section.Look), ("set-alerts", .Alerts), ("set-general", .General), ("set-projects", .Projects), ("set-archive", .Archive), ("set-devices", .Devices), ("set-people", .People), ("set-server", .Server), ("set-old", .Server)] {
+        if base == key { p.s.page = .Settings; p.s.set.section = at }
+    }
+    if base == "set-old" { p.s.set.old = true }
+    if base.starts_with("project") || base == "panel-folder" || base == "panel-doubt" {
+        p.trail.push(muster.phone.Place { page: .Settings, section: .Projects })
+        let cmds: ui.Cmds<muster.app.Msg> = ui.Cmds.new<muster.app.Msg>()
+        muster.app.update(mut p.s, .Set(.OpenProject(2)), mut cmds)
+        p.s.page = .Project
+    }
+    if base == "panel-new" || base == "panel-person" || base == "panel-key" { p.s.page = .Settings; p.s.set.section = if base == "panel-new" { .Projects } else { .People } }
+    if base == "panel-new" { p.s.set.panel = .NewProject; p.s.set.for_new = true; p.s.set.new_name = "Warehouse"; p.s.set.new_folder = "/Users/mira/code/warehouse" }
+    if base == "panel-person" { p.s.set.panel = .NewPerson; p.s.set.person_name = "Ana Ortiz"; p.s.set.person_handle = "ana-ortiz" }
+    if base == "panel-key" { p.s.set.panel = .Key; p.s.set.key = "not-a-real-key-0123456789-abcdefghijklmnop"; p.s.set.key_for = "Ana Ortiz" }
+    if base == "panel-doubt" { p.s.set.panel = .Doubt; p.s.set.doubt = .Some(.MarkProject { project: 2, mark: "archive" }) }
+    if base == "panel-rename" { p.trail = []; p.s.page = .Threads; p.s.set.panel = .Rename; p.s.set.renaming = 1; p.s.set.title = "Customers charged twice after a retry" }
+    if base == "panel-folder" {
+        p.s.set.panel = .Folder
+        p.s.set.path = "/Users/mira/code"
+        p.s.set.places = .Some(muster.wire.Places { path: "/Users/mira/code", up: "/Users/mira", items: [muster.wire.Spot { name: "billing", repo: true }, muster.wire.Spot { name: "data-pipeline", repo: true }, muster.wire.Spot { name: "designs" }, muster.wire.Spot { name: "notes" }, muster.wire.Spot { name: "storefront", repo: true }, muster.wire.Spot { name: "warehouse", repo: true }] })
+    }
+}
+
+/// The screens about settings and projects. One that ends in `guest` is for somebody who did not set the server up.
+const SETTINGS: [str; 19] = ["set-look", "set-alerts", "set-general", "set-projects", "set-archive", "set-devices", "set-people", "set-server", "set-old", "set-server-guest", "project", "project-guest", "panel-new", "panel-folder", "panel-person", "panel-key", "panel-doubt", "panel-rename", "set-people-guest"]
 
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
@@ -56,7 +125,9 @@ pub fn main() -> u8 {
         let only: str = std.sys.Env.arg(1) ?? ""
         let shape: str = std.sys.Env.arg(2) ?? ""
         let shapes: Vec<str> = if shape == "duo" { [x.clone() for x in SHAPES] } else { [shape] }
-        for name in ["inbox", "inbox-board", "approval", "clear", "threads", "thread", "unfolded", "working", "asking", "wondering", "told", "running", "finished", "stopped", "steps", "output", "change", "asks", "typing", "inbox-typing", "large", "inbox-large", "thread-menu", "snooze", "new", "models", "permission", "changing", "search", "schedules", "schedule-form", "you", "sign-in", "joining", "pages", "board", "channel", "topic", "post-menu", "tasks", "agents", "signing-in", "signed-out", "way-in", "back-in", "ask", "changes", "diff", "files", "file", "no-changes", "answer", "answer-marks", "answer-links", "answer-wide", "answer-half", "answer-draft", "answer-picture", "attach", "attach-new", "attach-sending", "inbox-answer"] {
+        let names: Vec<str> = ["inbox", "inbox-board", "approval", "clear", "threads", "thread", "unfolded", "working", "asking", "wondering", "told", "running", "finished", "stopped", "steps", "output", "change", "asks", "typing", "inbox-typing", "large", "inbox-large", "thread-menu", "snooze", "new", "models", "permission", "changing", "search", "schedules", "schedule-form", "you", "sign-in", "joining", "pages", "board", "channel", "topic", "post-menu", "tasks", "agents", "signing-in", "signed-out", "way-in", "back-in", "ask", "changes", "diff", "files", "file", "no-changes", "answer", "answer-marks", "answer-links", "answer-wide", "answer-half", "answer-draft", "answer-picture", "attach", "attach-new", "attach-sending", "inbox-answer"]
+        for x in SETTINGS { names.push(x.clone()) }
+        for name in names {
             if only.len() > 0 && only != "all" && only != name { continue }
             for x in shapes { for dark in [false, true] { shoot(scene(name, x, dark), "$folder/$name${if x.len() > 0 { "-$x" } else { "" }}-${if dark { "dark" } else { "light" }}.png") } }
         }

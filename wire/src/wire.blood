@@ -14,6 +14,21 @@ pub struct Project {
     pub id: i64,
     pub slug: str,
     pub name: str,
+    /// These three are as in [[ProjectLook]].
+    pub color: i64 = 0,
+    pub mark: str = "",
+    pub run: Run = Run {},
+    /// Whether its threads work on copies of a repository.
+    pub code: bool = false,
+    /// As in [[ProjectCode]]. `folder` and `setup` are only told to the keeper, and `actions` to whoever may
+    /// open terminals.
+    pub folder: str = "",
+    pub base: str = "",
+    pub fresh: bool = false,
+    pub setup: str = "",
+    pub actions: Vec<Action> = [],
+    /// Out of the way: it is not offered for new work, and its threads are not listed.
+    pub archived: bool = false,
 }
 
 /// One thread, as a list shows it.
@@ -35,6 +50,9 @@ pub struct Card {
     /// The id of the [[Agent]] it belongs to.
     pub agent: str = "",
     pub run: Run = Run {},
+    /// Out of the way until something happens in it: somebody put it there, or it was quiet for as long as
+    /// this member's [[Prefs]] say.
+    pub archived: bool = false,
 }
 
 /// A numbered suggestion at the end of an agent's turn.
@@ -306,6 +324,11 @@ pub struct Desk {
     pub push: str = "",
     /// What this phone was already told, as `thread-12` or `topic-7`, for when it looks out itself again.
     pub told: Vec<str> = [],
+    pub prefs: Prefs = Prefs {},
+    /// Whether this member is the keeper, who may change what [[Settings]] keeps to them.
+    pub keeper: bool = false,
+    /// What the server is called, or empty.
+    pub server: str = "",
 }
 
 @derive(Eq, Show, std.Json)
@@ -324,7 +347,11 @@ pub struct Results { pub found: Vec<Found> }
 // ---- what the app sends ----
 
 @derive(Eq, Show, std.Json)
-pub struct SignIn { pub key: str }
+pub struct SignIn {
+    pub key: str,
+    /// What the device is called, for the list of places a member is signed in.
+    pub device: str = "",
+}
 
 /// Where Apple's push service finds this phone. `stamp` is a word the phone made up for this session: it
 /// comes back with every notification, so that an answer cannot end up at another server. `dev` is for an app that came from Xcode, which Apple

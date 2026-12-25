@@ -163,26 +163,27 @@ pub fn make_profile(profile: str) needs { std.sys.Process } fails { std.sys.IoEr
     let _ = std.sys.run_bytes(cmd, 1_000)?
 }
 
+/// Makes the working copy `$3` of the repository `$1` on the branch `$2`, which starts at `$4`. The branch is there already when
+/// the thread worked in a sandbox before.
+const COPY: str = r#"git -C "$1" rev-parse -q --verify "refs/heads/$2" > /dev/null && { echo old; exec git -C "$1" worktree add "$3" "$2" >&2; }
+exec git -C "$1" worktree add -b "$2" "$3" ${4:+"$4"} >&2"#
+
 /// The thread's own folder. In a project that has a repository, that is a working copy on a branch of
 /// its own.
-priv fn workplace(office: Office, t: Thread, project: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Blocked } {
-    let folder: str = "${office.work}/thread-${t.id}"
+priv fn workplace(office: Office, turn: Turn, r: Recipe) -> Station needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error, Blocked } {
+    let folder: str = "${office.work}/thread-${turn.thread_id}"
     try {
-        if std.sys.Fs.exists(folder)? { return folder }
-        if project.len() == 0 { std.sys.Fs.make_dir_all(folder)?; return folder }
+        if std.sys.Fs.exists(folder)? { return Station { folder } }
+        if r.folder.len() == 0 { std.sys.Fs.make_dir_all(folder)?; return Station { folder } }
         std.sys.Fs.make_dir_all(office.work)?
-        let cmd: std.sys.Command = std.sys.command("/bin/sh")
-        // The branch is there already when the thread worked in a sandbox before.
-        for a in ["-c", "git -C \"$$1\" rev-parse -q --verify \"refs/heads/$$2\" > /dev/null && exec git -C \"$$1\" worktree add \"$$3\" \"$$2\"; exec git -C \"$$1\" worktree add -b \"$$2\" \"$$3\"", "sh", project.clone(), branch_of(t.id), folder.clone()] { std.sys.arg(mut cmd, a) }
-        cmd.env = .Some(office.env.clone())
-        std.sys.timeout(mut cmd, 120_000_000_000)
-        let done: std.sys.BytesOutput = std.sys.run_bytes(cmd, 20_000)?
-        if done.status is .Code { code } { if code == 0 { return folder } }
-        fail Blocked { why: "Muster could not make a working copy of $project: ${one_line(std.sys.decode_utf8_lossy(done.stderr), 400)}" }
-    } catch {
-        std.sys.IoError { kind, .. } => fail Blocked { why: "Muster could not make a folder for this thread: $kind." },
-        _ => ?,
-    }
+    } catch { std.sys.IoError { kind, .. } => fail stuck("Muster could not make a folder for this thread: $kind.") }
+    let branch: str = branch_of(turn.thread_id)
+    let there: bool = at_home("git -C \"$$1\" rev-parse -q --verify \"refs/heads/$$2\"", [r.folder.clone(), branch.clone()], office.env, 1_000)?.exit == 0
+    let (start, late): (str, str) = if there { ("", "") } else { start_of(office, turn, r)? }
+    owe_setup(turn.thread_id, r)?
+    let done: Ran = at_home(COPY, [r.folder.clone(), branch, folder.clone(), start.clone()], office.env, 20_000, 120_000)?
+    if done.exit != 0 { fail stuck("Muster could not make a working copy of ${r.folder}: ${one_line(done.errors, 400)}") }
+    Station { folder, began: start, late }
 }
 
 /// When the process `pid` started, or empty when there is none. Process ids are used again; an id
@@ -261,7 +262,7 @@ priv struct Shift {
     /// Open questions: the call and the program's own id.
     asked: Vec<(i64, str)> = [],
     asked_ms: i64 = 0,
-    /// The server's terms: what agents may do where nobody chose, and the most anyone can choose.
+    /// How the server was started: what agents may do where nobody chose, and the most anyone can choose.
     usual: Access = .Ask,
     limit: Access = .Full,
     started_ms: i64 = 0,
@@ -350,10 +351,11 @@ priv fn Shift.ask(mut s: Shift, question: Question) needs { sql.Db, std.sys.Cloc
         return
     }
     let detail: str = if question.detail.trim().len() == 0 { question.title.clone() } else { whole(question.detail) }
+    let usual: Access = server_access(s.usual, s.limit)?
     let call: i64 = sql.tx_write(|mut tx: sql.Tx| -> i64 {
         // Somebody may have given it full access a moment ago, and then nobody would settle this.
         let given: str = tx.scalar<str>(sql"SELECT access FROM threads WHERE id = ${s.turn.thread_id}")?
-        if question.choices.len() == 0 && granted(given, s.turn.hops, s.usual, s.limit) is .Full { return 0 }
+        if question.choices.len() == 0 && granted(given, s.turn.hops, usual, s.limit) is .Full { return 0 }
         let id: i64 = tx.scalar<i64>(sql"INSERT INTO calls(turn_id, thread_id, call_key, tool, input, state) VALUES(${s.turn.id}, ${s.turn.thread_id}, ${question.key}, 'permission', $input, 'held') RETURNING id")?
         let _ = tx.exec(sql"INSERT INTO approvals(call_id, thread_id, title, detail, choices) VALUES($id, ${s.turn.thread_id}, ${question.title}, $detail, $choices)")?
         let _ = tx.exec(sql"UPDATE threads SET status = 'waiting' WHERE id = ${s.turn.thread_id}")?
@@ -433,7 +435,7 @@ priv fn Shift.look(mut s: Shift, office: Office) -> Option<Finish> needs { sql.D
         return .None
     }
     if !s.began { return if at - s.started_ms > START_MS { .Some(.Trouble { why: "It did not start in time." }) } else { .None } }
-    s.talk.allow(granted(sql"SELECT access FROM threads WHERE id = ${s.turn.thread_id}".scalar<str>()?, s.turn.hops, s.usual, s.limit))
+    s.talk.allow(granted(sql"SELECT access FROM threads WHERE id = ${s.turn.thread_id}".scalar<str>()?, s.turn.hops, server_access(s.usual, s.limit)?, s.limit))
     s.pass_answers()?
     s.pass_news(office)?
     if s.asked.len() > 0 {
@@ -582,13 +584,20 @@ priv fn run_shift(turn_id: i64, agent: Agent, office: Office) -> Next
     // It had already reported when Muster stopped.
     if !news && calls.any({ c => c.tool == "wrap_up" && c.state == "done" && !c.failed }) { close_turn(turn, "")?; return .Yield }
 
-    let project: str = project_folder(t.project_id)?
-    let post: Station = try { take_post(office, agent, turn, t, project)? } catch { Blocked { why } => { fail_turn(turn, why)?; return .Yield }, e => fail e }
+    let recipe: Recipe = recipe_of(t.project_id)?
+    let project: str = recipe.folder.clone()
+    let post: Station = try { take_post(office, agent, turn, t, recipe)? } catch { Blocked { why } => { fail_turn(turn, why)?; return .Yield }, e => fail e }
     defer { if post.note.len() > 0 { std.sys.Fs.remove(post.note) ?? () } }
-    begin_trail(Lookout.of(office, ""), t.id, project)?
+    begin_trail(Lookout.of(office, ""), t.id, project, post.began)?
     let trouble: str = lay_out_or_say(office, t.id, post.folder, post.place)?
     if trouble.len() > 0 { b.prompt.push("\n\n$trouble") }
     let rules: str = crew_rules(t, Outside.offered(), post.place is .Some(_))
+    if post.late.len() > 0 { tell_trouble(t.id, post.late)? }
+    match prepare(office, turn, recipe, post)? {
+        .Ready { why, last } => if why.len() > 0 { rules.push("\nBefore you began, the project's setup command $why. See to it yourself where your work needs what it sets up. The command was:\n${clip(recipe.setup, 1_000)}\nIt said last:\n${clip(last, 1_000)}\n") },
+        .Halted => { if post.place is .Some(p) { leave(p) }; stop_turn(turn)?; return .Yield },
+        .Closing => return .Yield,
+    }
     if post.rules.len() > 0 { rules.push("\n${post.rules}") }
     let key: str = open_tools(turn.id)?
     let start: Start = Start {
@@ -597,7 +606,7 @@ priv fn run_shift(turn_id: i64, agent: Agent, office: Office) -> Next
         rules,
         prompt: b.prompt.clone(),
         session: session.clone(),
-        access: reach(t, turn, office),
+        access: reach(t, turn, office)?,
         model: t.model.clone(),
         effort: t.effort.clone(),
         fast: if t.fast { match model { .Some(m) => m.fast.clone(), .None => "" } } else { "" },

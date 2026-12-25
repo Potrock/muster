@@ -608,12 +608,12 @@ pub fn keeper() -> Option<Member> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, handle, name FROM members ORDER BY id LIMIT 1".query_opt<Member>()?
 }
 
-/// Whoever `pass` belongs to, if they may change a login.
-priv fn keeper_only(pass: str) -> Member needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { http.Answered } {
+/// Whoever `pass` belongs to, if that is the keeper. Anybody else hears who can `what`.
+priv fn keeper_only(pass: str, what: str) -> Member needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { http.Answered } {
     let me: Member = reader(pass)?
-    let first: Option<Member> = try { keeper()? } catch { e => fail trouble("a sign-in", "$e") }
+    let first: Option<Member> = try { keeper()? } catch { e => fail trouble("the keeper", "$e") }
     let .Some(k) = first else { fail signed_out() }
-    if k.id != me.id { fail no(403, "Only ${k.name}, who set this server up, can sign its agents in or out.") }
+    if k.id != me.id { fail no(403, "Only ${k.name}, who set this server up, can $what.") }
     me
 }
 
@@ -639,24 +639,24 @@ pub layer Porch(hall: std.sync.Mutex<Vec<Door>>): muster.wire.Doors needs { sql.
     }
 
     fn begin(agent: str, pass: str) -> () fails { http.Answered } {
-        let me: Member = keeper_only(pass)?
+        let me: Member = keeper_only(pass, "sign its agents in or out")?
         let at: i64 = now_ms()
         try { hall.with({ mut list => begin_login(mut list, agent, me, at)? }) } catch { r => fail turned_away(r) }
     }
 
     fn hand_in(agent: str, pass: str, ask: muster.wire.LoginWord) -> () fails { http.Answered } {
-        let me: Member = keeper_only(pass)?
+        let me: Member = keeper_only(pass, "sign its agents in or out")?
         try { hall.with({ mut list => hand_in_code(mut list, agent, me.id, ask.attempt, ask.code)? }) } catch { r => fail turned_away(r) }
     }
 
     fn cancel(agent: str, pass: str, ask: muster.wire.LoginWord) -> () fails { http.Answered } {
-        let me: Member = keeper_only(pass)?
+        let me: Member = keeper_only(pass, "sign its agents in or out")?
         let at: i64 = now_ms()
         try { hall.with({ mut list => cancel_login(mut list, agent, me.id, ask.attempt, at)? }) } catch { r => fail turned_away(r) }
     }
 
     fn end(agent: str, pass: str) -> () fails { http.Answered } {
-        let me: Member = keeper_only(pass)?
+        let me: Member = keeper_only(pass, "sign its agents in or out")?
         try { hall.with({ mut list => end_login(mut list, agent, me)? }) } catch { r => fail turned_away(r) }
     }
 }

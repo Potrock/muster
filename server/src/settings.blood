@@ -1,0 +1,419 @@
+/// What people set from the app: how it looks for them, their projects, who is here and where they are
+/// signed in, and the little that the server itself lets its keeper decide.
+///
+/// Whatever makes this machine do something is only for the keeper: the folder a project works in, the
+/// commands that run there, and who gets in. Git is asked in the same guarded way as in [[Lookout.ask]].
+namespace muster
+
+const MAX_NAME: u64 = 60
+const MAX_COMMAND: u64 = 4_000
+const MAX_ACTIONS: u64 = 20
+const MAX_COLOR: i64 = 8
+/// How many folders are shown at once, and how many branches.
+const MAX_PLACES: u64 = 500
+const MAX_BRANCHES: u64 = 200
+/// The API answers one call at a time, so git gets only this long.
+const ASK_MS: i64 = 5_000
+
+// ---- what is remembered ----
+
+/// What the keeper set about the server under `key`, or empty.
+pub fn server_setting(key: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM settings WHERE key = $key".scalar_opt<str>()? ?? ""
+}
+
+priv fn set_server_setting(tx: sql.Tx, key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    if value.len() == 0 { let _ = tx.exec(sql"DELETE FROM settings WHERE key = $key")?; return }
+    let _ = tx.exec(sql"INSERT INTO settings(key, value) VALUES($key, $value) ON CONFLICT(key) DO UPDATE SET value = excluded.value")?
+}
+
+pub fn prefs_of(member: i64) -> muster.wire.Prefs needs { sql.Db } fails { sql.Error } {
+    let kept: str = sql"SELECT prefs FROM members WHERE id = $member".scalar_opt<str>()? ?? ""
+    (try std.json.decode<muster.wire.Prefs>(kept)).ok() ?? muster.wire.Prefs {}
+}
+
+/// How much a member hears of: the more, the higher.
+priv fn news_rank(news: str) -> i64 { if news == "off" { 0 } else if news == "asks" { 1 } else { 2 } }
+
+pub fn set_prefs(member: i64, p: muster.wire.Prefs) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    if p.look != "" && p.look != "light" && p.look != "dark" { fail .Invalid { why: "The look is light, dark or empty." } }
+    if p.text < -2 || p.text > 4 { fail .Invalid { why: "Text is from 2 steps smaller to 4 steps larger." } }
+    if p.send != "" && p.send != "command" { fail .Invalid { why: "What sends a message is command or empty." } }
+    if p.news != "" && p.news != "asks" && p.news != "off" { fail .Invalid { why: "Notifications are asks, off or empty." } }
+    if p.quiet_days < 0 || p.quiet_days > 365 { fail .Invalid { why: "Quiet threads can be put away after 1 to 365 days, or never." } }
+    let kept: str = std.json.encode(p)
+    let louder: bool = news_rank(p.news) > news_rank(prefs_of(member)?.news)
+    let ends: Ends = log_ends()?
+    let at: i64 = now_ms()
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"UPDATE members SET prefs = $kept WHERE id = $member")?
+        // Whoever wants to hear more does not want to hear all that was kept from them until now.
+        if louder { let _ = tx.exec(sql"UPDATE devices SET since = ${ends.events}, board_since = ${ends.board}, since_ms = $at WHERE member_id = $member")? }
+        touch(tx)?
+    })?
+}
+
+pub fn set_server_look(terms: Terms, ask: muster.wire.ServerLook) needs { sql.Db } fails { sql.Error, Refused } {
+    let name: str = short_text(ask.name, "The server's name", MAX_NAME)?
+    if ask.access.len() > 0 {
+        let .Some(wanted) = access_of(ask.access) else { fail Refused.Invalid { why: "Permission is ask, edits or full." } }
+        if wanted.within(terms.limit) != wanted { fail Refused.Invalid { why: "This server does not let agents do that much without asking." } }
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        set_server_setting(tx, "name", name)?
+        set_server_setting(tx, "access", ask.access)?
+        touch(tx)?
+    })?
+}
+
+/// One line that may be empty.
+priv fn short_text(s: str, what: str, max: u64) -> str fails { Refused } {
+    if s.trim().len() == 0 { return "" }
+    let t: str = valid_text(s, what, max)?
+    for c in t.chars() { if c < 32 || c == 127 { fail .Invalid { why: "$what has to be one line of text." } } }
+    t
+}
+
+/// A command for a shell. It may have several lines.
+priv fn command_text(s: str, what: str) -> str fails { Refused } {
+    if s.trim().len() == 0 { return "" }
+    let t: str = valid_text(s, what, MAX_COMMAND)?
+    for c in t.chars() { if c < 32 && c != 9 && c != 10 && c != 13 || c == 127 { fail .Invalid { why: "$what has a character in it that no command can have." } } }
+    t
+}
+
+// ---- projects ----
+
+/// A slug for `name`, which people never type: its letters and digits, with dashes for the rest.
+pub fn slug_of(name: str) -> str {
+    let out: str = ""
+    for c in std.text.ascii_lower_str(name).chars() {
+        if out.len() >= 20 { break }
+        if c >= 97 && c <= 122 || c >= 48 && c <= 57 { std.text.push_scalar(mut out, c) }
+        else if out.len() > 0 && !out.ends_with("-") { out.push("-") }
+    }
+    while out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    if out.len() == 0 { "project" } else { out }
+}
+
+/// Adds a project under a slug of its own. `folder` is the top of a repository, or empty.
+pub fn add_named_project(name: str, folder: str) -> i64 needs { sql.Db } fails { sql.Error, Refused } {
+    let shown: str = short_text(name, "The project name", MAX_NAME)?
+    if shown.len() == 0 { fail .Invalid { why: "The project name is empty." } }
+    let base: str = slug_of(shown)
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let slug: str = base.clone()
+        let n: i64 = 2
+        while tx.scalar<i64>(sql"SELECT count(*) FROM projects WHERE slug = $slug")? > 0 { slug = "$base-$n"; n += 1 }
+        touch(tx)?
+        tx.scalar<i64>(sql"INSERT INTO projects(slug, name, folder) VALUES($slug, $shown, $folder) RETURNING id")?
+    })?
+}
+
+/// Whether `s` is an emoji or up to two letters. What joins or changes others does not count.
+pub fn valid_mark(s: str) -> bool {
+    if s.len() > 40 { return false }
+    let halves: i64 = 0
+    let joined: bool = false
+    for c in s.chars() {
+        if c <= 32 || c >= 127 && c <= 160 || c >= 0x202a && c <= 0x202e || c >= 0x2060 && c <= 0x2069 || c == 0x200b || c == 0xfeff { return false }
+        if c == 0x200d { joined = true; continue }
+        let flag: bool = c >= 0x1f1e6 && c <= 0x1f1ff
+        let adds: bool = c >= 0xfe00 && c <= 0xfe0f || c >= 0x1f3fb && c <= 0x1f3ff || c >= 0xe0020 && c <= 0xe007f || c == 0x20e3 || c >= 0x300 && c <= 0x36f
+        if !adds && !joined { halves += if flag { 1 } else { 2 } }
+        joined = false
+    }
+    halves <= 4
+}
+
+pub fn set_project_look(terms: Terms, id: i64, ask: muster.wire.ProjectLook) needs { sql.Db } fails { sql.Error, Refused } {
+    let name: str = short_text(ask.name, "The project name", MAX_NAME)?
+    if name.len() == 0 { fail .Invalid { why: "The project name is empty." } }
+    if ask.color < 0 || ask.color > MAX_COLOR { fail .Invalid { why: "There are $MAX_COLOR project colours." } }
+    let mark: str = ask.mark.trim()
+    if !valid_mark(mark) { fail .Invalid { why: "A project's mark is an emoji or up to two letters." } }
+    let _ = terms.pick(ask.run, "")?
+    // Without a model there is nothing that the other choices belong to.
+    let run: muster.wire.Run = if ask.run.model.len() > 0 { ask.run.clone() } else { muster.wire.Run { access: ask.run.access.clone() } }
+    let kept: str = if run == (muster.wire.Run {}) { "" } else { std.json.encode(run) }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if tx.exec(sql"UPDATE projects SET name = $name, color = ${ask.color}, mark = $mark, run = $kept WHERE id = $id")? == 0 { fail Refused.Missing }
+        touch(tx)?
+    })?
+}
+
+pub fn actions_of(kept: str) -> Vec<muster.wire.Action> { (try std.json.decode<Vec<muster.wire.Action>>(kept)).ok() ?? [] }
+
+/// Sets where a project's threads work. The folder and the branch have to be there now. What becomes of
+/// them later, the thread that needs them will say.
+pub fn set_project_code(l: Lookout, home: str, id: i64, ask: muster.wire.ProjectCode) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error, Refused } {
+    let _ = project_by_id(id)?
+    let setup: str = command_text(ask.setup, "The setup command")?
+    if ask.actions.len() > MAX_ACTIONS { fail .Invalid { why: "A project has at most $MAX_ACTIONS actions." } }
+    let actions: Vec<muster.wire.Action> = []
+    for a in ask.actions {
+        let (name, command): (str, str) = (short_text(a.name, "The action's name", 40)?, command_text(a.command, "The action's command")?)
+        if name.len() == 0 || command.len() == 0 { fail .Invalid { why: "Every action needs a name and a command." } }
+        actions.push(muster.wire.Action { name, command })
+    }
+    let until: i64 = now_ms() + ASK_MS
+    let folder: str = if ask.folder.trim().len() == 0 { "" } else { repository_at(l, full_path(ask.folder, home)?, until)? }
+    let base: str = ask.base.trim()
+    if folder.len() == 0 && (base.len() > 0 || ask.fresh) { fail .Invalid { why: "Choose a repository first. Without one there is no branch to start from." } }
+    if base.len() > 0 {
+        if !valid_branch(base) { fail .Invalid { why: "That is not the name of a branch." } }
+        if branch_start(l, folder, base, until)?.len() == 0 { fail .Invalid { why: "There is no branch called $base in $folder." } }
+    }
+    if ask.fresh && asked(l, folder, ["config", "--get", "remote.origin.url"], until)?.len() == 0 { fail .Invalid { why: "The repository has no origin to get new commits from." } }
+    let list: str = if actions.len() == 0 { "" } else { std.json.encode(actions) }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if tx.exec(sql"UPDATE projects SET folder = $folder, base = $base, fresh = ${ask.fresh}, setup = $setup, actions = $list WHERE id = $id")? == 0 { fail Refused.Missing }
+        touch(tx)?
+    })?
+}
+
+// ---- repositories and folders ----
+
+/// What git answers in `folder`, or empty when it has no answer.
+priv fn asked(l: Lookout, folder: str, args: [str], until_ms: i64) -> str needs { std.sys.Process, std.sys.Clock } fails { Refused } {
+    try { l.ask(folder, args, until_ms)? ?? "" } catch { Unseen.Unseen { why } => fail Refused.Invalid { why } }
+}
+
+/// The top folder of the git repository at `path`.
+pub fn repository_at(l: Lookout, path: str, until_ms: i64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let real: str = std.sys.Fs.resolve(path) catch { _ => fail Refused.Invalid { why: "There is no folder at $path." } }
+    let there: std.sys.Stat = std.sys.Fs.stat(real) catch { _ => fail Refused.Invalid { why: "There is no folder at $path." } }
+    if !(there.kind is .Dir) { fail .Invalid { why: "$path is not a folder." } }
+    let top: str = asked(l, real, ["rev-parse", "--show-toplevel"], until_ms)?
+    if !top.starts_with("/") || top.contains("\n") { fail .Invalid { why: "$path is not a git repository." } }
+    top
+}
+
+/// Whether git would take `s` for the name of a branch, and for nothing else.
+pub fn valid_branch(s: str) -> bool {
+    if s.len() == 0 || s.len() > 200 || s.starts_with("-") || s.starts_with("/") || s.ends_with("/") || s.ends_with(".") || s == "@" || s == "HEAD" { return false }
+    for bad in ["..", "@{", "//", "/.", ".lock/"] { if s.contains(bad) { return false } }
+    if s.starts_with(".") || s.ends_with(".lock") { return false }
+    for i in 0..s.len() { let b: u8 = s.byte(i); if b <= ' ' || b == 127 || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' { return false } }
+    true
+}
+
+/// The commit that the branch `name` is at: the repository's own or, when it has none, the one last seen
+/// at `origin`. Empty when there is neither.
+priv fn branch_start(l: Lookout, folder: str, name: str, until_ms: i64) -> str needs { std.sys.Process, std.sys.Clock } fails { Refused } {
+    for r in ["refs/heads/$name", "refs/remotes/origin/$name"] {
+        let found: str = asked(l, folder, ["rev-parse", "-q", "--verify", "--end-of-options", "$r^{commit}"], until_ms)?
+        if is_commit(found) { return found }
+    }
+    ""
+}
+
+/// The branches people work on, the one checked out first and then the newest. Muster's own are left out.
+priv fn branches_of(l: Lookout, folder: str, until_ms: i64) -> Vec<str> needs { std.sys.Process, std.sys.Clock } fails { Refused } {
+    let out: Vec<str> = []
+    let here: str = asked(l, folder, ["symbolic-ref", "-q", "--short", "HEAD"], until_ms)?
+    if valid_branch(here) { out.push(here) }
+    for place in ["refs/heads/", "refs/remotes/origin/"] {
+        for line in asked(l, folder, ["for-each-ref", "--sort=-committerdate", "--count=1000", "--format=%(refname)", place.clone()], until_ms)?.lines() {
+            if !line.starts_with(place) || out.len() >= MAX_BRANCHES { continue }
+            let name: str = line[place.len()..].clone()
+            if name.starts_with("muster/") || !valid_branch(name) || out.any({ b => b == name }) { continue }
+            out.push(name)
+        }
+    }
+    out
+}
+
+/// `path` from the top. `~` is the home of whoever runs the server.
+priv fn full_path(path: str, home: str) -> str fails { Refused } {
+    let p: str = path.trim()
+    if p == "" || p == "~" { return home.clone() }
+    if p.starts_with("~/") { return "$home${p[1..]}" }
+    if !p.starts_with("/") || p.contains("\0") { fail .Invalid { why: "Write the whole path of the folder, from / on." } }
+    p
+}
+
+/// The folders at `path`, to choose one from. Hidden ones are left out, and so are links, which could
+/// lead anywhere.
+pub fn places_at(l: Lookout, home: str, path: str) -> muster.wire.Places needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let asked_for: str = full_path(path, home)?
+    let at: str = std.sys.Fs.resolve(asked_for) catch { _ => fail Refused.Invalid { why: "There is no folder at $asked_for." } }
+    let there: std.sys.Stat = std.sys.Fs.stat(at) catch { _ => fail Refused.Invalid { why: "There is no folder at $asked_for." } }
+    if !(there.kind is .Dir) { fail .Invalid { why: "$asked_for is not a folder." } }
+    let until: i64 = now_ms() + ASK_MS
+    let up: str = if at == "/" { "" } else { let cut: u64 = at.rfind("/") ?? 0; if cut == 0 { "/" } else { at[..cut].clone() } }
+    let out: muster.wire.Places = muster.wire.Places { path: at.clone(), up, repo: holds_git(at) }
+    if out.repo { out.branches = branches_of(l, at, until) catch { _ => [] } }
+    let found: Vec<std.sys.DirEntry> = std.sys.Fs.list(at) catch { _ => { out.note = "Muster may not look into this folder."; return out } }
+    let names: Vec<str> = [f.name.clone() for f in found if f.kind is .Dir && !f.name.starts_with(".")]
+    names.sort_by({ a, b => std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) })
+    for n in names {
+        if out.items.len() == MAX_PLACES { out.note = "These are the first $MAX_PLACES of ${names.len()} folders."; break }
+        out.items.push(muster.wire.Spot { name: n.clone(), repo: holds_git(if at == "/" { "/$n" } else { "$at/$n" }) })
+    }
+    out
+}
+
+/// A working copy has a file there instead of a folder.
+priv fn holds_git(folder: str) -> bool needs { std.sys.Fs } {
+    let there: std.sys.Stat = std.sys.Fs.stat(if folder == "/" { "/.git" } else { "$folder/.git" }) catch { _ => return false }
+    there.kind is .Dir || there.kind is .File
+}
+
+// ---- where somebody is signed in ----
+
+@derive(sql.Row, Eq, Show)
+struct SessionRow { id: i64, device: str, since_ms: i64, here: bool, push: bool }
+
+/// Where `member` is signed in, the newest first. `session` is the one that asks.
+pub fn devices_of(member: i64, session: str) -> Vec<muster.wire.SignedIn> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let ours: str = key_hash(session)
+    let at: i64 = now_ms()
+    let rows: Vec<SessionRow> = sql"SELECT s.rowid AS id, s.device, s.since_ms, (s.id_hash = $ours) AS here, EXISTS (SELECT 1 FROM devices d WHERE d.session_hash = s.id_hash) AS push FROM sessions s WHERE s.member_id = $member AND s.expires_ms > $at ORDER BY here DESC, s.since_ms DESC, s.rowid DESC".query_as<SessionRow>()?
+    [muster.wire.SignedIn { id: r.id, name: r.device.clone(), since_ms: r.since_ms, here: r.here, push: r.push } for r in rows]
+}
+
+/// Signs one of a member's own devices out, or with 0 all but the one that asks.
+pub fn drop_session(member: i64, id: i64, session: str) needs { sql.Db } fails { sql.Error, Refused } {
+    let ours: str = key_hash(session)
+    let gone: i64 = if id == 0 { sql"DELETE FROM sessions WHERE member_id = $member AND id_hash != $ours".exec()? } else { sql"DELETE FROM sessions WHERE member_id = $member AND rowid = $id".exec()? }
+    if id != 0 && gone == 0 { fail .Missing }
+    forget_devices()?
+}
+
+// ---- the calls ----
+
+/// What the settings need to know of this server.
+pub struct Premises {
+    pub terms: Terms,
+    /// Where to ask git, and the home of whoever runs the server.
+    pub lookout: Lookout,
+    pub home: str,
+    pub sandbox: bool = false,
+    pub open: bool = false,
+}
+
+priv enum Wish {
+    Prefs { ask: muster.wire.Prefs },
+    Server { ask: muster.wire.ServerLook },
+    Add { ask: muster.wire.AddProject },
+    Look { project: i64, ask: muster.wire.ProjectLook },
+    Code { project: i64, ask: muster.wire.ProjectCode },
+    Mark { project: i64, mark: str },
+    Drop { device: i64 },
+}
+
+/// Makes one change. Returns the id of what it made, or 0.
+priv fn grant(me: Member, c: Wish, p: Premises, session: str) -> i64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error, Refused } {
+    match c {
+        .Prefs { ask } => set_prefs(me.id, ask)?,
+        .Server { ask } => set_server_look(p.terms, ask)?,
+        .Add { ask } => {
+            let folder: str = if ask.folder.trim().len() == 0 { "" } else { repository_at(p.lookout, full_path(ask.folder, p.home)?, now_ms() + ASK_MS)? }
+            return add_named_project(ask.name, folder)?
+        },
+        .Look { project, ask } => set_project_look(p.terms, project, ask)?,
+        .Code { project, ask } => set_project_code(p.lookout, p.home, project, ask)?,
+        .Mark { project, mark } => {
+            if mark != "archive" && mark != "restore" { fail Refused.Missing }
+            archive_project(project, mark == "archive")?
+        },
+        .Drop { device } => drop_session(me.id, device, session)?,
+    }
+    0
+}
+
+/// [[grant]] for whoever `pass` belongs to, with refusals turned into answers.
+priv fn change_for(pass: str, c: Wish, p: Premises) -> i64 needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { http.Answered } {
+    let me: Member = reader(pass)?
+    try { grant(me, c, p, token(pass))? } catch { Refused.SignedOut | Refused.Missing | Refused.TooLate => fail no(404, "It is not there any more."), Refused.Invalid { why } => fail no(400, why), e => fail trouble("a setting", "$e") }
+}
+
+/// A new key for `handle`, or one for somebody new when they have a `name`.
+priv fn key_for(handle: str, name: str, keep: str) -> muster.wire.Key needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { http.Answered } {
+    let key: str = try { if name.len() > 0 { add_member(handle, name)? } else { rekey_member(handle, keep)? } } catch {
+        Refused.SignedOut | Refused.Missing | Refused.TooLate => fail no(404, "Nobody here goes by that."),
+        Refused.Invalid { why } => fail no(400, why),
+        std.os.Errno { .. } => fail trouble("a key", "no random bytes"),
+        e => fail trouble("a key", "$e"),
+    }
+    muster.wire.Key { key }
+}
+
+pub layer Study(move p: Premises): muster.wire.Settings needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    fn setup(pass: str) -> muster.wire.Setup fails { http.Answered } {
+        let me: Member = reader(pass)?
+        try {
+            let first: Option<Member> = keeper()?
+            let k: i64 = match first { .Some(m) => m.id, .None => 0 }
+            muster.wire.Setup {
+                may: k == me.id,
+                keeper: match first { .Some(m) => m.name.clone(), .None => "" },
+                server: muster.wire.ServerLook { name: server_setting("name")?, access: server_access(p.terms.access, p.terms.limit)?.word().clone() },
+                people: [muster.wire.Teammate { id: m.id, handle: m.handle.clone(), name: m.name.clone(), keeper: m.id == k } for m in members()?],
+                devices: devices_of(me.id, token(pass))?,
+                limit: p.terms.limit.word().clone(),
+                terminals: match p.terms.terminals { .Nobody => "off", .First => "first", .Everyone => "everyone" },
+                sandbox: p.sandbox,
+                push: p.terms.push,
+                open: p.open,
+            }
+        } catch { e => fail trouble("settings", "$e") }
+    }
+
+    fn set_prefs(pass: str, ask: muster.wire.Prefs) -> () fails { http.Answered } { let _ = change_for(pass, .Prefs { ask: ask.clone() }, p)? }
+
+    fn set_server(pass: str, ask: muster.wire.ServerLook) -> () fails { http.Answered } {
+        let _ = keeper_only(pass, "change the server's settings")?
+        let _ = change_for(pass, .Server { ask: ask.clone() }, p)?
+    }
+
+    fn add_project(pass: str, ask: muster.wire.AddProject) -> muster.wire.Made fails { http.Answered } {
+        if ask.folder.trim().len() > 0 { let _ = keeper_only(pass, "choose the folder a project works in")? }
+        muster.wire.Made { id: change_for(pass, .Add { ask: ask.clone() }, p)? }
+    }
+
+    fn set_look(id: i64, pass: str, ask: muster.wire.ProjectLook) -> () fails { http.Answered } { let _ = change_for(pass, .Look { project: id, ask: ask.clone() }, p)? }
+
+    fn set_code(id: i64, pass: str, ask: muster.wire.ProjectCode) -> () fails { http.Answered } {
+        let _ = keeper_only(pass, "change where a project works and what runs there")?
+        let _ = change_for(pass, .Code { project: id, ask: ask.clone() }, p)?
+    }
+
+    fn mark_project(id: i64, mark: str, pass: str) -> () fails { http.Answered } { let _ = change_for(pass, .Mark { project: id, mark: mark.clone() }, p)? }
+
+    fn places(pass: str, path: str) -> muster.wire.Places fails { http.Answered } {
+        let _ = keeper_only(pass, "look through the server's folders")?
+        try { places_at(p.lookout, p.home, path)? } catch { Refused.Invalid { why } => fail no(400, why), Refused.SignedOut | Refused.Missing | Refused.TooLate => fail missing() }
+    }
+
+    fn add_person(pass: str, ask: muster.wire.NewTeammate) -> muster.wire.Key fails { http.Answered } {
+        let _ = keeper_only(pass, "let people in")?
+        if ask.name.trim().len() == 0 { fail no(400, "The name is empty.") }
+        key_for(ask.handle.trim(), ask.name.trim(), "")?
+    }
+
+    fn new_key(id: i64, pass: str) -> muster.wire.Key fails { http.Answered } {
+        let me: Member = reader(pass)?
+        if id == me.id { return key_for(me.handle, "", token(pass))? }
+        let _ = keeper_only(pass, "give somebody else a new key")?
+        let whose: Option<str> = try { sql"SELECT handle FROM members WHERE id = $id".scalar_opt<str>()? } catch { e => fail trouble("a key", "$e") }
+        key_for(whose ?? "", "", "")?
+    }
+
+    fn drop_device(id: i64, pass: str) -> () fails { http.Answered } { let _ = change_for(pass, .Drop { device: id }, p)? }
+}
+
+const SETTINGS_PATH: str = "/v1/settings"
+
+priv fn settings_router() -> http.Router needs { muster.wire.Settings } fails { http.RouteConflict } { provide { muster.wire.Settings.Http.App } { http.compile_app()? } }
+
+/// Answers what is under `/v1/settings` and leaves everything else to the app it wraps.
+pub layer WithSettings: http.App needs { http.App, muster.wire.Settings } fails { http.RouteConflict } {
+    let ours: http.Router = settings_router()?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let path: str = std.bytes.to_str(req.path()) ?? ""
+        if path == SETTINGS_PATH || path.starts_with("$SETTINGS_PATH/") { provide { muster.wire.Settings.Http.App } { http.dispatch(ours, mut req) } } else { http.App.handle(mut req) }
+    }
+}

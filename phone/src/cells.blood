@@ -1,0 +1,194 @@
+/// What settings are built from: groups of cells on one quiet fill, with a caption over a group and a note under it.
+namespace muster.phone
+
+/// How a group is rounded, and how far its cells keep from its edge.
+const ROUND: f32 = 20.0
+const NEST: f32 = 4.0
+/// Where words in a cell begin, from the edge of the group.
+const IN: f32 = 16.0
+
+// ---- groups ----
+
+/// Cells that belong together.
+@inline
+pub fn cells(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, width: f32, body: |mut ui.View<muster.app.Msg>| -> ()) {
+    v.col(key, ui.Box { w: muster.app.pt(width), style: v.style(ui.Style { bg: .Some(p.l.tint(0.045)), radius: ROUND, corners: .Squircle, pad: ui.Insets.all(NEST) }) }) { mut v => body(mut v) }
+}
+
+/// The hairline between two cells, from where their words begin.
+pub fn rule(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, from: f32) {
+    v.row(key, ui.Box { w: .Fill, h: muster.app.pt(1.0), pad: ui.Insets { left: from - NEST, right: IN - NEST } }) { mut v => v.rect("l", ui.Box { w: .Fill, h: muster.app.pt(1.0), style: v.style(ui.Style { bg: .Some(p.l.line) }) }) }
+}
+
+/// Where the words of a cell with something in front of them begin.
+const AFTER: f32 = 50.0
+
+/// The name over a group.
+pub fn caption(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, name: str) {
+    v.row(key, ui.Box { h: muster.app.pt(p.z(34.0)), align: .End, pad: ui.Insets { left: IN } }) { mut v => muster.app.words(mut v, "t", name, p.z(14.0), muster.app.MEDIUM, p.l.soft) }
+}
+
+/// A quiet sentence under a group.
+pub fn note(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, text: str, width: f32) {
+    v.row(key, ui.Box { w: muster.app.pt(width), pad: ui.Insets { left: IN, top: 1.0 } }) { mut v => say(mut v, p, "t", text, 13.5, p.l.faint, width - 2.0 * IN) }
+}
+
+priv fn cell_style(p: Pen, lit: bool, pressed: bool) -> ui.Style {
+    ui.Style { radius: ROUND - NEST, corners: .Squircle, pad: ui.Insets.xy(IN - NEST, 0.0), bg: if lit { .Some(p.l.tint(0.1)) } else { .None }, pressed_bg: if pressed { .Some(p.l.tint(0.1)) } else { .None } }
+}
+
+/// How far down a name and its value share one line, and what each gets. The name stays whole for as long as it
+/// can, and a value with no room to say anything is left out.
+priv fn share(mut v: ui.View<muster.app.Msg>, p: Pen, name: str, value: str, room: f32) -> (f32, f32) {
+    let nw: f32 = std.f32.ceil(v.measure_text(name, ui.Font.sized(p.z(16.0), muster.app.REGULAR))) + 1.0
+    if value.len() == 0 { return (if nw < room { nw } else { room }, 0.0) }
+    let vw: f32 = std.f32.ceil(v.measure_text(value, ui.Font.sized(p.z(15.0), muster.app.REGULAR))) + 1.0
+    if nw + 12.0 + vw <= room { return (nw, vw) }
+    let left: f32 = room - nw - 12.0
+    if left >= p.z(56.0) { return (nw, left) }
+    // Two long ones have half each.
+    if nw > room * 0.6 && vw > room * 0.4 { return (room * 0.55, room * 0.45 - 12.0) }
+    (if nw < room { nw } else { room }, 0.0)
+}
+
+/// A cell that leads somewhere: a mark, its name, what holds there now and an arrow.
+pub fn leads(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, name: str, value: str, width: f32, lit: bool, move msg: muster.app.Msg, sign: |mut ui.View<muster.app.Msg>| -> ()) {
+    let l: muster.app.Look = p.l
+    v.row(key, ui.Box { w: muster.app.pt(width - 2.0 * NEST), h: muster.app.pt(p.z(50.0)), align: .Center, style: v.style(cell_style(p, lit, true)) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if lit { ui.SELECTED } else { 0 }, if value.len() > 0 { "$name, $value" } else { name })
+        v.row("sign", ui.Box { w: muster.app.pt(AFTER - IN), h: .Fill, align: .Center }) { mut v => sign(mut v) }
+        let room: f32 = width - AFTER - IN - 20.0
+        let (nw, vw): (f32, f32) = share(mut v, p, name, value, room)
+        muster.app.line(mut v, "t", name, p.z(16.0), muster.app.REGULAR, l.text, nw)
+        v.space()
+        if vw > 0.0 { muster.app.line(mut v, "v", value, p.z(15.0), muster.app.REGULAR, l.soft, vw) }
+        v.spacer("s", muster.app.pt(6.0), muster.app.pt(1.0))
+        muster.app.icon(mut v, "go", .Chevron, 14.0, l.faint)
+    }
+}
+
+/// A cell that only says something.
+pub fn says(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, name: str, value: str, width: f32) {
+    let l: muster.app.Look = p.l
+    let room: f32 = width - 2.0 * IN
+    let nw: f32 = std.f32.ceil(v.measure_text(name, ui.Font.sized(p.z(16.0), muster.app.REGULAR))) + 1.0
+    let vw: f32 = std.f32.ceil(v.measure_text(value, ui.Font.sized(p.z(15.0), muster.app.REGULAR))) + 1.0
+    // What does not fit next to its name goes under it, whole.
+    if nw + 14.0 + vw > room {
+        v.col(key, ui.Box { w: muster.app.pt(width - 2.0 * NEST), gap: 2.0, style: v.style(ui.Style { pad: ui.Insets.xy(IN - NEST, 11.0) }) }) { mut v =>
+            say(mut v, p, "t", name, 16.0, l.text, room)
+            say(mut v, p, "v", value, 14.5, l.soft, room)
+        }
+        return
+    }
+    v.row(key, ui.Box { w: muster.app.pt(width - 2.0 * NEST), h: muster.app.pt(p.z(48.0)), align: .Center, style: v.style(cell_style(p, false, false)) }) { mut v =>
+        muster.app.words(mut v, "t", name, p.z(16.0), muster.app.REGULAR, l.text)
+        v.space()
+        muster.app.words(mut v, "v", value, p.z(15.0), muster.app.REGULAR, l.soft)
+    }
+}
+
+/// One of a few of which one holds, with a tick at the one that does.
+pub fn ticks(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, name: str, about: str, on: bool, width: f32, move msg: muster.app.Msg) {
+    let l: muster.app.Look = p.l
+    let room: f32 = width - 2.0 * IN - 30.0
+    v.row(key, ui.Box { w: muster.app.pt(width - 2.0 * NEST), min_h: p.z(50.0), align: .Center, style: v.style(ui.Style { ..cell_style(p, false, true) }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if on { ui.SELECTED } else { 0 }, if about.len() > 0 { "$name. $about" } else { name })
+        v.col("what", ui.Box { w: muster.app.pt(room), gap: 1.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+            say(mut v, p, "t", name, 16.0, l.text, room)
+            if about.len() > 0 { say(mut v, p, "a", about, 14.0, l.soft, room) }
+        }
+        v.space()
+        if on { muster.app.icon(mut v, "g", .Check, 18.0, l.accent) }
+    }
+}
+
+/// Something that is on or off.
+pub fn flips(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, name: str, about: str, on: bool, width: f32, move msg: muster.app.Msg) {
+    let l: muster.app.Look = p.l
+    let room: f32 = width - 2.0 * IN - 64.0
+    v.row(key, ui.Box { w: muster.app.pt(width - 2.0 * NEST), min_h: p.z(52.0), align: .Center, style: v.style(cell_style(p, false, true)) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if on { ui.CHECKED } else { 0 }, "$name, ${if on { "on" } else { "off" }}")
+        v.col("what", ui.Box { w: muster.app.pt(room), gap: 1.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+            say(mut v, p, "t", name, 16.0, l.text, room)
+            if about.len() > 0 { say(mut v, p, "a", about, 14.0, l.soft, room) }
+        }
+        v.space()
+        v.row("track", ui.Box { w: muster.app.pt(50.0), h: muster.app.pt(30.0), align: .Center, justify: if on { .End } else { .Start }, style: v.style(ui.Style { corners: .Capsule, pad: ui.Insets.all(3.0), bg: .Some(if on { l.accent } else { l.tint(0.16) }), animate: true }) }) { mut v =>
+            v.rect("knob", ui.Box { w: muster.app.pt(24.0), h: muster.app.pt(24.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0)), animate: true, shadow_blur: 4.0, shadow_dy: 1.0, shadow_alpha: 0.2 }) })
+        }
+    }
+}
+
+/// How wide what is said in front of a box to type in is.
+const LABEL: f32 = 92.0
+
+/// A cell to type in, with its name in front.
+pub fn types(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, key: str, name: str, field: Field, hint: str, width: f32) {
+    let front: f32 = if name.len() > 0 { p.z(LABEL) } else { 0.0 }
+    v.row(key, ui.Box { w: muster.app.pt(width - 2.0 * NEST), h: muster.app.pt(p.z(50.0)), align: .Center, style: v.style(cell_style(p, false, false)) }) { mut v =>
+        if name.len() > 0 { v.row("n", ui.Box { w: muster.app.pt(front) }) { mut v => muster.app.line(mut v, "t", name, p.z(16.0), muster.app.REGULAR, p.l.text, front - 8.0) } }
+        typed(mut v, p, ph, field, hint, width - 2.0 * IN - front, p.z(26.0))
+    }
+}
+
+/// A cell that does something, in the colour of what can be done.
+pub fn does(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, name: str, glyph: Option<muster.app.Glyph>, ink: ui.Color, width: f32, move msg: muster.app.Msg) {
+    v.row(key, ui.Box { w: muster.app.pt(width - 2.0 * NEST), h: muster.app.pt(p.z(50.0)), align: .Center, style: v.style(cell_style(p, false, true)) }) { mut v =>
+        v.on_click(move msg)
+        let front: f32 = if glyph is .Some(_) { AFTER - IN } else { 0.0 }
+        if glyph is .Some(g) { v.row("sign", ui.Box { w: muster.app.pt(front), align: .Center }) { mut v => muster.app.icon(mut v, "g", g, 18.0, ink) } }
+        muster.app.line(mut v, "t", name, p.z(16.0), muster.app.REGULAR, ink, width - 2.0 * IN - front)
+    }
+}
+
+/// Up to two lines, the last one ending in … when there is more.
+priv fn name_lines(mut v: ui.View<muster.app.Msg>, text: str, font: ui.Font, w: f32) -> Vec<str> {
+    let spans: Vec<muster.app.Span> = muster.app.break_lines(mut v, text, font, w)
+    if spans.len() < 2 { return [text.clone()] }
+    let rest: str = text[spans[1].from..text.len()].clone()
+    [text[spans[0].from..spans[0].to].trim_end().clone(), muster.app.elide(mut v, rest, font, w)]
+}
+
+/// Somebody or something with two lines about it, and a small button at the end unless that has no words.
+pub fn tells_of(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, name: str, about: str, action: str, width: f32, open: Option<muster.app.Msg>, move msg: muster.app.Msg, sign: |mut ui.View<muster.app.Msg>| -> ()) {
+    let l: muster.app.Look = p.l
+    let font: ui.Font = ui.Font.sized(p.z(14.0), muster.app.MEDIUM)
+    let end: f32 = if action.len() > 0 { std.f32.ceil(v.measure_text(action, font)) + 26.0 + 10.0 } else if open is .Some(_) { 20.0 } else { 0.0 }
+    let front: f32 = AFTER - IN + 6.0
+    let room: f32 = width - 2.0 * IN - front - end
+    v.row(key, ui.Box { w: muster.app.pt(width - 2.0 * NEST), min_h: p.z(62.0), align: .Center, style: v.style(cell_style(p, false, open is .Some(_))) }) { mut v =>
+        if open is .Some(m) { v.on_click(m.clone()) }
+        v.row("sign", ui.Box { w: muster.app.pt(front), align: .Center }) { mut v => sign(mut v) }
+        v.col("what", ui.Box { w: muster.app.pt(room), gap: 2.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+            let rows: Vec<str> = name_lines(mut v, name, ui.Font.sized(p.z(16.0), muster.app.REGULAR), room)
+            for i in 0..rows.len() { muster.app.line(mut v, "t$i", rows[i], p.z(16.0), muster.app.REGULAR, l.text, room) }
+            if about.len() > 0 { muster.app.line(mut v, "a", about, p.z(13.5), muster.app.REGULAR, l.soft, room) }
+        }
+        v.space()
+        if action.len() > 0 {
+            // A thumb gets more room than is drawn.
+            v.row("do", ui.Box { w: .Hug, h: muster.app.pt(p.z(TOUCH)), align: .Center }) { mut v =>
+                v.on_click(move msg)
+                v.describe(0, "$action, $name")
+                v.row("in", ui.Box { w: .Hug, h: muster.app.pt(p.z(32.0)), align: .Center, style: v.style(ui.Style { corners: .Capsule, bg: .Some(l.tint(0.08)), pad: ui.Insets.xy(13.0, 0.0) }) }) { mut v => muster.app.words(mut v, "t", action, p.z(14.0), muster.app.MEDIUM, l.text) }
+            }
+        } else if open is .Some(_) { muster.app.icon(mut v, "go", .Chevron, 14.0, l.faint) }
+    }
+}
+
+/// A project's own square: its emoji or letters, or its first letter, on a breath of its colour.
+pub fn crest(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, project: muster.wire.Project, size: f32) {
+    let ink: ui.Color = muster.app.hue(muster.app.hue_of(project), p.l.dark)
+    let own: bool = project.mark.trim().len() > 0
+    let text: str = if own { project.mark.trim().clone() } else { muster.app.initials(project.name) }
+    v.row(key, ui.Box { w: muster.app.pt(size), h: muster.app.pt(size), align: .Center, justify: .Center, style: v.style(ui.Style { radius: size * 0.3, corners: .Squircle, bg: .Some(ink.with_alpha(if p.l.dark { 0.2 } else { 0.24 })) }) }) { mut v =>
+        muster.app.words(mut v, "t", text, size * (if own { 0.48 } else { 0.38 }), muster.app.SEMIBOLD, p.l.text)
+        // The name is next to it.
+        v.decorative()
+    }
+    v.decorative()
+}

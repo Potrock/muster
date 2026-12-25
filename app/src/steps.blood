@@ -228,7 +228,7 @@ fn turn_head(mut v: ui.View<Msg>, l: Look, g: Gauge, label: str, note: str, w: f
 /// The work of a turn that has ended, behind one line. `latest` is the turn nothing has followed: when
 /// that one was cut short, its work is what there is to read, so it starts out open.
 pub fn past_turn(mut v: ui.View<Msg>, l: Look, g: Gauge, s: State, end: muster.wire.Entry, work: [muster.wire.Entry], latest: bool, w: f32) {
-    let shown: bool = s.unfolded.contains(end.id) != (latest && end.kind != "finish")
+    let shown: bool = s.unfolded.contains(end.id) != (s.desk.prefs.unfolded || (latest && end.kind != "finish"))
     let all: Vec<StepDone> = [StepDone { e: e.clone() } for e in work if e.kind != "reply" && !stands_alone(e)]
     v.col("f${end.id}", ui.Box { w: pt(w), gap: 10.0 }) { mut v =>
         v.col("head", ui.Box { w: pt(w) }) { mut v =>

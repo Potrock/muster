@@ -333,7 +333,7 @@ pub struct Pick {
 pub struct Terms {
     /// The usual one first.
     pub agents: Vec<Agent>,
-    /// What threads start with.
+    /// What threads start with, unless the keeper has set something else in the app.
     pub access: Access = .Ask,
     /// The most that anyone can give an agent.
     pub limit: Access = .Full,
@@ -374,20 +374,65 @@ pub fn Terms.pick(t: Terms, run: muster.wire.Run, agent: str) -> Pick needs { sq
     Pick { agent: m.agent.clone(), model: m.id.clone(), effort: run.effort.clone(), fast: run.fast, access: run.access.clone() }
 }
 
+/// What agents may do where nobody chose: what the keeper set in the app or, until then, `usual`, which
+/// is how the server was started. It is looked up each time, so a change counts at once.
+pub fn server_access(usual: Access, limit: Access) -> Access needs { sql.Db } fails { sql.Error } {
+    (access_of(server_setting("access")?) ?? usual).within(limit)
+}
+
+/// A choice from earlier as far as it can still be had: nothing when the model is gone, and without a
+/// level or a speed that it no longer has.
+priv fn fitted(run: muster.wire.Run, all: [Model]) -> Option<muster.wire.Run> {
+    for m in all {
+        if m.key() != run.model { continue }
+        return .Some(muster.wire.Run { model: run.model.clone(), effort: if m.levels().any({ e => e == run.effort }) { run.effort.clone() } else { m.effort.clone() }, fast: run.fast && m.fast.len() > 0 })
+    }
+    .None
+}
+
+/// A choice as it was stored. Nothing readable is no choice.
+pub fn run_of(kept: str) -> muster.wire.Run { (try std.json.decode<muster.wire.Run>(kept)).ok() ?? muster.wire.Run {} }
+
 /// What a member's next thread starts with: the model they chose last, if it can still be had.
 pub fn Terms.usual(t: Terms, member: i64) -> muster.wire.Run needs { sql.Db } fails { sql.Error } {
     let last: str = sql"SELECT usual FROM members WHERE id = $member".scalar_opt<str>()? ?? ""
-    let run: muster.wire.Run = (try std.json.decode<muster.wire.Run>(last)).ok() ?? muster.wire.Run {}
     let all: Vec<Model> = models_of(t.agents)?
-    let out: muster.wire.Run = muster.wire.Run { access: t.access.word() }
-    if all.len() == 0 { return out }
-    if all.find({ m => m.key() == run.model }) is .Some(m) {
-        out.model = run.model.clone()
-        out.effort = if m.levels().any({ e => e == run.effort }) { run.effort.clone() } else { m.effort.clone() }
-        out.fast = run.fast && m.fast.len() > 0
-    } else { out.model = all[0].key(); out.effort = all[0].effort.clone() }
+    let out: muster.wire.Run = fitted(run_of(last), all) ?? (if all.len() == 0 { muster.wire.Run {} } else { muster.wire.Run { model: all[0].key(), effort: all[0].effort.clone() } })
+    out.access = server_access(t.access, t.limit)?.word().clone()
     out
 }
+
+/// What something new in `project` starts with: what was asked for or, where nobody named a model or an
+/// agent, what the project says, and after that what the member used last. Where nobody chose what the
+/// agent may do, that stays open, and the server's own setting counts from turn to turn.
+pub fn Terms.start(t: Terms, member: i64, project: i64, run: muster.wire.Run, agent: str) -> Pick needs { sql.Db } fails { sql.Error, Refused } {
+    if run.model.len() > 0 || agent.len() > 0 { return t.pick(run, agent)? }
+    let said: muster.wire.Run = run_of(sql"SELECT run FROM projects WHERE id = $project".scalar_opt<str>()? ?? "")
+    let next: muster.wire.Run = fitted(said, models_of(t.agents)?) ?? t.usual(member)?
+    next.access = if run.access.len() > 0 { run.access.clone() } else { match access_of(said.access) { .Some(a) => a.within(t.limit).word().clone(), .None => "" } }
+    t.pick(next, "")?
+}
+
+/// The same for a thread that an agent or the board opens, where nobody is there to choose: nothing when
+/// neither the project nor `owner` has a model that is still offered. `agent` is who should work on it;
+/// `only` rules out that the project puts another one there.
+pub fn unchosen(tx: sql.Tx, project: i64, owner: i64, agent: str, only: bool) -> Option<Pick> needs { sql.Db } fails { sql.Error } {
+    let said: muster.wire.Run = run_of(tx.scalar_opt<str>(sql"SELECT run FROM projects WHERE id = $project")? ?? "")
+    let last: muster.wire.Run = run_of(tx.scalar_opt<str>(sql"SELECT usual FROM members WHERE id = $owner")? ?? "")
+    for (run, bound) in [(said.clone(), only), (last, true)] {
+        let parts = run.model.split_once("/") catch { _ => continue }
+        let (who, id): (str, str) = (parts.before.clone(), parts.after.clone())
+        if bound && who != agent { continue }
+        let known: Vec<Model> = tx.query_as<Model>(sql"SELECT ${sql.frag(MODEL_COLUMNS)} WHERE agent = $who AND id = $id AND agent IN (SELECT id FROM crew)")?
+        let .Some(f) = fitted(run, known) else { continue }
+        return .Some(Pick { agent: who, model: id, effort: f.effort, fast: f.fast, access: careful(said.access) })
+    }
+    if careful(said.access).len() > 0 { return .Some(Pick { agent: agent.clone(), access: careful(said.access) }) }
+    .None
+}
+
+/// More than the server gives by itself is for people to allow, one thread at a time.
+priv fn careful(access: str) -> str { if access == "ask" { access.clone() } else { "" } }
 
 /// Remembers a member's choice for their next thread. What an agent may do is chosen anew each time.
 pub fn remember_run(member: i64, run: muster.wire.Run) needs { sql.Db } fails { sql.Error } {
@@ -411,7 +456,7 @@ pub fn choose_run(member: i64, thread: i64, p: Pick, terms: Terms) needs { sql.D
         touch(tx)?
     })?
     let .Some(turn) = active_turn(thread)? else { return }
-    if !(granted(p.access, turn.hops, terms.access, terms.limit) is .Full) { return }
+    if !(granted(p.access, turn.hops, server_access(terms.access, terms.limit)?, terms.limit) is .Full) { return }
     for a in open_approvals(thread)? {
         // An agent that wants to know something, or to send something out, still waits for a person.
         if !a.permission || a.offers().len() > 0 { continue }
@@ -431,8 +476,8 @@ pub fn run_words(t: Thread, agent: str, model: Option<Model>) -> str {
 
 /// How much an agent may do in this turn without asking. Work that came from another agent, and not from
 /// a person, gets no more than the server gives by itself.
-pub fn reach(t: Thread, turn: Turn, office: Office) -> Access {
-    granted(t.access, turn.hops, office.access, office.limit)
+pub fn reach(t: Thread, turn: Turn, office: Office) -> Access needs { sql.Db } fails { sql.Error } {
+    granted(t.access, turn.hops, server_access(office.access, office.limit)?, office.limit)
 }
 
 /// The same from its parts: what the thread was given, how far the work is from a person, and the

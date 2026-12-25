@@ -37,9 +37,9 @@ fn channel(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
     page(mut v, p, p.top + HEAD + 14.0, room, 12.0) { mut v =>
         say(mut v, p, "sub", muster.app.channel_line(s, here), 14.5, p.l.soft, p.col())
         if s.watch_form && one { watchers(mut v, p, ph) }
-        if one && here is .None && s.desk.projects.len() > 0 {
+        if one && here is .None && s.projects().len() > 0 {
             heading(mut v, p, "l", "Agents here work in")
-            let list: Vec<Chip> = [Chip { key: "p${j.id}", label: j.name.clone(), on: s.into == j.id, msg: .ChooseProject(j.id), project: j.id } for j in s.desk.projects]
+            let list: Vec<Chip> = [Chip { key: "p${j.id}", label: j.name.clone(), on: s.into == j.id, msg: .ChooseProject(j.id), project: muster.app.hue_of(j) } for j in s.projects()]
             chips(mut v, p, "into", list, p.col())
         }
         topics(mut v, p, ph, !one, "Nothing here yet.")

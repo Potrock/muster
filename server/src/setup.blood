@@ -1,0 +1,179 @@
+/// How a thread's own copy of a project's code comes about: which commit it starts from, and the command
+/// that gets it ready before the agent begins.
+namespace muster
+
+/// How a project wants it.
+@derive(sql.Row, Eq, Show)
+pub struct Recipe {
+    pub folder: str,
+    /// The branch to start from, or empty for what is checked out.
+    pub base: str,
+    pub fresh: bool,
+    pub setup: str,
+}
+
+pub fn recipe_of(project: i64) -> Recipe needs { sql.Db } fails { sql.Error } {
+    sql"SELECT folder, base, fresh, setup FROM projects WHERE id = $project".query_one<Recipe>()?
+}
+
+/// How long `origin` may take to answer, and the setup command to finish.
+const FETCH_MS: i64 = 60_000
+const SETUP_MS: i64 = 600_000
+
+// ---- where it starts ----
+
+/// Gets the newest commits of the branch `$2`, or of the one checked out, into a name of Muster's own.
+/// What the repository itself knows of `origin` stays as it was.
+const FETCH: str = r#"cd "$1" || exit 1
+b=$2; [ -n "$b" ] || b=$(git symbolic-ref -q --short HEAD) || { echo "No branch is checked out there." >&2; exit 1; }
+exec git fetch -q --no-tags --no-write-fetch-head --refmap= origin "+refs/heads/$b:$3""#
+
+/// Prints the commit to start from: what was fetched, unless the branch here has all of that and more.
+/// Prints nothing when nobody has committed yet, and fails when the branch `$2` is gone.
+const START: str = r#"cd "$1" || exit 1
+b=$2; [ -n "$b" ] || b=$(git symbolic-ref -q --short HEAD)
+at() { git rev-parse -q --verify --end-of-options "$1^{commit}"; }
+if [ -n "$b" ]; then ours=$(at "refs/heads/$b" || at "refs/remotes/origin/$b"); else ours=$(at HEAD); fi
+if new=$(at "$3"); then git update-ref -d "$3"; git merge-base --is-ancestor "$new" "${ours:-none}" 2>/dev/null || ours=$new; fi
+[ -n "$ours" ] || [ -z "$2" ] || exit 3
+echo "$ours""#
+
+/// The commit that new work in a project starts from, and what to tell the thread when that may not be
+/// the newest.
+priv fn start_of(office: Office, turn: Turn, r: Recipe) -> (str, str) needs { sql.Db, std.sys.Process } fails { sql.Error, Blocked } {
+    let name: str = "refs/muster/start-${turn.thread_id}"
+    let late: str = ""
+    if r.fresh {
+        show(turn.id, "Getting the newest commits")?
+        let got: Ran = at_home(FETCH, [r.folder.clone(), r.base.clone(), name.clone()], office.env, 20_000, FETCH_MS) catch { Blocked { .. } => Ran { output: "", errors: "It did not answer in time.", exit: 1 } }
+        if got.exit != 0 { late = "Muster could not get the newest commits${if r.base.len() > 0 { " of ${r.base}" } else { "" }} from origin, so this thread starts from what was there already. ${one_line(got.errors, 300)}" }
+        show(turn.id, "")?
+    }
+    let found: Ran = at_home(START, [r.folder.clone(), r.base.clone(), name], office.env, 20_000)?
+    if found.exit == 3 { fail stuck("The branch ${r.base}, which this project's threads start from, is not in its repository any more. Choose another one in the project's settings.") }
+    if found.exit != 0 { fail stuck("Muster could not read ${r.folder}: ${one_line(found.errors, 300)}") }
+    (if is_commit(found.output) { found.output } else { "" }, late.trim())
+}
+
+/// Notes that the working copy about to be made still needs the setup command.
+priv fn owe_setup(thread: i64, r: Recipe) needs { sql.Db } fails { sql.Error } {
+    if r.setup.len() > 0 { let _ = sql"UPDATE threads SET setup = 1 WHERE id = $thread".exec()? }
+}
+
+// ---- getting it ready ----
+
+/// How the setup command went.
+@derive(Eq, Show)
+priv enum Prepared {
+    /// The agent can begin. `why` says what went wrong, if something did, and `last` what the command
+    /// printed before.
+    Ready { why: str, last: str = "" },
+    /// Somebody stopped the turn. The command runs again before the next one.
+    Halted,
+    /// The server is closing, and leaves everything to the next one.
+    Closing,
+}
+
+/// The last lines of the file `$1`, without colours and without what a progress bar has painted over.
+const LAST_LINES: str = r#"tail -c 6000 "$1" 2>/dev/null | tr '\r' '\n' | LC_ALL=C sed "s/$(printf '\033')\[[0-9;?]*[A-Za-z]//g" | grep -v '^[[:space:]]*$' | tail -n 12"#
+
+/// Starts the command `$1` in a sandbox and comes back at once.
+const SETUP_AWAY: str = r#"mkdir -p .muster && rm -f .muster/setup.end .muster/setup.log && cd work || exit 1
+nohup bash -c 'bash -c "$1" > ../.muster/setup.log 2>&1; echo $? > ../.muster/setup.end' muster "$1" > /dev/null 2>&1 < /dev/null &
+echo $! > ../.muster/setup.pid"#
+
+/// Prints how it ended, `running`, or `gone` when it was cut off.
+const SETUP_LOOK: str = r#"cd .muster || exit 1; kill -0 "$(cat setup.pid)" 2>/dev/null && [ ! -f setup.end ] && { echo running; exit 0; }
+cat setup.end 2>/dev/null || echo gone"#
+
+priv fn stop_wanted(turn: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT stop_requested FROM turns WHERE id = $turn".scalar<bool>()?
+}
+
+/// Runs the project's setup command in a working copy that has not had it yet, for people to see. If it
+/// fails, the thread is told, and the agent goes on without it.
+priv fn prepare(office: Office, turn: Turn, r: Recipe, post: Station) -> Prepared needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs, Hands } fails { sql.Error } {
+    if r.folder.len() == 0 || !sql"SELECT setup FROM threads WHERE id = ${turn.thread_id}".scalar<bool>()? { return .Ready { why: "" } }
+    // It may have been taken out of the settings since.
+    let end: Prepared = if r.setup.len() == 0 { .Ready { why: "" } } else {
+        show(turn.id, "Setting up")?
+        match post.place { .Some(p) => prepare_away(turn, r.setup, p)?, .None => prepare_here(office, turn, r.setup, post.folder)? }
+    }
+    let .Ready { why, last } = end else { return end }
+    let _ = sql"UPDATE threads SET setup = 0 WHERE id = ${turn.thread_id}".exec()?
+    if r.setup.len() > 0 { show(turn.id, "")? }
+    if why.len() > 0 { tell_trouble(turn.thread_id, "The project's setup command $why, so the agent went on without it.${if last.trim().len() > 0 { " It said last:\n${clip(last.trim(), 2_000)}" } else { "" }}")? }
+    end
+}
+
+/// Puts something in a thread that went wrong but did not end the turn.
+priv fn tell_trouble(thread: i64, words: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () { let _ = record(tx, Note { thread, kind: "trouble-note", body: words.clone() })? })?
+}
+
+/// On this machine. The command has a group of its own, and nothing it started outlives it.
+priv fn prepare_here(office: Office, turn: Turn, command: str, folder: str) -> Prepared needs { sql.Db, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { sql.Error } {
+    let log: str = "${office.work}/setup-${turn.thread_id}.log"
+    defer { std.sys.Fs.remove(log) ?? () }
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    for a in ["-c", "exec /bin/sh -c \"$$1\" > \"$$2\" 2>&1 < /dev/null", "sh", command.clone(), log.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, folder)
+    cmd.env = .Some(office.env.clone())
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { kind, .. } => return .Ready { why: "could not be started: $kind" } }
+    let pid: str = "${child.pid()}"
+    let until: i64 = now_ms() + SETUP_MS
+    let end: Option<Prepared> = .None
+    let exit: i64 = -1
+    try {
+        // If this server is cut off, the next one finds it by this.
+        let mark: str = "$pid ${started(pid)}"
+        let _ = sql"UPDATE turns SET child = $mark WHERE id = ${turn.id}".exec()?
+        loop {
+            if child.wait_within(TICK_NS)? is .Some(done) { exit = if done is .Code { code } { code.to_i64() } else { -1 }; break }
+            if std.tasks.scope_cancelled() { end = .Some(.Closing); break }
+            if stop_wanted(turn.id)? { end = .Some(.Halted); break }
+            if now_ms() > until { end = .Some(.Ready { why: "took longer than ${SETUP_MS / 60_000} minutes and was ended" }); break }
+        }
+    } catch {
+        std.sys.IoError { .. } => {},
+        e => { fell([pid.clone()]); child.abort(); fail e },
+    }
+    if end is .Some(.Closing) { std.sys.Clock.sleep(std.time.millis(20_000)); child.abort(); return .Closing }
+    if end is .Some(_) { fell([pid.clone()]) }
+    child.abort()
+    let _ = at_home("kill -s TERM -- \"-$$1\" 2> /dev/null; exit 0", [pid], office.env, 100, 5_000) catch { Blocked { .. } => Ran { output: "", errors: "", exit: 0 } }
+    let _ = sql"UPDATE turns SET child = '' WHERE id = ${turn.id}".exec()?
+    if end is .Some(.Halted) { return .Halted }
+    if exit == 0 { return .Ready { why: "" } }
+    let last: str = (at_home(LAST_LINES, [log.clone()], office.env, 20_000, 5_000) catch { Blocked { .. } => Ran { output: "", errors: "", exit: 0 } }).output
+    let how: str = match end { .Some(.Ready { why, .. }) => why, _ => if exit > 0 { "failed with exit code $exit" } else { "was cut off" } }
+    .Ready { why: how, last }
+}
+
+/// In the thread's sandbox. Whoever leaves the sandbox ends what still runs there.
+priv fn prepare_away(turn: Turn, command: str, at: Place) -> Prepared needs { sql.Db, std.sys.Clock, Hands } fails { sql.Error } {
+    let place: Place = at.clone()
+    let until: i64 = now_ms() + SETUP_MS
+    try {
+        let order: Order = script(SETUP_AWAY, [command.clone()], 30_000)
+        order.env = [(TURN_MARK.clone(), "${turn.id}")]
+        let begun: Ran = run_awake(mut place, order)?
+        if begun.exit != 0 { return .Ready { why: "could not be started", last: begun.errors } }
+        let how: str = ""
+        loop {
+            let now: str = run_awake(mut place, script(SETUP_LOOK, [], 20_000))?.output.trim()
+            if now == "0" { return .Ready { why: "" } }
+            if now != "running" { how = if now == "gone" || now.len() == 0 { "was cut off" } else { "failed with exit code $now" }; break }
+            if std.tasks.scope_cancelled() { return .Closing }
+            if stop_wanted(turn.id)? { return .Halted }
+            if now_ms() > until { how = "took longer than ${SETUP_MS / 60_000} minutes and was ended"; leave(place); break }
+            if place.ends_ms - now_ms() < STAY_MS { place.ends_ms = Hands.stay(place, STAY_MS)? }
+            std.sys.Clock.sleep(std.time.millis(1_500))
+        }
+        .Ready { why: how, last: run_awake(mut place, script(LAST_LINES, [".muster/setup.log"], 20_000))?.output }
+    } catch {
+        Adrift.Asleep => .Ready { why: "was cut off, because the thread's sandbox went to sleep" },
+        Adrift.Trouble { why } => .Ready { why: "could not be run", last: why },
+        _ => ?,
+    }
+}

@@ -22,7 +22,7 @@ pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
     sh.window_with(.Main, if waiting > 0 { "Muster ($waiting)" } else { "Muster" }, ui.app.WindowSpec {
         kind: .Standard {
             initial_size: ui.app.Size.new(1240.0, 820.0),
-            min: .Some(ui.app.Size.new(880.0, 560.0)),
+            min: .Some(ui.app.Size.new(MIN_W, 560.0)),
             toolbar: .Unified,
         },
         theme: if s.dark { .Dark } else { .Light },
@@ -108,6 +108,20 @@ fn place_caret(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHo
         let at: ui.ImeCursor = if caret is .Some(c) { ui.ImeCursor.at(c, 0, 0) } else { w.core.ime_cursor }
         let _ = w.set_ime_cursor(at)
     } }
+}
+
+/// Draws everything as large as the person wants it, as far as the window has room for that.
+priv fn fit_text(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    let .Some(ix) = r.find_slot(.Main) else { return }
+    let w: f32 = 0.0
+    if r.take_slot(ix) is .Some(slot) { w = slot.session.scene.vp().w; r.restore_slot(ix, move slot) }
+    if w <= 0.0 { return }
+    // The width is in points of the size that is drawn now.
+    let want: u64 = text_scale(s.desk.prefs.text, w * s.scale.to_f32() / 1000.0)
+    if want == s.scale { return }
+    s.scale = want
+    let _ = r.with_window(.Main) { mut win => { let _ = win.set_ui_scale(want) } }
+    r.invalidate(.Main)
 }
 
 /// Hands the window the pictures that arrived, and lets go of those that are not shown any more.
@@ -213,6 +227,7 @@ priv fn settle(mut r: ui.app.Runner<Win, Msg>, mut s: State, jobs: std.sync.Sink
         s.glazed = .Some(s.dark)
         let _ = r.with_window(.Main) { mut w => { let _ = w.set_glass(ui.GlassKnobs { appearance: if s.dark { .Dark } else { .Light }, glass_opacity: 0.0, frost_opacity: 1.0, ..ui.GlassKnobs.glass(.Regular, 0.0) }) } }
     }
+    fit_text(mut r, mut s)
     // The composer floats over the page and grows with what is written, so the end moves up with it.
     if s.page == .Thread || s.page == .Topic {
         let written: u64 = s.draft.text().len() + (if s.has_strip() { (s.clips_here() + 1) * 1_000_000 } else { 0 })

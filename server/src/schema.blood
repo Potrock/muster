@@ -359,6 +359,28 @@ CREATE TABLE invites (
 );
 """
 
+/// What people can set. `threads.archived_ms` is 0 for a thread that is not put away, and
+/// `threads.setup` is 1 from when a working copy is made until the project's setup command is through.
+const SCHEMA_10: str = """
+ALTER TABLE projects ADD COLUMN color INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN mark TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN run TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN base TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN fresh INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN setup TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN actions TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE threads ADD COLUMN archived_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE threads ADD COLUMN setup INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE members ADD COLUMN prefs TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN device TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN since_ms INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
 @derive(sql.Row, Eq, Show)
 pub struct Id { pub id: i64 }
 
@@ -374,6 +396,18 @@ pub struct Project {
     pub id: i64,
     pub slug: str,
     pub name: str,
+    pub color: i64,
+    pub mark: str,
+    /// What its threads start with, as JSON, or empty.
+    pub run: str,
+    /// The repository its threads work on copies of, or empty. The rest says how such a copy is made.
+    pub folder: str,
+    pub base: str,
+    pub fresh: bool,
+    pub setup: str,
+    /// Commands with names, as a JSON list, or empty.
+    pub actions: str,
+    pub archived: bool,
 }
 
 @derive(sql.Row, Eq, Show)
@@ -411,6 +445,7 @@ pub struct Card {
     pub follows: bool,
     pub pinned: bool,
     pub snoozed: bool,
+    pub archived: bool,
     pub agent: str,
     pub model: str,
     pub effort: str,
@@ -520,8 +555,20 @@ CREATE TRIGGER IF NOT EXISTS board_events_no_update BEFORE UPDATE ON board_event
 CREATE TRIGGER IF NOT EXISTS board_events_no_delete BEFORE DELETE ON board_events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 """
 
-/// Brings the open database up to the current schema.
-pub fn migrate() needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate([sql.Migration { version: 1, name: "first", up: SCHEMA_1 }, sql.Migration { version: 2, name: "agents", up: SCHEMA_2 }, sql.Migration { version: 3, name: "choices", up: SCHEMA_3 }, sql.Migration { version: 4, name: "board", up: SCHEMA_4 }, sql.Migration { version: 5, name: "sandboxes", up: SCHEMA_5 }, sql.Migration { version: 6, name: "models", up: SCHEMA_6 }, sql.Migration { version: 7, name: "push", up: SCHEMA_7 }, sql.Migration { version: 8, name: "trails", up: SCHEMA_8 }, sql.Migration { version: 9, name: "invites", up: SCHEMA_9 }])?
+/// Brings the open database up to the current schema, or only as far as version `last`.
+pub fn migrate(last: i64 = 1_000) needs { sql.Db } fails { sql.Error } {
+    let all: Vec<sql.Migration> = [
+        sql.Migration { version: 1, name: "first", up: SCHEMA_1 },
+        sql.Migration { version: 2, name: "agents", up: SCHEMA_2 },
+        sql.Migration { version: 3, name: "choices", up: SCHEMA_3 },
+        sql.Migration { version: 4, name: "board", up: SCHEMA_4 },
+        sql.Migration { version: 5, name: "sandboxes", up: SCHEMA_5 },
+        sql.Migration { version: 6, name: "models", up: SCHEMA_6 },
+        sql.Migration { version: 7, name: "push", up: SCHEMA_7 },
+        sql.Migration { version: 8, name: "trails", up: SCHEMA_8 },
+        sql.Migration { version: 9, name: "invites", up: SCHEMA_9 },
+        sql.Migration { version: 10, name: "settings", up: SCHEMA_10 },
+    ]
+    let _ = sql.migrate(all.filter({ m => m.version <= last }))?
     sql.exec_script(GUARDS)?
 }

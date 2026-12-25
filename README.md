@@ -57,8 +57,7 @@ phone stands half open like a laptop. Folding keeps what is open, how far it was
 typed. Folding was tried in the simulator, not yet on a real Duo.
 
 **With iOS 26 or later**, the bars, the round buttons and the box you type in are Liquid Glass. Pages and sheets
-stay solid. Before that, or with Reduce Transparency on, everything is solid. The glass was seen in the
-simulator of an iPhone Duo, not yet on a real iPhone.
+stay solid. Before that, or with Reduce Transparency on, everything is solid.
 
 **To connect it, scan a code.** In the Mac app, press the phone next to your name. Point the iPhone's camera at
 the code, or press **Scan code** in Muster on the phone. The code works once, for five minutes, and stops
@@ -110,7 +109,31 @@ the phone to be unlocked. Every other question opens the thread.
 You hear of the same things as in the app, a few seconds later, unless you have read or snoozed them by then.
 When Apple cannot be reached, the server keeps trying, and after a minute the phone looks for itself again.
 This was tried through Apple itself, with an iPhone in the simulator: a question arrived while the app was
-closed, and Allow let the agent go on. It has not been tried on a real iPhone yet.
+closed, and Allow let the agent go on. Notifications also arrive on a real iPhone Duo.
+
+## Projects
+
+A project keeps the threads about one thing together. Anyone can add one, name it, and give it a colour and a
+mark: an emoji or two letters. It can also say which model and permission its new threads start with. Whoever
+writes a thread can still choose something else.
+
+A project that has code gets a little more, in its settings:
+
+| Setting | Meaning |
+| --- | --- |
+| Folder | A Git repository on the server. Every new thread gets its own copy of it, a worktree on a branch called `muster/thread-N`, so that threads never get in each other's way |
+| Start from | The branch those copies begin at. Empty is the one that is checked out |
+| Get the newest first | Fetches that branch from `origin` before each new thread |
+| Setup command | Runs once in every new copy before the agent begins, such as `npm install` |
+| Commands | Things to run by name in a thread's terminal, such as a server for development or the tests |
+
+Only the first member can change these, or look for a folder on the server, because what they say runs there as
+the server's user. `muster project folder web /path/to/repository` sets the folder without an app.
+
+**Archive** puts a thread or a whole project out of the way. Nothing is deleted. A thread comes back by itself
+when something happens in it, and **Archive** in the settings brings back the rest. An archived project's
+schedules stop. Threads that were quiet for two weeks archive themselves, unless they are pinned or unread. You
+can choose another time, or never.
 
 ## Agents
 
@@ -127,7 +150,7 @@ thread or a schedule, and the agent follows from it.
 Install them as the user the server runs as, and start the server again after installing one. Then sign in to
 them from the app, or with the command above on the server.
 
-**Signing in from the app.** **Agents**, in the Mac's sidebar and under **You** on the iPhone, shows which
+**Signing in from the app.** **Agents**, in the settings of both apps, shows which
 agents the server has and whether they are signed in. **Sign in** has the server run the program's own login.
 The app opens its page in your browser. Claude Code and Antigravity end with a code to paste into the app, and
 Codex gives you a code to enter on its page. A thread that stopped because nobody was signed in offers the same,
@@ -169,8 +192,8 @@ the server. To use a Gemini API key instead of a Google account, set `GEMINI_API
   has open is answered. Commands Antigravity leaves running end with its turn.
 - **Muster's tools.** Each agent can search the log, message or open threads, ask to use a connector
   and leave next steps.
-- **Your code.** `muster project folder web /path/to/repository` gives every new thread of that project
-  its own git worktree, on a branch called `muster/thread-N`. Without it, threads start in an empty folder.
+- **Your code.** A [project](#projects) with a folder gives every new thread its own copy of the repository.
+  Without one, threads start in an empty folder.
 
 These agents run as ordinary processes of the server's user, with whatever that user can reach. Give
 the server a user of its own if that matters to you, or let them work in [sandboxes](#sandboxes). A personal Claude, ChatGPT or Google plan is for
@@ -341,7 +364,16 @@ with that, and replace it with `muster member rekey HANDLE` when in doubt.
 
 ## Settings
 
-The server reads these from its environment.
+**In the apps.** Press the sliders next to your name on the Mac, or `⌘,`, and open **You** on the iPhone.
+
+- **Yours**, the same on every device: light or dark, how large things are on the Mac, which key sends, whether
+  an agent's work stays open, how wide conversations are, threads listed by what they need or by project, when
+  quiet threads archive themselves, and which news you are told.
+- **Devices** shows where you are signed in, and signs any of them out.
+- **People** and **Server** are for the first member: adding someone, giving a new access key, what the server
+  is called, and the permission threads start with.
+
+**On the server.** It reads these from its environment. An app can stay below them but never go above them.
 
 | Name | Default | Meaning |
 | --- | --- | --- |
@@ -349,7 +381,7 @@ The server reads these from its environment.
 | `MUSTER_PORT` | `4242` | Port to listen on |
 | `MUSTER_BIND` | `local` | `local` for this machine only, `all` for the network |
 | `MUSTER_AGENTS` | all found | Which of `claude`, `codex` and `antigravity` to offer, separated by commas |
-| `MUSTER_AGENT_ACCESS` | `ask` | What threads start with, when nobody chooses: `ask` for little more than reading without a question, `edits` for changes in the thread's folder, `full` for everything |
+| `MUSTER_AGENT_ACCESS` | `ask` | What threads start with, when neither a person, the project nor the server's settings in the app say: `ask` for little more than reading without a question, `edits` for changes in the thread's folder, `full` for everything |
 | `MUSTER_AGENT_ACCESS_LIMIT` | `full` | The most anyone can allow in a thread, in the same words |
 | `MUSTER_TERMINALS` | `first` | Who can open [terminals and ports](#terminal-and-ports): `first` for the first member, `everyone`, or `off` |
 | `MUSTER_AGENT_ENV` | | Names of more variables to pass on to them, such as `OPENAI_API_KEY`, separated by commas |
@@ -418,15 +450,19 @@ A connector is a webhook an agent may ask to use. Each use waits until a person 
 | `Return` | Open the thread, or send | `H` | Snooze |
 | `Shift` `Return` | New line | `E` | Done |
 | `Esc` | Leave the composer, then the page | `U` | Mark unread |
+| `T` | Rename | `A` | Archive |
+| `⌘,` | Settings | `⌘+` `⌘-` `⌘0` | Larger, smaller, usual size |
+
+**Shortcuts** in the settings lists all of them.
 
 ## Tests
 
 ```sh
 blood check server wire app app/pictures phone phone/pictures
 blood test server/tests/store_tests.blood   # and turns, web, edges, cli, crew, board, hands,
-                                            # models, logins, push, changes, terminals, ports and lines
+                                            # models, logins, push, changes, terminals, ports, lines and settings
 blood test wire/tests/terminals_tests.blood
-blood test app/tests/app_tests.blood        # and logins, changes, look, terminal, ports and gate, on a Mac
+blood test app/tests/app_tests.blood        # and logins, changes, look, terminal, ports, gate and settings, on a Mac
 blood test phone/tests/phone_tests.blood    # and logins, changes and look, on a Mac
 ```
 

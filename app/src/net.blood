@@ -26,6 +26,8 @@ pub enum Job {
     Doors { watch: bool },
     /// Connecting a phone. Only a Mac does this.
     Pair { ask: PairAsk },
+    /// Something in the settings.
+    Tune { what: Tune },
 }
 
 /// A page of the board: one topic, or a list of topics or tasks in `channel`, or in all of them.
@@ -60,7 +62,7 @@ pub enum Deed {
     Decide { approval: i64, approve: bool, choice: i64 },
     /// `was` is what to go back to if the server says no.
     ChooseRun { thread: i64, ask: muster.wire.Run, was: muster.wire.Run },
-    AddProject { ask: muster.wire.NewProject },
+    Rename { thread: i64, title: str },
     AddSchedule { ask: muster.wire.NewSchedule },
     MarkSchedule { schedule: i64, mark: str },
     /// Signs an agent in or out.
@@ -90,13 +92,14 @@ pub enum News {
     /// Where the agents' logins stand. Nothing when the server is too old to say.
     Doors { logins: Option<muster.wire.Logins> },
     Pair { what: PairNews },
+    Tuned { what: Tuned },
 }
 
 pub const DEFAULT_ADDRESS: str = "http://127.0.0.1:4242"
 const BEAT_NS: u64 = 1_000_000_000
 
-/// Who we are to the server. An empty token means signed out.
-pub struct Line { address: str, token: str = "", looking: i64 = 0, view: Option<View> = Option.None, beside: Option<View> = Option.None, beat: i64 = -1, pub offline: bool = false, doors: Watch = Watch {}, inviting: bool = false }
+/// Who we are to the server. An empty token means signed out. `device` is what the server lists this one as.
+pub struct Line { address: str, token: str = "", looking: i64 = 0, view: Option<View> = Option.None, beside: Option<View> = Option.None, beat: i64 = -1, pub offline: bool = false, doors: Watch = Watch {}, inviting: bool = false, pub device: str = "Mac" }
 
 pub fn Line.new(address: str) -> Line { Line { address: address.clone() } }
 
@@ -148,7 +151,7 @@ priv fn perform(l: Line, deed: Deed, sent: [str]) -> i64 needs { http.Call } fai
         .Mark { thread, mark } => api.mark(thread, mark, pass)?,
         .Decide { approval, approve, choice } => api.decide(approval, pass, muster.wire.Verdict { approve, choice })?,
         .ChooseRun { thread, ask, .. } => api.choose_run(thread, pass, ask)?,
-        .AddProject { ask } => { let _ = api.add_project(pass, ask)? },
+        .Rename { thread, title } => api.rename(thread, pass, muster.wire.Words { body: title.clone() })?,
         .AddSchedule { ask } => { let _ = api.add_schedule(pass, ask)? },
         .MarkSchedule { schedule, mark } => api.mark_schedule(schedule, mark, pass)?,
         .Door { agent, what } => move_door(l, agent, what)?,
@@ -212,10 +215,10 @@ pub fn handle(mut l: Line, job: Job) -> Vec<News> needs { http.Call } {
         .Appearance | .Pair { .. } => [],
         .SignIn { address, key } => {
             let to: str = tidy_address(address)
-            let made: muster.wire.Session = muster.wire.Api.Http.Client { base: to.clone() }.sign_in(muster.wire.SignIn { key: key.trim().clone() }) catch {
+            let made: muster.wire.Session = muster.wire.Api.Http.Client { base: to.clone() }.sign_in(muster.wire.SignIn { key: key.trim().clone(), device: l.device.clone() }) catch {
                 e => return [.SignedOut { why: reason(e).1 }],
             }
-            l = Line { address: to.clone(), token: made.token.clone() }
+            l = Line { address: to.clone(), token: made.token.clone(), device: l.device.clone() }
                     let out: Vec<News> = [.SignedIn { address: to, token: made.token.clone() }]
             add_all(mut out, refresh(mut l, true))
             out
@@ -236,6 +239,7 @@ pub fn handle(mut l: Line, job: Job) -> Vec<News> needs { http.Call } {
             [.Found { text: text.clone(), found: got.found.clone() }]
         },
         .Peer { ask } => [peer(l, ask)],
+        .Tune { what } => tune(mut l, what),
         .Do { deed } => {
             let slot: i64 = if deed is .Say { thread, .. } { thread } else { 0 }
             let sent: Vec<str> = send_clips(l.api(), l.pass(), match deed { .Say { clips, .. } => clips.clone(), .Open { clips, .. } => clips.clone(), _ => Vec.new<Clip>() }) catch {
@@ -266,7 +270,7 @@ priv fn refuse(mut l: Line, deed: Deed, why: str) -> Vec<News> needs { http.Call
 /// Goes on with the address and session kept from last time, or says there is none.
 pub fn resume(mut l: Line, saved: Option<(str, str)>, address: str) -> Vec<News> needs { http.Call } {
     let .Some(pair) = saved else { return [.Stranger { address: address.clone() }] }
-    l = Line { address: pair.0.clone(), token: pair.1.clone() }
+    l = Line { address: pair.0.clone(), token: pair.1.clone(), device: l.device.clone() }
     let out: Vec<News> = [.SignedIn { address: pair.0.clone(), token: pair.1.clone() }]
     add_all(mut out, refresh(mut l, true))
     out

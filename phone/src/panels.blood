@@ -1,0 +1,118 @@
+/// What floats over the settings: a new project, a folder to choose, somebody new, a key that is shown once,
+/// a question before something that is hard to take back, and another title for a thread.
+namespace muster.phone
+
+/// The key of the box a panel has for a field.
+fn slot_key(f: Field) -> str {
+    match f {
+        .Of { slot } => match slot { .NewName => "project", .PersonName => "name", .FolderPath => "path", .PersonHandle => "handle", _ => "title" },
+        _ => "",
+    }
+}
+
+fn panel(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone) {
+    let s: muster.app.State = ph.s
+    let l: muster.app.Look = p.l
+    let w: f32 = p.dock_w() - 16.0
+    match s.set.panel {
+        .NewProject => sheet(mut v, p, "New project", "", .Set(.Close)) { mut v =>
+            entry(mut v, p, ph, "project", .Of { slot: .NewName }, if s.set.new_folder.len() > 0 { muster.app.folder_name(s.set.new_folder) } else { "Project name" }, w)
+            air(mut v, "a-where")
+            if s.is_keeper() {
+                cells(mut v, p, "where", w) { mut v => leads(mut v, p, "folder", "Folder", if s.set.new_folder.len() > 0 { muster.app.folder_name(s.set.new_folder) } else { "None" }, w, false, .Set(.Browse(s.set.new_folder.clone()))) { mut v => muster.app.icon(mut v, "g", .Folder, 19.0, l.soft) } }
+                note(mut v, p, "why", "A git repository on the server for its threads to work in. You can choose one later.", w)
+            } else { note(mut v, p, "why", "Its threads start in an empty folder. ${s.keeper_name()} can give it one with code.", w) }
+            air(mut v, "a-go")
+            button(mut v, p, "go", "Create project", if s.set.new_name.trim().len() > 0 || s.set.new_folder.len() > 0 { .Primary } else { .Quiet }, w, .Set(.MakeProject))
+        },
+        .Folder => folder(mut v, p, ph, w),
+        .NewPerson => sheet(mut v, p, "Add someone", "", .Set(.Close)) { mut v =>
+            entry(mut v, p, ph, "name", .Of { slot: .PersonName }, "Full name", w)
+            air(mut v, "a-handle")
+            entry(mut v, p, ph, "handle", .Of { slot: .PersonHandle }, "Short name, such as ana", w)
+            note(mut v, p, "why", "You get an access key to pass on to them.", w)
+            air(mut v, "a-go")
+            button(mut v, p, "go", "Make their key", if s.set.person_name.trim().len() > 0 && s.set.person_handle.trim().len() > 0 { .Primary } else { .Quiet }, w, .Set(.MakePerson))
+        },
+        .Key => sheet(mut v, p, if s.set.key_for == s.desk.me.name { "Your new access key" } else { "Access key for ${s.set.key_for}" }, "", .Set(.Close)) { mut v =>
+            v.col("key", ui.Box { w: muster.app.pt(w), align: .Center, gap: 3.0, style: v.style(ui.Style { pad: ui.Insets.xy(14.0, 16.0), ..l.quote(16.0) }) }) { mut v =>
+                // It has no spaces to break at.
+                let size: f32 = p.z(15.0)
+                let each: f32 = v.measure_text("0", ui.Font.sized(size, muster.app.MONO))
+                let fit: u64 = std.f32.floor((w - 30.0) / each).to_u64()
+                let most: u64 = if fit < 8 { 8 } else { fit }
+                // Lines of one length read as one thing.
+                let rows: u64 = (s.set.key.len() + most - 1) / most
+                let long: u64 = if rows == 0 { most } else { (s.set.key.len() + rows - 1) / rows }
+                for i in 0..rows { muster.app.words(mut v, "k$i", s.set.key[i * long..std.num.min((i + 1) * long, s.set.key.len())].clone(), size, muster.app.MONO, l.text) }
+                v.describe(0, "Access key")
+            }
+            note(mut v, p, "once", "It is shown this once. ${if s.set.key_for == s.desk.me.name { "Keep it somewhere safe, such as a password manager." } else { "Send it where only they can read it." }}", w)
+            air(mut v, "a-copy")
+            button(mut v, p, "copy", "Copy", .Primary, w, .CopyText(s.set.key.clone()))
+            air(mut v, "a-no")
+            button(mut v, p, "done", "Done", .Quiet, w, .Set(.Close))
+        },
+        .Doubt => {
+            let (title, why, act): (str, str, str) = s.doubt_words()
+            sheet(mut v, p, title, "", .Set(.Close)) { mut v =>
+                if why.len() > 0 { v.row("why", ui.Box { w: muster.app.pt(w), pad: ui.Insets { left: 14.0, bottom: 4.0 } }) { mut v => say(mut v, p, "t", why, 15.0, l.soft, w - 28.0) } }
+                air(mut v, "a-yes")
+                button(mut v, p, "yes", act, .Primary, w, .Set(.Sure))
+                air(mut v, "a-no")
+                button(mut v, p, "no", "Cancel", .Quiet, w, .Set(.Close))
+            }
+        },
+        .Rename => sheet(mut v, p, "Rename thread", "", .Set(.Close)) { mut v =>
+            entry(mut v, p, ph, "title", .Of { slot: .Title }, "What it is about", w)
+            air(mut v, "a-go")
+            button(mut v, p, "go", "Rename", if s.set.title.trim().len() > 0 { .Primary } else { .Quiet }, w, .Set(.Renamed))
+        },
+        // The Mac has menus of its own that a phone does not open.
+        _ => {},
+    }
+}
+
+/// Air between the parts of a panel, which otherwise stand as close as the choices of a menu do.
+priv fn air(mut v: ui.View<muster.app.Msg>, key: str) { v.spacer(key, muster.app.pt(1.0), muster.app.pt(5.0)) }
+
+/// The folders on the server, one level at a time.
+priv fn folder(mut v: ui.View<muster.app.Msg>, p: Pen, ph: Phone, w: f32) {
+    let s: muster.app.State = ph.s
+    let l: muster.app.Look = p.l
+    sheet(mut v, p, "Choose a folder", "", .Set(.Close)) { mut v =>
+        entry(mut v, p, ph, "path", .Of { slot: .FolderPath }, "Path on the server", w)
+        // What is around the list has to stay in view, so only the list moves.
+        let left: f32 = p.sheet_room() - p.z(50.0) - p.z(48.0) - 20.0
+        let row: f32 = p.z(46.0)
+        let tall: f32 = if left > 7.0 * row { 7.0 * row } else if left < 2.0 * row { 2.0 * row } else { left }
+        v.scroll("list", ui.Box { w: muster.app.pt(w), h: muster.app.pt(tall) }) { mut v =>
+            v.col("in", ui.Box { w: muster.app.pt(w), pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                let .Some(k) = s.set.places else { v.row("wait", ui.Box { w: muster.app.pt(w), h: muster.app.pt(tall - 8.0), align: .Center, justify: .Center }) { mut v => muster.app.spinner(mut v, "spin", 22.0, l.faint) }; return }
+                if k.up.len() > 0 { spot_row(mut v, p, "up", "One folder up", .Back, false, w, .Set(.Browse(k.up.clone()))) }
+                for i in 0..k.items.len() { spot_row(mut v, p, "i$i", k.items[i].name, if k.items[i].repo { .Branch } else { .Folder }, k.items[i].repo, w, .Set(.Browse("${if k.path == "/" { "" } else { k.path }}/${k.items[i].name}"))) }
+                if k.items.len() == 0 && k.note.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(14.0, 10.0) }) { mut v => say(mut v, p, "t", "There are no folders in here.", 14.5, l.faint, w - 28.0) } }
+                if k.note.len() > 0 { v.row("note", ui.Box { pad: ui.Insets.xy(14.0, 10.0) }) { mut v => say(mut v, p, "t", k.note, 14.0, l.faint, w - 28.0) } }
+            }
+        }
+        let ready: bool = !s.set.reading && s.set.places is .Some(k) && k.repo
+        if ready { button(mut v, p, "take", "Use ${muster.app.folder_name(if s.set.places is .Some(k) { k.path } else { "" })}", .Primary, w, .Set(.TakeFolder)) }
+        else {
+            v.row("take", ui.Box { w: muster.app.pt(w), h: muster.app.pt(p.z(48.0)), align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                if s.set.reading && s.set.places is .Some(_) { muster.app.spinner(mut v, "spin", 16.0, l.faint) } else { muster.app.icon(mut v, "g", .Branch, 15.0, l.faint) }
+                muster.app.words(mut v, "t", "Open a git repository to use it", p.z(14.5), muster.app.REGULAR, l.faint)
+            }
+        }
+    }
+}
+
+priv fn spot_row(mut v: ui.View<muster.app.Msg>, p: Pen, key: str, name: str, glyph: muster.app.Glyph, repo: bool, w: f32, move msg: muster.app.Msg) {
+    v.row(key, ui.Box { w: muster.app.pt(w), h: muster.app.pt(p.z(46.0)), align: .Center, gap: 12.0, style: v.style(ui.Style { radius: 14.0, corners: .Squircle, pad: ui.Insets.xy(14.0, 0.0), pressed_bg: .Some(p.l.tint(0.1)) }) }) { mut v =>
+        v.on_click(move msg)
+        if repo { v.describe(0, "$name, a git repository") }
+        muster.app.icon(mut v, "g", glyph, 18.0, if repo { p.l.accent } else { p.l.soft })
+        muster.app.line(mut v, "t", name, p.z(16.0), if repo { muster.app.MEDIUM } else { muster.app.REGULAR }, p.l.text, w - 28.0 - 18.0 - 13.0 - 36.0)
+        v.space()
+        muster.app.icon(mut v, "go", .Chevron, 13.0, p.l.faint)
+    }
+}

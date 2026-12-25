@@ -75,9 +75,13 @@ test "reply in the inbox opens the thread and brings up the keyboard" {
 
 test "the phone decides by itself whether it is dark" {
     let p: muster.phone.Phone = signed_in([])
-    p.s.dark = true
+    p.s.device_dark = true
+    p.s.settle_look()
     hear(mut p, .Dark { yes: false })
     assert p.s.dark
+    // Unless its owner chose for every device.
+    hand(mut p, .Set(.Prefs(muster.wire.Prefs { look: "light", ..p.s.desk.prefs.clone() })))
+    assert !p.s.dark
 }
 
 test "typing a server's address asks for https except where nobody could have it" {

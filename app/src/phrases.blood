@@ -2,7 +2,7 @@
 namespace muster.app
 
 /// Whether an agent has something for this member that they have not dealt with.
-pub fn needs_you(c: muster.wire.Card) -> bool { c.follows && !c.snoozed && (c.status == "waiting" || (c.unread && !busy(c))) }
+pub fn needs_you(c: muster.wire.Card) -> bool { c.follows && !c.snoozed && !c.archived && (c.status == "waiting" || (c.unread && !busy(c))) }
 
 /// Whether an agent is working on it right now, or about to.
 pub fn busy(c: muster.wire.Card) -> bool { c.status == "queued" || c.status == "running" }
@@ -76,5 +76,8 @@ pub fn waiting_line(n: u64, board: u64) -> str {
     if board > 0 { return if n + board == 1 { "One thing needs you" } else { "${n + board} things need you" } }
     if n == 0 { "You’re all caught up" } else if n == 1 { "One thread needs you" } else { "$n threads need you" }
 }
+
+/// How many threads a project has, as a line of its own.
+pub fn threads_of(n: i64) -> str { if n == 0 { "No threads" } else { count(n, "thread") } }
 
 pub fn count(n: i64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }

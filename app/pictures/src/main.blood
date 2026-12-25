@@ -369,6 +369,7 @@ pub fn main() -> u8 {
         let at: (f32, f32) = (reading(std.sys.Env.arg(3) ?? ""), reading(std.sys.Env.arg(4) ?? ""))
         let names: Vec<str> = ["inbox", "approval", "thread", "unfolded", "working", "running", "finished", "stopped", "steps", "output", "change", "asks", "asking", "wondering", "new", "search", "schedules", "clear", "sign-in", "pair", "pair-share", "pair-alone", "pair-done", "board", "channel", "topic", "tasks", "inbox-board", "told", "models", "permission", "changing", "agents", "signing-in", "signed-out", "way-in", "back-in", "ask", "changes", "files", "file", "no-changes", "terminal", "terminal-vim", "terminal-over", "terminal-lost", "terminal-none", "terminal-end", "terminal-paste", "terminal-find", "ports", "ports-none", "ports-sandbox"]
         for name in MORE { names.push(name.clone()) }
+        for name in SETTINGS { names.push(name.clone()) }
         for name in ANSWERS { names.push(name.clone()) }
         for name in names {
             if only.len() > 0 && only != "all" && only != name { continue }

@@ -177,7 +177,7 @@ priv fn stops(mut v: ui.View<Msg>, text: str, font: ui.Font) -> Vec<(u64, f32)> 
 pub const DRAFT_LEAD: f32 = 21.0
 
 /// Draws the draft `width` wide and at most `most` lines tall. Return sends `submit`; Shift-Return breaks the line.
-pub fn draft_box(mut v: ui.View<Msg>, l: Look, key: str, d: Draft, hint: str, size: f32, width: f32, least: u64, most: u64, submit: Msg) {
+pub fn draft_box(mut v: ui.View<Msg>, l: Look, key: str, d: Draft, hint: str, size: f32, width: f32, least: u64, most: u64, submit: Msg, with_command: bool = false) {
     let font: ui.Font = ui.Font.sized(size, REGULAR)
     let committed: str = d.text()
     let (from, to): (u64, u64) = d.range()
@@ -258,7 +258,7 @@ pub fn draft_box(mut v: ui.View<Msg>, l: Look, key: str, d: Draft, hint: str, si
             .Key { key: k, .. } => {
                 if d.marked.len() > 0 { return .Pass }
                 match k {
-                    .Enter => return if e.mods.shift || e.mods.opt { .Send(.Type(.Put { text: "\n" })) } else { .Send(submit.clone()) },
+                    .Enter => return if e.mods.shift || e.mods.opt || (with_command && !e.mods.cmd) { .Send(.Type(.Put { text: "\n" })) } else { .Send(submit.clone()) },
                     .Escape => return .Pass,
                     // The space bar comes as a key only, never as text.
                     .Space => return if e.mods.cmd || e.mods.ctrl { .Pass } else { .Send(.Type(.Put { text: " " })) },

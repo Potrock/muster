@@ -1,0 +1,177 @@
+/// How a thread's working copy comes about: where it starts, what gets it ready, and what then counts as
+/// the thread's own work.
+namespace muster.tests
+
+/// A project with a repository on `main` and a branch `next` that is one commit ahead.
+fn plot(root: str) -> Crew needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process } fails { sql.Error, muster.Refused, std.os.Errno, std.sys.IoError } {
+    let c: Crew = crew()?
+    set_stage(root)?
+    std.sys.Fs.make_dir_all("$root/project")?
+    let _ = git("$root/project", "git init -q -b main . && echo one > a && git add . && git commit -q -m first && git checkout -q -b next && echo two > b && git add . && git commit -q -m second && git checkout -q main")?
+    let _ = sql"UPDATE projects SET folder = ${"$root/project"} WHERE id = ${c.project}".exec()?
+    c
+}
+
+fn wants(c: Crew, base: str, fresh: bool, setup: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE projects SET base = $base, fresh = $fresh, setup = $setup WHERE id = ${c.project}".exec()?
+}
+
+fn lookout_at(root: str) -> muster.Lookout { muster.Lookout.of(office(root, 0), "$root/looks") }
+
+/// The files that count as changed in a thread.
+fn changed(root: str, thread: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    try { list_of(muster.changes_of(lookout_at(root), thread, "$root/project", "look", soon())?) } catch { muster.Unseen.Unseen { why } => "($why)", _ => ? }
+}
+
+test "a thread starts from the project's branch, whose commits are not its own work, not even later ones" {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } { std.test.with_temp_dir("muster-setup") { root =>
+        let c: Crew = plot(root)?
+        wants(c, "next", false, "")?
+        let t: i64 = asked_of_claude(c, "Look")?
+        assert attend_next(office(root, 60_000))?
+        let folder: str = "$root/work/thread-$t"
+        assert git(folder, "git log --format=%s")? == "second\nfirst" && git(folder, "git branch --show-current")? == "muster/thread-$t"
+        assert changed(root, t)? == ""
+        std.sys.write_text("$folder/mine", "x\n")?
+        assert changed(root, t)? == "new mine +1 -0"
+        // The branch moves on, and the thread takes that in.
+        let _ = git("$root/project", "git checkout -q next && echo three > c && git add . && git commit -q -m third && git checkout -q main")?
+        let _ = git(folder, "git add . && git commit -q -m mine && git merge -q --no-edit next")?
+        assert changed(root, t)? == "new mine +1 -0"
+
+        // Without a branch it is whatever is checked out.
+        wants(c, "", false, "")?
+        let u: i64 = asked_of_claude(c, "Look")?
+        assert attend_next(office(root, 60_000))?
+        assert git("$root/work/thread-$u", "git log --format=%s")? == "first" && changed(root, u)? == ""
+
+        // One that is gone is said, and nothing starts somewhere else instead.
+        wants(c, "gone", false, "")?
+        let v: i64 = asked_of_claude(c, "Look")?
+        assert attend_next(office(root, 60_000))?
+        assert last_event(v)?.kind == "trouble" && last_event(v)?.body.contains("The branch gone")
+    }? }
+}
+
+test "with the newest commits wanted, a thread starts from what origin has, or says why it does not" {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } { std.test.with_temp_dir("muster-setup") { root =>
+        let c: Crew = plot(root)?
+        let _ = git(root, "git clone -q --bare project origin.git && git clone -q origin.git other && cd other && echo new > n && git add . && git commit -q -m newest && git push -q origin main")?
+        let _ = git("$root/project", "git remote add origin $root/origin.git")?
+        wants(c, "main", true, "")?
+        let t: i64 = asked_of_claude(c, "Look")?
+        assert attend_next(office(root, 60_000))?
+        let folder: str = "$root/work/thread-$t"
+        assert git(folder, "git log --format=%s")? == "newest\nfirst" && changed(root, t)? == ""
+        // The branch itself has not moved, nothing is left behind, and a push does not go to main by itself.
+        assert git("$root/project", "git log --format=%s main")? == "first"
+        assert git("$root/project", "git for-each-ref refs/muster refs/remotes")? == "" && git(folder, "git config branch.muster/thread-$t.merge")? == ""
+        assert kinds(t)? == "message finish"
+
+        // The same without a name: the branch that is checked out.
+        wants(c, "", true, "")?
+        let u: i64 = asked_of_claude(c, "Look")?
+        assert attend_next(office(root, 60_000))?
+        assert git("$root/work/thread-$u", "git log --format=%s")? == "newest\nfirst"
+
+        // Commits that are only here are not lost.
+        let _ = git("$root/project", "git pull -q --no-rebase origin main && echo own > o && git add . && git commit -q -m own")?
+        let w: i64 = asked_of_claude(c, "Look")?
+        assert attend_next(office(root, 60_000))?
+        assert git("$root/work/thread-$w", "git log --format=%s")? == "own\nnewest\nfirst"
+
+        let _ = git(root, "mv origin.git elsewhere.git")?
+        let v: i64 = asked_of_claude(c, "Look")?
+        assert attend_next(office(root, 60_000))?
+        assert kinds(v)? == "message trouble-note finish"
+        assert muster.thread_events(v, 9)?[1].body.contains("could not get the newest commits")
+        assert git("$root/work/thread-$v", "git log --format=%s")? == "own\nnewest\nfirst"
+    }? }
+}
+
+test "the setup command runs once in a new working copy, before the agent and in its environment" {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } { std.test.with_temp_dir("muster-setup") { root =>
+        let c: Crew = plot(root)?
+        wants(c, "", false, "pwd >> ../../ran\necho \"$$HOME\" >> ../../ran\n[ ! -f \"$$HOME/prompts\" ] && echo first >> ../../ran; sleep 300 & echo $$! > ../../left")?
+        let t: i64 = asked_of_claude(c, "Look")?
+        assert attend_next(office(root, 60_000))?
+        let ran: Vec<str> = [l.clone() for l in std.sys.Fs.read_text("$root/ran")?.lines()]
+        assert ran.len() == 3 && ran[0].ends_with("/work/thread-$t") && ran[1] == root && ran[2] == "first"
+        assert kinds(t)? == "message finish" && std.sys.Fs.exists("$root/prompts")?
+        // Nothing that it started stays behind.
+        assert muster.started(std.sys.Fs.read_text("$root/left")?.trim()) == "" && !std.sys.Fs.exists("$root/work/setup-$t.log")?
+        muster.say(c.ana, t, "And again", true)?
+        assert attend_next(office(root, 60_000))?
+        assert std.sys.Fs.read_text("$root/ran")?.lines().len() == 3
+        // A thread without a repository has no working copy to get ready.
+        let _ = sql"UPDATE projects SET folder = '' WHERE id = ${c.project}".exec()?
+        let _ = asked_of_claude(c, "Look")?
+        assert attend_next(office(root, 60_000))?
+        assert std.sys.Fs.read_text("$root/ran")?.lines().len() == 3
+    }? }
+}
+
+test "when setting up fails, the thread shows the last of it and the agent goes on" {
+    provide { std.sys.Host, sql.sqlite.Memory, News, muster.Hands.Off } { std.test.with_temp_dir("muster-setup") { root =>
+        let c: Crew = plot(root)?
+        wants(c, "", false, "seq 100; printf '\\033[31mno network\\033[0m\\n' >&2; exit 7")?
+        let t: i64 = asked_of_claude(c, "Look")?
+        assert attend_next(office(root, 60_000))?
+        assert kinds(t)? == "message trouble-note finish"
+        let said: str = muster.thread_events(t, 9)?[1].body
+        assert said.contains("exit code 7") && said.ends_with("\n100\nno network") && !said.contains("\n50\n")
+        assert sql"SELECT setup FROM threads WHERE id = $t".scalar<i64>()? == 0
+    }? }
+}
+
+/// Asks thread 1 to stop as soon as it is being set up.
+fn stop_during_setup(db: str) needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0..200 {
+        std.sys.Clock.sleep(std.time.millis(50))
+        try {
+            provide { sql.sqlite.Open(db, .{}) } {
+                if sql"SELECT count(*) FROM turns WHERE doing = 'Setting up' AND child != ''".scalar<i64>()? > 0 { muster.request_stop(1, 1)?; return }
+            }
+        } catch { _ => continue }
+    }
+}
+
+test "stopping the turn ends the setup and all it started, and it runs again before the next one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, News, muster.Hands.Off } { std.test.with_temp_dir("muster-setup") { root =>
+        let db: str = "$root/muster.db"
+        provide { sql.sqlite.Open(db, .{}) } {
+            let c: Crew = plot(root)?
+            wants(c, "", false, "echo x >> ../../ran; [ -f ../../quick ] || { sleep 300 & echo $$! > ../../left; wait; }")?
+            let t: i64 = asked_of_claude(c, "Look")?
+            scope {
+                let other: std.tasks.Task<(), std.tasks.NoError> = fork { provide { std.sys.Host } { stop_during_setup(db) } }
+                let did: Option<bool> = try attend_next(office(root, 60_000))
+                std.tasks.Task.join_ok(move other)
+                assert did == .Some(true)
+            }
+            assert kinds(t)? == "message stopped" && !std.sys.Fs.exists("$root/prompts")?
+            assert muster.started(std.sys.Fs.read_text("$root/left")?.trim()) == ""
+            std.sys.write_text("$root/quick", "")?
+            muster.say(c.ana, t, "Go on", true)?
+            assert attend_next(office(root, 60_000))?
+            assert std.sys.Fs.read_text("$root/ran")? == "x\nx\n" && last_event(t)?.kind == "finish"
+        }
+    }? }
+}
+
+test "a sandbox gets the project's branch and is set up as well" {
+    provide { std.sys.Host, sql.sqlite.Memory, News } { std.test.with_temp_dir("muster-setup") { root => provide { Folder(root) } {
+        let c: Crew = plot(root)?
+        wants(c, "next", false, "echo ready >> ../ready; echo oh no; exit 3")?
+        let t: i64 = asked_of_claude(c, "SHIP it")?
+        assert attend_next(away_office(root))?
+        assert kinds(t)? == "message trouble-note lookup finish"
+        assert muster.thread_events(t, 9)?[1].body.ends_with("exit code 3, so the agent went on without it. It said last:\noh no")
+        assert git("$root/box/work", "git log --format=%s")? == "shipped\nsecond\nfirst"
+        assert git("$root/project", "git log --format=%s muster/thread-$t")? == "shipped\nsecond\nfirst" && git("$root/project", "git for-each-ref refs/muster")? == ""
+        assert git("$root/project", "git rev-parse next")? == sql"SELECT base FROM trails WHERE thread_id = $t".scalar<str>()?
+        muster.say(c.ana, t, "SHIP more", true)?
+        assert attend_next(away_office(root))?
+        assert std.sys.Fs.read_text("$root/box/ready")? == "ready\n"
+    } }? }
+}

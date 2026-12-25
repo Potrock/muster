@@ -15,8 +15,15 @@ pub fn State.run_thread(s: State) -> i64 { s.subject() }
 /// What works on the thread on screen, or would work on new work.
 pub fn State.run_here(s: State) -> muster.wire.Run {
     if s.run_thread() != 0 { return if s.card(s.run_thread()) is .Some(c) { c.run.clone() } else { muster.wire.Run {} } }
+    if s.page == .Project { return s.set.look.run.clone() }
     // Nothing chosen yet, or the model was taken off the server since.
-    if s.run.model.len() == 0 || s.model(s.run.model) is .None { return muster.wire.Run { access: s.run.access.clone(), ..s.desk.usual.clone() } }
+    if s.run.model.len() == 0 || s.model(s.run.model) is .None {
+        // What the project starts with, as far as it says, or else what this member used last. A permission
+        // nobody chose stays empty, and [[State.access_of]] fills it in.
+        let start: muster.wire.Run = if s.project_of(s.into) is .Some(p) { p.run.clone() } else { muster.wire.Run {} }
+        let first: muster.wire.Run = if s.model(start.model) is .Some(_) { start.clone() } else { s.desk.usual.clone() }
+        return muster.wire.Run { access: if s.run.access.len() > 0 { s.run.access.clone() } else { start.access.clone() }, ..first }
+    }
     s.run.clone()
 }
 
@@ -44,6 +51,7 @@ pub fn with_model(run: muster.wire.Run, from: Option<muster.wire.Model>, to: mus
 /// Takes `run` for whatever is on screen: the open thread from its next turn on, or the work about to start.
 fn State.choose(mut s: State, move run: muster.wire.Run) {
     let thread: i64 = s.run_thread()
+    if s.page == .Project { s.set.look.run = run; s.save_project(); return }
     if thread == 0 { s.run = run; return }
     let was: muster.wire.Run = s.run_here()
     if was == run { return }
