@@ -47,12 +47,25 @@ pub enum Access {
     Full,
 }
 
+/// A picture that goes to an agent inside a message.
+@derive(Eq, Show)
+pub struct Shown {
+    /// Where the agent has it as a file.
+    pub path: str,
+    /// `image/png` or `image/jpeg`.
+    pub media: str,
+    /// The file, in Base64.
+    pub data: str,
+}
+
 /// What a conversation starts from.
 pub struct Start {
     pub tongue: Tongue,
     pub folder: str,
     pub rules: str,
     pub prompt: str,
+    /// The pictures that belong to the prompt. An agent that takes none has only their names in it.
+    pub pictures: Vec<Shown> = [],
     /// The conversation to go on with, or empty for a new one.
     pub session: str = "",
     pub access: Access = .Ask,
@@ -165,6 +178,8 @@ pub struct Talk {
     priv version: Option<(i64, i64, i64)> = .None,
     priv opening: str = "",
     priv ruled: bool = false,
+    /// Whether an agent behind the Agent Client Protocol has said that it takes pictures.
+    priv sees: bool = false,
     priv at_work: bool = false,
     priv newest: i64 = 3,
     priv errands: Vec<Errand> = [],
@@ -252,7 +267,7 @@ pub fn Talk.new(move start: Start) -> Talk {
     let tongue: Tongue = start.tongue
     let t: Talk = Talk { start: move start }
     match tongue {
-        .Claude => { let words: str = t.start.prompt.clone(); t.claude_say(words) },
+        .Claude => { let words: str = t.start.prompt.clone(); let pictures: Vec<Shown> = std.mem.take(mut t.start.pictures); t.claude_say(words, pictures) },
         .Codex => {
             t.request(1, "initialize", "{\"clientInfo\":{\"name\":\"muster\",\"title\":\"Muster\",\"version\":\"0.1.0\"}${if t.start.away is .Helper { .. } { ",\"capabilities\":{\"experimentalApi\":true}" } else { "" }}}")
             t.out.push("{\"method\":\"initialized\"}")
@@ -279,27 +294,53 @@ priv fn Talk.unknown(mut t: Talk, id: str) {
     t.out.push("{$version\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Not supported here\"}}")
 }
 
-priv fn Talk.claude_say(mut t: Talk, words: str) {
-    t.out.push("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${q(words)}}]},\"parent_tool_use_id\":null,\"session_id\":\"\"}")
+/// A message's words and pictures, as the agent's language wants them. Several pictures each come after
+/// their name, so that the agent knows which is which.
+priv fn Talk.content(t: Talk, words: str, pictures: [Shown]) -> str {
+    let out: str = "[{\"type\":\"text\",\"text\":${q(words)}}"
+    if !(t.start.tongue is .Acp) || t.sees {
+        for p in pictures {
+            if pictures.len() > 1 { out.push(",{\"type\":\"text\",\"text\":${q("${p.path}:")}}") }
+            out.push(match t.start.tongue {
+                .Claude => ",{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${q(p.media)},\"data\":\"${p.data}\"}}",
+                .Codex => ",{\"type\":\"image\",\"url\":\"data:${p.media};base64,${p.data}\"}",
+                .Acp => ",{\"type\":\"image\",\"mimeType\":${q(p.media)},\"data\":\"${p.data}\"}",
+            })
+        }
+    }
+    out.push("]")
+    out
 }
 
-/// Passes on something said while the agent works. False when it cannot listen right now; the words
-/// then wait for the next turn.
-pub fn Talk.steer(mut t: Talk, words: str) -> bool {
+priv fn Talk.claude_say(mut t: Talk, words: str, pictures: [Shown]) {
+    t.out.push("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${t.content(words, pictures)}},\"parent_tool_use_id\":null,\"session_id\":\"\"}")
+}
+
+/// Whether the agent can take in something said right now.
+pub fn Talk.listens(t: Talk) -> bool {
     if !t.began { return false }
     match t.start.tongue {
-        .Claude => t.claude_say(words),
+        .Claude => true,
+        .Codex => t.turn.len() > 0,
+        // From 1.5.0 on, another prompt joins the turn under way; before, it waits in line. The first
+        // prompt has to be in its hands, and nothing may be waiting for an answer.
+        .Acp => t.at_work && t.open.len() == 0 && t.at_least(1, 5, 0),
+    }
+}
+
+/// Passes on something said while the agent works, with its pictures. False when it cannot listen right
+/// now; both then wait for the next turn.
+pub fn Talk.steer(mut t: Talk, words: str, pictures: Vec<Shown> = []) -> bool {
+    if !t.listens() { return false }
+    match t.start.tongue {
+        .Claude => t.claude_say(words, pictures),
         .Codex => {
-            if t.turn.len() == 0 { return false }
             let (session, turn): (str, str) = (q(t.session), q(t.turn))
-            t.request(20, "turn/steer", "{\"threadId\":$session,\"expectedTurnId\":$turn,\"input\":[{\"type\":\"text\",\"text\":${q(words)}}]}")
+            t.request(20, "turn/steer", "{\"threadId\":$session,\"expectedTurnId\":$turn,\"input\":${t.content(words, pictures)}}")
         },
         .Acp => {
-            // From 1.5.0 on, another prompt joins the turn under way; before, it waits in line. The first
-            // prompt has to be in its hands, and nothing may be waiting for an answer.
-            if !t.at_work || t.open.len() > 0 || !t.at_least(1, 5, 0) { return false }
             t.newest = if t.newest < 100 { 100 } else { t.newest + 1 }
-            t.prompt(words)
+            t.prompt(words, pictures)
         },
     }
     t.unread += 1
@@ -617,7 +658,8 @@ priv fn Talk.hear_codex(mut t: Talk, top: std.json.Cursor, mut words: Vec<Word>)
         } else if number == 11 { t.codex_open()
         } else if number == 2 {
             t.session = result.field("thread")?.field("id")?.as_str()?
-            t.request(3, "turn/start", "{\"threadId\":${q(t.session)},\"input\":[{\"type\":\"text\",\"text\":${q(t.start.prompt)}}]${t.codex_run()}${t.codex_place()}}")
+            let pictures: Vec<Shown> = std.mem.take(mut t.start.pictures)
+            t.request(3, "turn/start", "{\"threadId\":${q(t.session)},\"input\":${t.content(t.start.prompt, pictures)}${t.codex_run()}${t.codex_place()}}")
         } else if number == 3 { t.turn = result.field("turn")?.field("id")?.as_str()? }
         else if number == 20 && t.unread > 0 { t.unread -= 1; words.push(.Took) }
         return
@@ -722,8 +764,8 @@ priv fn Talk.acp_open(mut t: Talk) {
     t.request(2, t.opening, "{$which\"cwd\":${q(t.start.folder)},\"mcpServers\":$servers$meta}")
 }
 
-priv fn Talk.prompt(mut t: Talk, words: str) {
-    t.request(t.newest, "session/prompt", "{\"sessionId\":${q(t.session)},\"prompt\":[{\"type\":\"text\",\"text\":${q(words)}}]}")
+priv fn Talk.prompt(mut t: Talk, words: str, pictures: [Shown]) {
+    t.request(t.newest, "session/prompt", "{\"sessionId\":${q(t.session)},\"prompt\":${t.content(words, pictures)}}")
 }
 
 /// Changes a setting of the conversation.
@@ -735,7 +777,8 @@ priv fn Talk.turn_dial(mut t: Talk, id: i64, name: str, value: str) {
 priv fn Talk.acp_begin(mut t: Talk) {
     t.prompted = true
     // Without a place for standing instructions, they open the conversation.
-    t.prompt(if t.start.session.len() == 0 && !t.ruled { "${t.start.rules}\n\n${t.start.prompt}" } else { t.start.prompt.clone() })
+    let pictures: Vec<Shown> = std.mem.take(mut t.start.pictures)
+    t.prompt(if t.start.session.len() == 0 && !t.ruled { "${t.start.rules}\n\n${t.start.prompt}" } else { t.start.prompt.clone() }, pictures)
 }
 
 /// Ends the paragraph that was arriving.
@@ -886,6 +929,7 @@ priv fn Talk.acp_answered(mut t: Talk, number: i64, top: std.json.Cursor, mut wo
         let loads: bool = false
         if result.opt_field("agentCapabilities")? is .Some(can) {
             loads = can.bool_or("loadSession", false)?
+            if can.opt_field("promptCapabilities")? is .Some(takes) { t.sees = takes.bool_or("image", false)? }
             if can.opt_field("sessionCapabilities")? is .Some(more) { resumes = more.opt_field("resume")? is .Some(_) }
             if can.opt_field("_meta")? is .Some(meta) {
                 if meta.opt_field("antigravity")? is .Some(own) {

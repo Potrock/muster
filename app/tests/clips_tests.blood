@@ -222,7 +222,7 @@ test "the Mac takes picture files and copied screenshots, makes large ones small
             std.sys.Fs.write("$root/notes.txt", [104, 105])?
             ui.desktop.MemoryDesktopCtrl.set_clipboard_files(["$root/large.PNG", "$root/notes.txt", "$root/small.png"])
             let copied: Vec<muster.app.Clip> = muster.app.copied_files()
-            assert [size_of(c) for c in copied] == [(2048u32, 1024u32), (80u32, 60u32)]
+            assert [size_of(c) for c in copied] == [(2000u32, 1000u32), (80u32, 60u32)]
             assert copied[0].side == 220 && copied[1].side == 60 && copied[1].dots.len() == 60 * 60 * 4
 
             assert muster.app.copied_picture().len() == 0

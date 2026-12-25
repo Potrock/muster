@@ -301,3 +301,44 @@ test "Codex: full access given while it works answers what it asks" {
     assert !words.any({ w => w is .Asks { .. } })
     assert sent(mut t).contains("\"accept\"")
 }
+
+/// What an agent is told, with one picture and then with two sent while it works.
+fn with_pictures(tongue: muster.Tongue) -> muster.Talk {
+    muster.Talk.new(muster.Start { tongue, folder: "/w", rules: "Be brief.", prompt: "What is this?", pictures: [muster.Shown { path: ".attachments/a.png", media: "image/png", data: "QUJD" }], tools_url: "http://127.0.0.1:1/mcp", tools_key: "secret" })
+}
+
+fn two_more() -> Vec<muster.Shown> { [muster.Shown { path: ".attachments/b.jpg", media: "image/jpeg", data: "REVG" }, muster.Shown { path: ".attachments/c.png", media: "image/png", data: "R0hJ" }] }
+
+test "Claude Code: pictures are in the message, at the start and while it works" {
+    let t: muster.Talk = with_pictures(.Claude)
+    assert sent(mut t).contains(r#""content":[{"type":"text","text":"What is this?"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}]}"#)
+    let _ = hear(mut t, [CLAUDE_INIT])
+    assert t.steer("And these?", two_more())
+    // Each of several comes after its name.
+    assert sent(mut t).contains(r#""content":[{"type":"text","text":"And these?"},{"type":"text","text":".attachments/b.jpg:"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"REVG"}},{"type":"text","text":".attachments/c.png:"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"R0hJ"}}]}"#)
+}
+
+test "Codex: pictures are in the message, at the start and while it works" {
+    let t: muster.Talk = with_pictures(.Codex)
+    let _ = hear(mut t, [r#"{"id":10,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}"#])
+    assert !sent(mut t).contains("QUJD")
+    let _ = hear(mut t, [r#"{"id":2,"result":{"thread":{"id":"c1"}}}"#])
+    assert sent(mut t).contains(r#""method":"turn/start","params":{"threadId":"c1","input":[{"type":"text","text":"What is this?"},{"type":"image","url":"data:image/png;base64,QUJD"}]"#)
+    let _ = hear(mut t, [r#"{"id":3,"result":{"turn":{"id":"u1"}}}"#, r#"{"method":"turn/started","params":{"threadId":"c1","turn":{"id":"u1"}}}"#])
+    assert t.steer("And these?", two_more())
+    let more: str = sent(mut t)
+    assert more.contains(r#""method":"turn/steer""#) && more.contains(r#"{"type":"image","url":"data:image/jpeg;base64,REVG"},{"type":"text","text":".attachments/c.png:"},{"type":"image","url":"data:image/png;base64,R0hJ"}]"#)
+}
+
+test "Antigravity: pictures are in the message only when it says that it takes them" {
+    for (says, takes) in [(r#","promptCapabilities":{"image":true}"#, true), (r#","promptCapabilities":{"image":false,"audio":true}"#, false), ("", false)] {
+        let t: muster.Talk = with_pictures(.Acp)
+        let _ = hear(mut t, [agy_hello("1.6.2", says), r#"{"jsonrpc":"2.0","id":4,"result":{}}"#, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"g1"}}"#])
+        let first: str = sent(mut t)
+        assert first.contains("What is this?") && first.contains(r#",{"type":"image","mimeType":"image/png","data":"QUJD"}]"#) == takes && first.contains("QUJD") == takes
+        let _ = hear(mut t, [r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Hm"}}}}"#])
+        assert t.steer("And these?", two_more())
+        let more: str = sent(mut t)
+        assert more.contains("And these?") && more.contains("REVG") == takes && more.contains("R0hJ") == takes
+    }
+}

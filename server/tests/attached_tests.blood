@@ -80,6 +80,8 @@ test "a message with pictures reaches the agent with the files in its folder, an
             let one: muster.wire.Attached = muster.wire.attached("message", first)[0].clone()
             assert std.sys.Fs.read("$folder/${one.path}")? == file
             assert std.sys.Fs.read_text("$root/prompts")?.contains("A picture is attached to this message, in your folder: ${one.path} (60 by 40)")
+            // It is in the message itself too, whole.
+            assert std.sys.Fs.read_text("$root/prompts")?.contains("\"media_type\":\"image/png\",\"data\":\"${std.enc.base64_str(file, .Standard)}\"")
             assert git(folder, "git init -q . 2>/dev/null; git status --porcelain")?.trim() == ""
 
             // A second message, after the agent put a link where the pictures go and changed the first.
@@ -90,6 +92,8 @@ test "a message with pictures reaches the agent with the files in its folder, an
             assert attend_next(o)?
             let told: str = std.sys.Fs.read_text("$root/prompts")?
             assert told.contains("Compare these") && told.contains("2 pictures are attached to this message")
+            // Only the new ones are in the second message.
+            assert told.split("\"media_type\"").len() == 4
             assert std.sys.Fs.list("$root/elsewhere")?.len() == 0
             for a in muster.wire.attached("message", more) { assert std.sys.Fs.exists("$folder/${a.path}")? }
             assert std.sys.Fs.read("$folder/${one.path}")? == file
@@ -165,6 +169,33 @@ test "what was attached and never sent goes after a day, and what was sent stays
             shell("cd $kept && touch -t 202001010000 $sent.png $unsent.png $half.part", root)?
             assert muster.sweep_attached(kept)? == 2
             assert std.sys.Fs.exists("$kept/$sent.png")? && std.sys.Fs.exists("$kept/$new.png")? && !std.sys.Fs.exists("$kept/$unsent.png")?
+        }?
+    }
+}
+
+test "what is too large for a message, or gone, goes by name only" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        std.test.with_temp_dir("muster-attached") { root =>
+            let kept: str = "$root/kept"
+            let small: Vec<u8> = plate(6, 4, false)?
+            let ids: Vec<str> = [send_file(kept, 1, plate(2_049, 2, false)?, 9_000)?, send_file(kept, 1, small, 9_000)?, send_file(kept, 1, plate(2, 2_048, false)?, 9_000)?, send_file(kept, 1, plate(5, 5, false)?, 9_000)?]
+            let e: muster.Event = muster.Event { id: 1, thread_id: 1, member_id: 1, who: "Ana", kind: "message", body: "Look", detail: muster.attach(kept, 1, ids)?, amount: 0, at_ms: 0 }
+            std.sys.Fs.remove("$kept/${ids[3]}.png")?
+            let list: Vec<muster.Shown> = muster.to_show(kept, [e.clone()])
+            assert list.len() == 2 && list[0].data == std.enc.base64_str(small, .Standard) && list[0].media == "image/png"
+            assert muster.heard(e).contains("4 pictures are attached to this message")
+
+            // Six of 2.9 MB are more than one message takes.
+            let heavy: Vec<str> = []
+            let file: Vec<u8> = small.clone()
+            while file.len() < 2_900_000 { file.push(0) }
+            for i in 0..6 {
+                let id: str = "1-000000000000000$i"
+                std.sys.Fs.write("$kept/$id.png", file.clone())?
+                heavy.push(id)
+            }
+            let all: muster.Event = muster.Event { id: 2, thread_id: 1, member_id: 1, who: "Ana", kind: "message", body: "", detail: muster.attach(kept, 1, heavy)?, amount: 0, at_ms: 0 }
+            assert muster.to_show(kept, [all]).len() == 5
         }?
     }
 }
