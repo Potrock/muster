@@ -5,10 +5,6 @@
 @interface Screen : UIView <CoreScreen>
 /// Nothing may be drawn while the app is in the background.
 @property(nonatomic) BOOL asleep;
-/// One finger, in points.
-- (void)press:(CGPoint)at;
-- (void)drag:(CGPoint)at time:(NSTimeInterval)time;
-- (void)lift:(CGPoint)at time:(NSTimeInterval)time;
 @end
 
 @interface ScreenController : UIViewController

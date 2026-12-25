@@ -2,6 +2,7 @@
 #import "BloodApp.h"
 #import "Glass.h"
 #import "Scan.h"
+#import "Slide.h"
 #import "ui_abi.h"
 #import <QuartzCore/CAMetalLayer.h>
 
@@ -22,7 +23,7 @@ static __unsafe_unretained Screen *drawing;
 @property(nonatomic) uint64_t node;
 @end
 
-@interface Screen () <UITextFieldDelegate, UITextViewDelegate>
+@interface Screen () <UITextFieldDelegate, UITextViewDelegate, Slides>
 @property(nonatomic, readonly) UiMetal *metal;
 /// Whether a frame was lost and has to be drawn again.
 @property(nonatomic) BOOL retry;
@@ -72,21 +73,27 @@ static __unsafe_unretained Screen *drawing;
     uint64_t _count;
     NSArray *_elements;
     NSDictionary<NSString *, Node *> *_nodes;
-    // The finger, and how the page goes on after it.
-    __weak UITouch *_finger;
-    CGPoint _origin, _last;
-    BOOL _dragging, _sideways, _caught;
-    CGFloat _speed;
-    // The list that moves.
-    uint64_t _list;
-    NSTimeInterval _at;
+    // The finger, until it lifts or a page goes with it.
+    __weak UITouch *_finger, *_asked;
+    CGPoint _origin;
+    BOOL _moved, _sideways, _caught;
+    // One for each page there can be side by side, so that one runs on while the other is touched.
+    NSArray<Slide *> *_slides;
+    UIView *_tracks;
+    // Whether a page is in iOS's hands, and whether iOS has moved it since the last frame.
+    BOOL _held, _fresh;
 }
 
 + (Class)layerClass { return CAMetalLayer.class; }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
-    self.multipleTouchEnabled = NO;
+    // For the second thumb on a page. Only one finger at a time presses things.
+    self.multipleTouchEnabled = YES;
+    _tracks = [UIView new];
+    _tracks.userInteractionEnabled = NO;
+    [self addSubview:_tracks];
+    _slides = @[[[Slide alloc] initOn:self in:_tracks], [[Slide alloc] initOn:self in:_tracks]];
     _glass = [Glass new];
     _above = [Above new];
     [self addSubview:_glass];
@@ -143,8 +150,7 @@ static __unsafe_unretained Screen *drawing;
 - (void)setAsleep:(BOOL)asleep {
     _asleep = asleep;
     _link.paused = asleep;
-    _speed = 0;
-    if (asleep) [self let];
+    if (asleep) { [self stop]; [self let]; }
     else [self setNeedsLayout];
 }
 
@@ -153,7 +159,7 @@ static __unsafe_unretained Screen *drawing;
     [self fit];
     CGSize size = CGSizeMake(floor(self.bounds.size.width), floor(self.bounds.size.height));
     // iOS says where the hinge and the clock are a moment after the size.
-    if (!CGSizeEqualToSize(size, _size)) [self follow:0.5];
+    if (!CGSizeEqualToSize(size, _size)) { [self stop]; [self follow:0.5]; }
     CGFloat scale = self.window.screen.scale;
     if (_asleep || !self.window || size.width < 1 || size.height < 1 || scale <= 0) return;
     if (!_metal) {
@@ -165,7 +171,7 @@ static __unsafe_unretained Screen *drawing;
     }
     _size = size;
     _scale = scale;
-    [UIView performWithoutAnimation:^{ self->_glass.frame = self->_above.frame = self.bounds; }];
+    [UIView performWithoutAnimation:^{ self->_glass.frame = self->_above.frame = self->_tracks.frame = self.bounds; }];
     [self glaze];
     [self send:Resize a:fixed(size.width) b:fixed(size.height)];
 }
@@ -269,18 +275,12 @@ static __unsafe_unretained Screen *drawing;
         if (link.timestamp > _followUntil) _followUntil = 0;
         [self fit];
     }
-    if (_speed) {
-        // The page runs on after the finger, and slows down as other pages on iOS do.
-        CGFloat ms = MIN(MAX((link.targetTimestamp - link.timestamp) * 1000, 1), 34);
-        CGFloat way = _speed * ms;
-        _speed *= pow(0.998, ms);
-        if (fabs(_speed) < 0.012) _speed = 0;
-        float before = muster_moved(Core.shared.app, _list);
-        [self send:Scroll a:0 b:fixed(way)];
-        // At its end there is nowhere to run on to.
-        if (fabs(way) > 0.5 && muster_moved(Core.shared.app, _list) == before) _speed = 0;
-        if (!_speed) [self leave];
-        return;
+    if (_held) {
+        [self rest];
+        // iOS moved the page in this frame, and it was drawn then.
+        if (_fresh && !_retry) { _fresh = NO; return; }
+        // A page held past its end would spring back by itself.
+        for (Slide *slide in _slides) if (slide.moving) [self put:slide];
     }
     [self send:_retry ? Resize : Tick a:fixed(_size.width) b:fixed(_size.height)];
 }
@@ -296,7 +296,7 @@ static __unsafe_unretained Screen *drawing;
     [self settle];
     _wants = wants;
     if (wants & (WantsJobs | WantsTend)) [Core.shared tend];
-    _link.paused = !(_retry || _speed || _followUntil || wants & WantsFrame);
+    _link.paused = !(_retry || _held || _followUntil || wants & WantsFrame);
     return YES;
 }
 
@@ -386,90 +386,132 @@ static __unsafe_unretained Screen *drawing;
     [self refresh];
 }
 
-- (void)press:(CGPoint)at {
-    _origin = _last = at;
-    _at = 0;
-    _dragging = _sideways = NO;
-    // A touch on a list that runs stops it, and presses nothing. One beside it is a press as ever.
-    _caught = fabs(_speed) > 0.05 && muster_list(Core.shared.app, at.x, at.y) == _list;
-    _speed = 0;
-    if (!_caught) [self point:Down at:at];
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_finger) return;
+    _finger = touches.anyObject;
+    _origin = [_finger locationInView:self];
+    _moved = _sideways = NO;
+    // A touch on a list that runs stops it, and presses nothing.
+    if (!_caught) [self point:Down at:_origin];
 }
 
-- (void)drag:(CGPoint)at time:(NSTimeInterval)time {
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (!_finger || ![touches containsObject:_finger] || _moved) return;
+    CGPoint at = [_finger locationInView:self];
     CGFloat dx = at.x - _origin.x, dy = at.y - _origin.y;
-    if (!_dragging && !_sideways && hypot(dx, dy) > 8) {
-        _sideways = _back >= 0 && _origin.x > _back - 8 && _origin.x < _back + 32 && dx > fabs(dy);
-        _dragging = !_sideways;
-        [self point:UI_EV_BLUR at:_origin];
-        if (_dragging) {
-            muster_hold(Core.shared.app);
-            [self point:Move at:_origin];
-            _list = muster_list(Core.shared.app, _origin.x, _origin.y);
-            // Pulling the page down puts the keyboard away.
-            if (dy > 0 && _origin.y < CGRectGetMinY(self.keyboardLayoutGuide.layoutFrame) - 120) [self endEditing:YES];
-        }
-        _last = at;
-        _at = time;
-        return;
-    }
-    if (!_dragging) return;
-    CGFloat way = at.y - _last.y;
-    NSTimeInterval ms = (time - _at) * 1000;
-    if (_at && ms > 0) _speed = _speed * 0.35 + way / ms * 0.65;
-    _last = at;
-    _at = time;
-    CGFloat speed = _speed;
-    _steady = YES;
-    [self send:Scroll a:0 b:fixed(way)];
-    _steady = NO;
-    _speed = speed;
-    _link.paused = NO;
+    if (hypot(dx, dy) <= 8) return;
+    // It presses nothing any more, whether a page goes with it or not.
+    _moved = YES;
+    _sideways = [self backwards:CGPointMake(dx, dy)];
+    [self point:UI_EV_BLUR at:_origin];
 }
 
-- (void)lift:(CGPoint)at time:(NSTimeInterval)time {
-    if (_sideways) {
-        if (at.x - _origin.x > 70) [self goBack];
-    } else if (!_dragging) {
-        if (!_caught) [self point:Up at:at];
-        else _speed = 0;
-        [self leave];
-    } else {
-        // A finger that rested before it left throws nothing.
-        if (time - _at > 0.08 || fabs(_speed) < 0.08) _speed = 0;
-        _speed = MIN(MAX(_speed, -9), 9);
-        _dragging = NO;
-        if (!_speed) [self leave];
-        _link.paused = NO;
-        return;
-    }
-    _dragging = _sideways = NO;
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (!_finger || ![touches containsObject:_finger]) return;
+    CGPoint at = [_finger locationInView:self];
+    _finger = nil;
+    if (!_moved && !_caught) [self point:Up at:at];
+    // iOS may use the same object for the next touch.
+    _asked = nil;
+    [self leave];
+    if (_sideways && at.x - _origin.x > 70) [self goBack];
 }
+
+/// Also how iOS says that a page goes with the finger now.
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_finger && [touches containsObject:_finger]) [self let];
+}
+
+/// Whether a finger that went this way from where it began wants to go back.
+- (BOOL)backwards:(CGPoint)way { return [self edge:_origin] && way.x > fabs(way.y); }
+- (BOOL)edge:(CGPoint)at { return _back >= 0 && at.x > _back - 8 && at.x < _back + 32; }
 
 /// A finger that is gone rests nowhere, as a mouse would, so nothing under it stays darker.
 - (void)leave { [self point:Move at:CGPointMake(-1, -1)]; }
 
 - (void)let {
-    _finger = nil;
-    _dragging = _sideways = NO;
-    _speed = 0;
+    _finger = _asked = nil;
+    _sideways = NO;
     [self point:UI_EV_BLUR at:_origin];
+    [self leave];
 }
 
-- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (_finger) return;
-    _finger = touches.anyObject;
-    [self press:[_finger locationInView:self]];
+// ---- pages that move ----
+
+- (BOOL)slide:(Slide *)slide takes:(UITouch *)touch {
+    // iOS's own text fields scroll by themselves.
+    if (touch.view != self || _asleep) return NO;
+    CGPoint at = [touch locationInView:self];
+    uint64_t list = muster_list(Core.shared.app, at.x, at.y);
+    // Both are asked about each touch, and the first answer may stop what it catches.
+    if (touch != _asked) { _asked = touch; _caught = NO; }
+    if (!list) return NO;
+    Slide *mine;
+    for (Slide *s in _slides) if (s.moving && s.list == list) mine = s;
+    if (mine) {
+        if (mine.decelerating) {
+            _caught = YES;
+            // A page that runs goes with the finger at once. Where one can also go back, it has to wait and see.
+            if ([self edge:at]) [mine settle];
+        }
+        return slide == mine;
+    }
+    for (Slide *s in _slides) if (!s.moving) { mine = s; break; }
+    return slide == mine && [self hand:list to:slide];
 }
-- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (_finger && [touches containsObject:_finger]) [self drag:[_finger locationInView:self] time:_finger.timestamp];
+
+- (BOOL)slide:(Slide *)slide begins:(CGPoint)way {
+    if ([self backwards:way]) return NO;
+    // News may have moved the page while the finger lay still.
+    return slide.decelerating || [self hand:slide.list to:slide];
 }
-- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (!_finger || ![touches containsObject:_finger]) return;
-    [self lift:[_finger locationInView:self] time:_finger.timestamp];
-    _finger = nil;
+
+/// Lets iOS move a list from where it is.
+- (BOOL)hand:(uint64_t)list to:(Slide *)slide {
+    float r[6];
+    if (!muster_range(Core.shared.app, list, r, 6)) return NO;
+    slide.list = list;
+    [slide fit:CGRectMake(r[0], r[1], r[2], r[3]) at:r[4] most:r[5]];
+    return YES;
 }
-- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self let]; }
+
+/// Puts the list where iOS has it.
+- (void)put:(Slide *)slide {
+    float r[6];
+    if (!muster_range(Core.shared.app, slide.list, r, 6)) { [slide stop]; return; }
+    [slide stretch:r[5]];
+    muster_place(Core.shared.app, slide.list, slide.contentOffset.y, (uint64_t)(CACurrentMediaTime() * 1e9));
+}
+
+- (void)scrollViewWillBeginDragging:(UIScrollView *)view {
+    _held = YES;
+    muster_hold(Core.shared.app, YES);
+    // Pulling the page down puts the keyboard away.
+    UIPanGestureRecognizer *pan = view.panGestureRecognizer;
+    CGFloat way = [pan translationInView:self].y;
+    if (way > 0 && [pan locationInView:self].y - way < CGRectGetMinY(self.keyboardLayoutGuide.layoutFrame) - 120) [self endEditing:YES];
+    _link.paused = NO;
+}
+
+- (void)scrollViewDidScroll:(UIScrollView *)view {
+    if (!_held) return;
+    [self put:(Slide *)view];
+    _steady = YES;
+    _fresh = [self send:Tick a:fixed(_size.width) b:fixed(_size.height)];
+    _steady = NO;
+}
+
+/// Once nothing moves any more, the page follows what is new again.
+- (void)rest {
+    for (Slide *slide in _slides) if (slide.moving) return;
+    _held = _fresh = NO;
+    muster_hold(Core.shared.app, NO);
+}
+
+- (void)stop {
+    for (Slide *slide in _slides) if (slide.moving) [slide stop];
+    if (_held) [self rest];
+}
 
 // ---- typing ----
 

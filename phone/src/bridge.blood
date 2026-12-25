@@ -12,6 +12,8 @@ struct Held {
     /// Until when the end of the log is still being looked for, and whether it was in view last time.
     end_by_ns: u64 = 0,
     ended: bool = true,
+    /// Whether a finger moves the page, or it still runs on after one.
+    held: bool = false,
     now_ns: u64 = 0,
     /// The field that is written in, and until when it is still being moved out from under the keyboard.
     typing: Option<Field> = Option.None,
@@ -123,7 +125,7 @@ pub fn muster_fit(handle: u64, room: [i32], scale_milli: u32, dark: bool, active
     h.app.scale = scale_milli.to_f32() / 1000.0
     h.app.s.dark = dark
     // The end of a thread moves up with the keyboard.
-    if (raised || turned) && h.ended { h.app.s.to_end = true }
+    if (raised && !h.held || turned) && h.ended { h.app.s.to_end = true }
     if (raised || turned) && h.typing is .Some(_) { h.show_by_ns = SOON }
     if h.app.s.active != active { tell(mut h, .Window(ui.WindowInfo { focused: active })) }
     h.surface.window.invalidate()
@@ -272,14 +274,17 @@ fn hold_place(mut h: Held) {
     }
 }
 
-/// The reader took hold of the page, so nothing else moves it.
+/// The reader took hold of the page, so nothing else moves it until it is let go and has come to rest.
 @export("muster_hold")
-pub fn muster_hold(handle: u64) {
+pub fn muster_hold(handle: u64, on: bool) {
     let .Some(h) = std.hot.try_box_take<Held>(handle) else { return }
-    h.end_by_ns = 0
-    h.show_by_ns = 0
-    h.anchor_by_ns = 0
-    h.anchors.clear()
+    h.held = on
+    if on {
+        h.end_by_ns = 0
+        h.show_by_ns = 0
+        h.anchor_by_ns = 0
+        h.anchors.clear()
+    }
     std.hot.box_put<Held>(handle, move h)
 }
 
@@ -291,12 +296,36 @@ pub fn muster_list(handle: u64, x: f32, y: f32) -> u64 {
     if h.surface.window.scroll_range(x, y) is .Some(range) { range.key } else { 0 }
 }
 
-/// How far the list with this number has been moved.
-@export("muster_moved")
-pub fn muster_moved(handle: u64, list: u64) -> f32 {
-    let .Some(h) = std.hot.try_box_take<Held>(handle) else { return 0.0 }
+/// Writes where a list is in the window: its left, top, width and height, how far it is moved and how far
+/// it can be. Returns false when it is not on the page.
+@export("muster_range")
+pub fn muster_range(handle: u64, list: u64, mut out: [f32]) -> bool {
+    if out.len() < 6 { return false }
+    let .Some(h) = std.hot.try_box_take<Held>(handle) else { return false }
     defer { std.hot.box_put<Held>(handle, move h) }
-    h.surface.window.scroll_of(ui.Id { bits: list })
+    let id: ui.Id = ui.Id { bits: list }
+    let .Some(range) = h.surface.window.scroll_range_for(list) else { return false }
+    let .Some(r) = h.surface.window.rect_of(id) else { return false }
+    let at: [f32; 6] = [r.x, r.y, r.w, range.height, h.surface.window.eph.scroll_at(id, h.now_ns).x, range.most]
+    for i in 0..6 { out[i] = at[i] }
+    true
+}
+
+/// Moves a list to where iOS's scrolling has it, which can be past either end while it bounces. Until iOS says
+/// more it would spring back from there, so whoever holds it there has to go on saying so.
+@export("muster_place")
+pub fn muster_place(handle: u64, list: u64, y: f32, t_ns: u64) {
+    let .Some(h) = std.hot.try_box_take<Held>(handle) else { return }
+    defer { std.hot.box_put<Held>(handle, move h) }
+    let w: ui.Scene<muster.app.Msg> = h.surface.window
+    let .Some(range) = w.scroll_range_for(list) else { return }
+    let id: ui.Id = ui.Id { bits: list }
+    // The toolkit would make its own rubber band of it. iOS already has.
+    let by: f32 = ui.engine.unband(y, range.most, range.height) - ui.engine.unband(w.eph.scroll_at(id, t_ns).x, range.most, range.height)
+    if h.surface.window.eph.pan(id, by, range.most, range.height, t_ns, .Some(ui.motion.SWIFT.enter)) {
+        h.surface.window.scroll_moved = true
+        h.surface.window.pending = h.surface.window.pending.join(.Paint)
+    }
 }
 
 /// Writes what the app wants, as JSON, and returns its length. When that is more than there is room for,
@@ -474,7 +503,7 @@ pub fn muster_hear(handle: u64, news: u64) {
     for item in list {
         let grows: bool = (item is .Fresh { .. } && h.app.s.page == .Thread) || (item is .Seen { .. } && h.app.s.page == .Topic) || (item is .Doors { .. } && h.app.s.page == .Thread)
         tell(mut h, .Heard(item.clone()))
-        if grows && h.ended { h.app.s.to_end = true }
+        if grows && h.ended && !h.held { h.app.s.to_end = true }
     }
     h.surface.window.invalidate()
 }
