@@ -188,12 +188,14 @@ pub fn muster_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64
     look_for_end(mut h)
     show_field(mut h)
     if muster.app.is_peek(h.app.s.page) && h.app.s.scrolled(h.surface.window.scroll_of(list_id(h.app)), h.surface.window.scroll_of(text_id(h.app))) { h.surface.window.invalidate() }
+    let over: bool = h.app.s.is_unsettled(h.app.room.w, h.app.room.h)
+    if over { h.surface.window.invalidate() }
     provide { ui.WindowHost } {
         hang_pictures(mut h, handle)
         h.surface.frame(h.app, handle)
     }
     let out: u32 = WANTS
-    if h.surface.window.wants_frame() || h.end_by_ns > 0 || h.show_by_ns > 0 || h.anchor_by_ns > 0 { out = out | FRAME }
+    if h.surface.window.wants_frame() || h.end_by_ns > 0 || h.show_by_ns > 0 || h.anchor_by_ns > 0 || over { out = out | FRAME }
     if h.app.s.jobs.len() > 0 { out = out | JOBS }
     if h.app.s.page == .Thread && h.app.s.card(h.app.s.open) is .Some(c) && muster.app.busy(c) { out = out | CLOCK }
     out

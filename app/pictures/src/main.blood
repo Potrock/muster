@@ -271,6 +271,26 @@ fn signed_out() -> muster.wire.Thread {
     t
 }
 
+/// A long thread with all its work open: more words, and longer commands, than the library measures for one frame.
+fn crowded() -> muster.wire.Thread {
+    let t: muster.wire.Thread = labour("")
+    let before: Vec<muster.wire.Entry> = []
+    for turn in 0..12 {
+        let at: i64 = 1000 + turn.to_i64() * 100
+        let said: str = "Part $turn:"
+        for n in 0..150 { said.push(" word${turn * 150 + n}") }
+        before.push(event(at, "message", "Mira Okafor", said, "", 0, 90))
+        for n in 1..13 {
+            let script: str = "python3 - <<'E'"
+            for k in 0..90 { script.push("\nprint('row $k of step ${turn * 12 + n}')") }
+            before.push(event(at + n.to_i64(), "command", "Agent", script, "done", 0, 80))
+        }
+        before.push(event(at + 50, "finish", "Agent", "$said Set in `part_$turn.py`, as asked.", "", 120_000, 70))
+    }
+    for e in t.entries { before.push(e.clone()) }
+    muster.wire.Thread { entries: before, ..t }
+}
+
 /// The app as it is on one of the screens below, for the phone's pictures too.
 pub fn scene(name: str, dark: bool) -> muster.app.State {
     let desk: muster.wire.Desk = desk()
@@ -292,6 +312,12 @@ pub fn scene(name: str, dark: bool) -> muster.app.State {
         // The number of a line that stands for several steps is the first one's, below zero.
         s.unfolded = if name == "steps" { [86, -73, -80] } else if name == "output" { [86, -80, 82] } else if name == "change" { [86, -80, 80] } else { [] }
         for i in 0..s.desk.cards.len() { if s.desk.cards[i].id == 4 { s.desk.cards[i].status = if name == "running" { "running" } else if name == "asks" { "waiting" } else { "resting" }; s.desk.cards[i].title = "Require a currency on every order" } }
+    }
+    if name == "crowded" {
+        s.page = .Thread; s.open = 4; s.writing_to = 4; s.to_end = true
+        let t: muster.wire.Thread = crowded()
+        for e in t.entries { if e.id >= 1000 && e.kind == "finish" { s.unfolded.push(e.id); s.unfolded.push(-(e.id - 49)) } }
+        s.thread = .Some(move t)
     }
     if name == "new" || name == "models" || name == "permission" {
         s.page = .New
@@ -367,7 +393,7 @@ pub fn main() -> u8 {
         let only: str = std.sys.Env.arg(1) ?? ""
         let shape: str = std.sys.Env.arg(2) ?? ""
         let at: (f32, f32) = (reading(std.sys.Env.arg(3) ?? ""), reading(std.sys.Env.arg(4) ?? ""))
-        let names: Vec<str> = ["inbox", "approval", "thread", "unfolded", "working", "running", "finished", "stopped", "steps", "output", "change", "asks", "asking", "wondering", "new", "search", "schedules", "clear", "sign-in", "pair", "pair-share", "pair-alone", "pair-done", "board", "channel", "topic", "tasks", "inbox-board", "told", "models", "permission", "changing", "agents", "signing-in", "signed-out", "way-in", "back-in", "ask", "changes", "files", "file", "no-changes", "terminal", "terminal-vim", "terminal-over", "terminal-lost", "terminal-none", "terminal-end", "terminal-paste", "terminal-find", "ports", "ports-none", "ports-sandbox"]
+        let names: Vec<str> = ["inbox", "approval", "thread", "crowded", "unfolded", "working", "running", "finished", "stopped", "steps", "output", "change", "asks", "asking", "wondering", "new", "search", "schedules", "clear", "sign-in", "pair", "pair-share", "pair-alone", "pair-done", "board", "channel", "topic", "tasks", "inbox-board", "told", "models", "permission", "changing", "agents", "signing-in", "signed-out", "way-in", "back-in", "ask", "changes", "files", "file", "no-changes", "terminal", "terminal-vim", "terminal-over", "terminal-lost", "terminal-none", "terminal-end", "terminal-paste", "terminal-find", "ports", "ports-none", "ports-sandbox"]
         for name in MORE { names.push(name.clone()) }
         for name in SETTINGS { names.push(name.clone()) }
         for name in ANSWERS { names.push(name.clone()) }
@@ -401,16 +427,30 @@ fn point(mut r: ui.app.Runner<muster.app.Win, muster.app.Msg>, mut p: Shot) {
     }
 }
 
+/// Scrolls the thread to its end, as far as what is drawn now reaches.
+fn to_end(mut r: ui.app.Runner<muster.app.Win, muster.app.Msg>, p: Shot) {
+    let .Some(ix) = r.find_slot(.Main) else { return }
+    let log: ui.Id = p.s.log_id()
+    if r.take_slot(ix) is .Some(slot) {
+        if slot.session.scene.scroll_range(muster.app.SIDE_W + 60.0, p.size.1 / 2.0) is .Some(range) { let _ = slot.session.scene.eph.scroll_by(log, range.most - slot.session.scene.scroll_of(log), range.most, r.now_ns()) }
+        r.restore_slot(ix, move slot)
+    }
+}
+
 fn shoot(move p: Shot, path: str) needs { ui.WindowHost } {
     let r: ui.app.Runner<muster.app.Win, muster.app.Msg> = ui.app.Runner.open_headless<muster.app.Win, muster.app.Msg>()
     defer r.close()
-    for i in 0..4 {
+    // As often as the app itself would.
+    let i: u64 = 0
+    while i < 4 || p.s.is_unsettled(p.size.0, p.size.1) {
         if i > 0 && p.s.is_hanging() { muster.app.hang_pictures(mut r, mut p.s) }
         if i == 1 { let _ = r.with_window(.Main) { mut w => { let _ = w.font(muster.app.SLANT, muster.app.SLANTED, 0) } } }
         let _ = r.next(mut p, shell, { _, p, mut v => draw(p, mut v) }, update)
         if i > 0 && p.at.0 > 0.0 { point(mut r, mut p) }
+        if p.s.to_end { to_end(mut r, p) }
         r.invalidate(.Main)
         r.wake_now()
+        i += 1
     }
     let _ = r.with_window(.Main) { mut w => { let _ = w.screenshot(path) } }
 }

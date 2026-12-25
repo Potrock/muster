@@ -61,12 +61,8 @@ priv fn written(mut v: ui.View<Msg>, l: Look, key: str, source: str, size: f32, 
 
 /// A number that differs when anything does that a message is drawn from.
 priv fn Hand.stamp(h: Hand, source: str) -> u64 {
-    let x: std.hash.Xxh64 = std.hash.Xxh64.new(1)
-    x.update(source)
     let l: Look = h.l
-    for c in [h.color, l.text, l.soft, l.faint, l.accent, l.line, l.sunken, l.pane] { for part in [c.r, c.g, c.b, c.a] { x.update("$part ") } }
-    x.update("${h.size} ${h.w}")
-    x.finish()
+    stamp_of(source, [h.color, l.text, l.soft, l.faint, l.accent, l.line, l.sunken, l.pane], [h.size, h.w])
 }
 
 fn draw_sheets(mut v: ui.View<Msg>, l: Look, key: str, sheets: [Sheet], width: f32) {

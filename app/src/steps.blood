@@ -334,9 +334,25 @@ fn together(mut v: ui.View<Msg>, l: Look, g: Gauge, s: State, list: [StepDone], 
 /// is behind the line.
 fn step(mut v: ui.View<Msg>, l: Look, g: Gauge, s: State, d: StepDone, w: f32) {
     let e: muster.wire.Entry = d.e
+    let wanted: bool = s.unfolded.contains(e.id)
+    // Work that is open can be hundreds of these, so each is only worked out again when something about it has changed.
+    // What a command printed is not on its line.
+    let seen: str = "${e.kind}\0${e.body}\0${e.who}\0${e.amount}\0${if e.kind == "command" { "" } else { e.detail }}\0$wanted"
+    if v.begin_memo("m${e.id}", stamp_of(seen, [l.text, l.soft, l.faint, l.red, l.green], [w, g.row, g.text, g.mono, g.icon])) is .Some(open) {
+        step_line(mut v, l, g, e, told_of(mut v, l, g, e, w), wanted)
+        v.end_memo(move open)
+    }
+    if !wanted { return }
+    let p: StepLine = told_of(mut v, l, g, e, w)
+    if p.opens { inside(mut v, l, g, s, d, p.shown != p.name, w) }
+}
+
+/// What the line of a step says: its name, as much of that as there is room for, and what follows it.
+struct StepLine { name: str, shown: str, bad: bool, after: str, ink: ui.Color, more: u64, less: u64, opens: bool }
+
+fn told_of(mut v: ui.View<Msg>, l: Look, g: Gauge, e: muster.wire.Entry, w: f32) -> StepLine {
     let name: str = step_name(e)
     let bad: str = mishap(e)
-    let code: bool = act(e) == .Run
     let small: ui.Font = ui.Font.sized(g.text - 1.0, MEDIUM)
     // A phone has no room for the name as well. It is with the rest of the step.
     let (after, ink): (str, ui.Color) = if e.kind == "declined" { (if w < NARROW { bad.clone() } else { "Declined by ${e.who}" }, l.red) }
@@ -348,24 +364,27 @@ fn step(mut v: ui.View<Msg>, l: Look, g: Gauge, s: State, d: StepDone, w: f32) {
     if after.len() > 0 { room -= v.measure_text(after, small) + NEXT + 1.0 }
     if more > 0 { room -= v.measure_text("+$more", small) + NEXT + 1.0 }
     if less > 0 { room -= v.measure_text("−$less", small) + NEXT + 1.0 }
-    let font: ui.Font = if code { ui.Font.sized(g.mono, MONO) } else { ui.Font.sized(g.text, REGULAR) }
-    let shown: str = elide(mut v, name, font, room)
+    let shown: str = elide(mut v, name, if act(e) == .Run { ui.Font.sized(g.mono, MONO) } else { ui.Font.sized(g.text, REGULAR) }, room)
     let opens: bool = e.kind == "command" || shown != name || (e.detail.trim().len() > 0 && !brief(e.detail))
-    let open: bool = opens && s.unfolded.contains(e.id)
-    v.row("e${e.id}", ui.Box { w: .Hug, h: pt(g.row), align: .Center, gap: NEXT, style: if opens { v.style(step_style(l)) } else { v.style(ui.Style {}) } }) { mut v =>
-        if opens {
+    StepLine { name, shown, bad: bad.len() > 0, after, ink, more, less, opens }
+}
+
+fn step_line(mut v: ui.View<Msg>, l: Look, g: Gauge, e: muster.wire.Entry, p: StepLine, wanted: bool) {
+    let code: bool = act(e) == .Run
+    let open: bool = p.opens && wanted
+    v.row("e${e.id}", ui.Box { w: .Hug, h: pt(g.row), align: .Center, gap: NEXT, style: if p.opens { v.style(step_style(l)) } else { v.style(ui.Style {}) } }) { mut v =>
+        if p.opens {
             v.on_click(.Unfold(e.id))
             // A screen reader gets what did not fit, too.
-            v.describe(if open { ui.EXPANDED } else { 0 }, if shown == name { "" } else { name })
+            v.describe(if open { ui.EXPANDED } else { 0 }, if p.shown == p.name { "" } else { p.name })
         }
-        icon(mut v, "g", if e.kind == "declined" { .Close } else if e.kind == "approved" { .Check } else { glyph_of(act(e)) }, g.icon, if bad.len() > 0 { l.red } else { l.faint })
-        words(mut v, "t", shown, if code { g.mono } else { g.text }, if code { MONO } else { REGULAR }, if open { l.text } else { l.soft })
-        if after.len() > 0 { words(mut v, "x", after, g.text - 1.0, MEDIUM, ink) }
-        if more > 0 { words(mut v, "more", "+$more", g.text - 1.0, MEDIUM, l.green) }
-        if less > 0 { words(mut v, "less", "−$less", g.text - 1.0, MEDIUM, l.red) }
-        if opens { icon(mut v, "c", if open { .Down } else { .Chevron }, g.icon - 3.0, l.faint) }
+        icon(mut v, "g", if e.kind == "declined" { .Close } else if e.kind == "approved" { .Check } else { glyph_of(act(e)) }, g.icon, if p.bad { l.red } else { l.faint })
+        words(mut v, "t", p.shown, if code { g.mono } else { g.text }, if code { MONO } else { REGULAR }, if open { l.text } else { l.soft })
+        if p.after.len() > 0 { words(mut v, "x", p.after, g.text - 1.0, MEDIUM, p.ink) }
+        if p.more > 0 { words(mut v, "more", "+${p.more}", g.text - 1.0, MEDIUM, l.green) }
+        if p.less > 0 { words(mut v, "less", "−${p.less}", g.text - 1.0, MEDIUM, l.red) }
+        if p.opens { icon(mut v, "c", if open { .Down } else { .Chevron }, g.icon - 3.0, l.faint) }
     }
-    if open { inside(mut v, l, g, s, d, shown != name, w) }
 }
 
 /// Whether what a lookup came back with fits on its line, like `3 found`.

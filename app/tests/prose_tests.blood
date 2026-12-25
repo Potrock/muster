@@ -1,0 +1,44 @@
+/// That a page with a lot on it is drawn until every word of it was measured, and asks for no more than it needs.
+namespace muster.app.prose.tests
+
+test "a word is measured without the spaces after it" {
+    assert muster.app.tokens("one  two three") == ["one  ", "two ", "three"]
+    assert muster.app.solid_len("one  ") == 3
+    assert muster.app.solid_len("three") == 5
+    assert muster.app.solid_len("  ") == 0
+    assert muster.app.solid_len("é ") == 2
+}
+
+test "what is kept of a text changes with everything it is drawn from" {
+    let (red, blue): (ui.Color, ui.Color) = (ui.Color.from_rgb(0xFF0000, 1.0), ui.Color.from_rgb(0x0000FF, 1.0))
+    let first: u64 = muster.app.stamp_of("words", [red], [15.0, 700.0])
+    assert first == muster.app.stamp_of("words", [red], [15.0, 700.0])
+    assert first != muster.app.stamp_of("word", [red], [15.0, 700.0])
+    assert first != muster.app.stamp_of("words", [blue], [15.0, 700.0])
+    assert first != muster.app.stamp_of("words", [red], [15.0, 701.0])
+}
+
+/// How often the page is drawn over before it rests.
+fn rounds(mut s: muster.app.State, w: f32) -> u64 {
+    let n: u64 = 0
+    while n < 100 && s.is_unsettled(w, 800.0) { n += 1 }
+    n
+}
+
+test "a page is drawn over when it opens or changes its size, and then rests" {
+    let s: muster.app.State = muster.app.State { page: .Thread, open: 1 }
+    let most: u64 = rounds(mut s, 1200.0)
+    assert most > 1 && most < 100
+    assert rounds(mut s, 1200.0) == 0
+    assert rounds(mut s, 900.0) == most
+    s.unfolded = [7]
+    assert rounds(mut s, 900.0) == most
+    s.open = 2
+    assert rounds(mut s, 900.0) == most
+    s.dark = !s.dark
+    assert rounds(mut s, 900.0) == most
+    // The clock and the draft change all the time, with nothing new to measure.
+    s.now_ms += 1000
+    s.draft = muster.app.Draft.new("Something")
+    assert rounds(mut s, 900.0) == 0
+}

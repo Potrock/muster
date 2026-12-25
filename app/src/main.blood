@@ -124,6 +124,14 @@ priv fn fit_text(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.Window
     r.invalidate(.Main)
 }
 
+/// Draws a page again until everything on it has been measured.
+priv fn draw_over(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    let .Some(ix) = r.find_slot(.Main) else { return }
+    let size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    if r.take_slot(ix) is .Some(slot) { size = slot.session.scene.vp(); r.restore_slot(ix, move slot) }
+    if size.w > 0.0 && s.is_unsettled(size.w, size.h) { r.invalidate(.Main); r.wake_now() }
+}
+
 /// Hands the window the pictures that arrived, and lets go of those that are not shown any more.
 pub fn hang_pictures(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
     let _ = r.with_window(.Main) { mut w => {
@@ -228,6 +236,7 @@ priv fn settle(mut r: ui.app.Runner<Win, Msg>, mut s: State, jobs: std.sync.Sink
         let _ = r.with_window(.Main) { mut w => { let _ = w.set_glass(ui.GlassKnobs { appearance: if s.dark { .Dark } else { .Light }, glass_opacity: 0.0, frost_opacity: 1.0, ..ui.GlassKnobs.glass(.Regular, 0.0) }) } }
     }
     fit_text(mut r, mut s)
+    draw_over(mut r, mut s)
     // The composer floats over the page and grows with what is written, so the end moves up with it.
     if s.page == .Thread || s.page == .Topic {
         let written: u64 = s.draft.text().len() + (if s.has_strip() { (s.clips_here() + 1) * 1_000_000 } else { 0 })

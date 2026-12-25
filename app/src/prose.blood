@@ -46,6 +46,10 @@ pub struct Chunk { bits: Vec<Bit> = [], pub w: f32 = 0.0, pub solid: f32 = 0.0, 
 /// The room around code in a line, between its words and the edge of what is behind them.
 const WASH: f32 = 3.0
 
+// The library remembers the widths of 1,024 texts or 64 KB of them between frames. What a page draws beyond that
+// is never measured but guessed at, and stands too far apart or too close. So a page should ask for few and short
+// ones: words without the space after them, nothing much longer than what fits, and nothing that a memo has kept.
+
 /// Measures the words of `runs`.
 pub fn words_of(mut v: ui.View<Msg>, runs: [Run], size: f32) -> Vec<Chunk> {
     let out: Vec<Chunk> = []
@@ -55,10 +59,12 @@ pub fn words_of(mut v: ui.View<Msg>, runs: [Run], size: f32) -> Vec<Chunk> {
         let font: ui.Font = ink_font(runs[i].ink, size)
         let around: f32 = if runs[i].ink == .Code { WASH } else { 0.0 }
         let list: Vec<str> = tokens(runs[i].text)
+        let space: f32 = v.measure_text(" ", font)
         for n in 0..list.len() {
-            let open: bool = !list[n].ends_with(" ")
-            let w: f32 = v.measure_text(list[n], font)
-            let bit: Bit = Bit { run: i, w, solid: if open { w } else { v.measure_text(list[n].trim_end(), font) }, before: if n == 0 { around } else { 0.0 }, after: if n + 1 == list.len() { around } else { 0.0 }, text: list[n].clone() }
+            let word: u64 = solid_len(list[n])
+            let open: bool = word == list[n].len()
+            let solid: f32 = v.measure_text(list[n][0..word], font)
+            let bit: Bit = Bit { run: i, w: solid + space * (list[n].len() - word).to_f32(), solid, before: if n == 0 { around } else { 0.0 }, after: if n + 1 == list.len() { around } else { 0.0 }, text: list[n].clone() }
             now.solid = now.w + bit.before + bit.solid + bit.after
             now.w += bit.before + bit.w + bit.after
             now.bits.push(move bit)
@@ -140,6 +146,14 @@ priv fn add_piece(mut rows: Vec<Row>, run: Run, text: str, x: f32, w: f32, solid
     x + w
 }
 
+/// How long `word` is without the spaces it ends with.
+pub fn solid_len(word: str) -> u64 {
+    let bytes: [u8] = word
+    let n: u64 = bytes.len()
+    while n > 0 && bytes[n - 1] == ' ' { n -= 1 }
+    n
+}
+
 /// Words with the spaces that follow them.
 pub fn tokens(text: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -170,7 +184,9 @@ pub fn fitting(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> u64
 /// `text` on one line, ending in … when it is wider than `width`.
 pub fn elide(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> str {
     let line: str = text.replace("\n", " ")
-    if v.measure_text(line, font) <= width { return line }
+    // A command can be pages long. That such a line does not fit shows after the first few words of it.
+    let long: bool = line.len().to_f32() * font.effective_pt() * 0.25 > width && fitting(mut v, line, font, width * 1.05 + 8.0) < line.len()
+    if !long && v.measure_text(line, font) <= width { return line }
     let cut: u64 = fitting(mut v, line, font, width - v.measure_text("…", font) - 1.0)
     "${line[0..cut].trim_end()}…"
 }
@@ -197,11 +213,23 @@ priv fn draw_rows(mut v: ui.View<Msg>, key: str, rows: [Row], size: f32, lead: f
     }
 }
 
-/// Plain text, wrapped, keeping its own line breaks.
+/// Plain text, wrapped, keeping its own line breaks. It is only worked out again when something about it has changed.
 pub fn plain(mut v: ui.View<Msg>, l: Look, key: str, text: str, size: f32, lead: f32, color: ui.Color, width: f32) {
-    let rows: Vec<Row> = []
-    for part in text.split("\n") { add_all(mut rows, set_rows(mut v, [Run { text: part.clone() }], size, width)) }
-    draw_rows(mut v, key, rows, size, lead, color)
+    if v.begin_memo(key, stamp_of(text, [color], [size, lead, width])) is .Some(open) {
+        let rows: Vec<Row> = []
+        for part in text.split("\n") { add_all(mut rows, set_rows(mut v, [Run { text: part.clone() }], size, width)) }
+        draw_rows(mut v, key, rows, size, lead, color)
+        v.end_memo(move open)
+    }
+}
+
+/// A number that differs when anything does that something is drawn from.
+pub fn stamp_of(text: str, colors: [ui.Color], sizes: [f32]) -> u64 {
+    let x: std.hash.Xxh64 = std.hash.Xxh64.new(1)
+    x.update(text)
+    for c in colors { for part in [c.r, c.g, c.b, c.a] { x.update("$part ") } }
+    for n in sizes { x.update("$n ") }
+    x.finish()
 }
 
 /// Terminal output: fixed-width, each line cut at the edge rather than wrapped.

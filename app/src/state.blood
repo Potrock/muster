@@ -205,6 +205,25 @@ pub struct State {
     /// Until when the end is still being looked for. 0 when it is not.
     pub end_by_ns: u64 = 0,
     pub alerts: Vec<Alert> = [],
+    /// What was on the page when it was last drawn over, and how often that is still to happen. See [[State.is_unsettled]].
+    pub seen: u64 = 0,
+    pub redraws: u64 = 0,
+}
+
+/// How often a page is drawn over. Each time it can learn the widths of about a thousand words it had not met before.
+priv const REDRAWS: u64 = 12
+
+/// Whether to draw the page over although nothing has happened. One that has just opened or changed its size, `w` by
+/// `h` now, can have more new words on it than the library measures for one frame, and guesses at the others.
+pub fn State.is_unsettled(mut s: State, w: f32, h: f32) -> bool {
+    let posts: u64 = if s.board is .Some(b) { b.topics.len() + (if b.open.len() > 0 { b.open[0].posts.len() } else { 0 }) } else { 0 }
+    let opened: i64 = 0
+    for id in s.unfolded { opened = opened ^ (id * 31 + 7) }
+    let now: u64 = stamp_of("${s.page} ${s.open} ${s.topic} ${s.channel} ${s.thread is .Some(_)} $posts $opened ${s.scale} ${s.dark}", [], [w, h])
+    if now != s.seen { s.seen = now; s.redraws = REDRAWS }
+    if s.redraws == 0 { return false }
+    s.redraws -= 1
+    true
 }
 
 /// A notification for when the window is in the background. `topic` is set when it is about the board.
