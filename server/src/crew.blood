@@ -99,6 +99,8 @@ priv struct Brief {
     upto: i64,
     /// Calls whose outcome is in it.
     told: Vec<i64>,
+    /// What people and other agents have said since, which is in it too.
+    news: Vec<Event>,
 }
 
 priv fn unheard(thread: i64, after: i64) -> Vec<Event> needs { sql.Db } fails { sql.Error } {
@@ -145,9 +147,10 @@ priv fn brief(turn: Turn, session: str, calls: [Call]) -> Brief needs { sql.Db }
         }
     }
     let upto: i64 = heard_to
-    for e in unheard(turn.thread_id, heard_to)? { parts.push(heard(e)); upto = e.id }
+    let news: Vec<Event> = unheard(turn.thread_id, heard_to)?
+    for e in news { parts.push(heard(e)); upto = e.id }
     if parts.len() == 0 { parts.push(GO_ON.clone()) }
-    Brief { prompt: std.text.join(parts, "\n\n"), upto, told }
+    Brief { prompt: std.text.join(parts, "\n\n"), upto, told, news }
 }
 
 // ---- where it works ----
@@ -390,13 +393,13 @@ priv fn Shift.pass_answers(mut s: Shift) needs { sql.Db } fails { sql.Error } {
 /// Passes on what people and other agents have said since.
 priv fn Shift.pass_news(mut s: Shift, office: Office) needs { sql.Db, std.sys.Fs, std.sys.Process, Hands } fails { sql.Error } {
     let news: Vec<Event> = unheard(s.turn.thread_id, s.passed)?
-    if !news.any({ e => e.kind != "note" }) { return }
+    if !news.any({ e => e.kind != "note" }) || !s.talk.listens() { return }
     let parts: Vec<str> = [heard(e) for e in news]
     if news.any({ e => attached_words(e).len() > 0 }) {
         let trouble: str = lay_out_or_say(office, s.turn.thread_id, s.folder, s.place)?
         if trouble.len() > 0 { parts.push(trouble) }
     }
-    if !s.talk.steer(std.text.join(parts, "\n\n")) { return }
+    if !s.talk.steer(std.text.join(parts, "\n\n"), to_show(office.kept, news)) { return }
     s.passed = news[news.len() - 1].id
     s.steered.push(s.passed)
 }
@@ -473,6 +476,8 @@ priv fn tail_of(s: str, most: u64) -> str {
 /// Keeps the conversation going until it ends one way or another.
 priv fn Shift.converse(mut s: Shift, mut child: std.sys.IoChild, office: Office) -> Finish needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, Hands } fails { sql.Error, std.sys.IoError } {
     let inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    // How far there is no end of a line. An agent may repeat a message with its pictures, which is long.
+    let seen: u64 = 0
     loop {
         for line in s.talk.out { child.write_all("$line\n")? }
         s.talk.out.clear()
@@ -480,13 +485,14 @@ priv fn Shift.converse(mut s: Shift, mut child: std.sys.IoChild, office: Office)
             std.sys.IoError { kind, path } => if kind is .TimedOut { 1 } else { fail std.sys.IoError { kind, path } },
         }
         let from: u64 = 0
-        for i in 0..inbox.len() {
+        for i in seen..inbox.len() {
             if inbox.byte(i) != '\n' { continue }
             let line: str = inbox.to_str_range(from, i) ?? ""
             from = i + 1
             for word in s.talk.hear(line) { if s.follow(word)? is .Some(end) { return end } }
         }
         if from > 0 { inbox = std.bytes.Bytes.from_vec(inbox.view_range(from, inbox.len()).to_vec()) }
+        seen = inbox.len()
         if inbox.len() > MAX_LINE { return .Trouble { why: "It wrote more at once than Muster can read." } }
         if got == 0 {
             if s.stopping_ms > 0 { return .Stopped }
@@ -605,6 +611,7 @@ priv fn run_shift(turn_id: i64, agent: Agent, office: Office) -> Next
         folder: if post.place is .Some(p) { p.work() } else { post.folder.clone() },
         rules,
         prompt: b.prompt.clone(),
+        pictures: to_show(office.kept, b.news),
         session: session.clone(),
         access: reach(t, turn, office)?,
         model: t.model.clone(),

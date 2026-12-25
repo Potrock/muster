@@ -2,13 +2,19 @@
 ///
 /// They come in pieces, so that no request has to be large, and lie in a folder of their own that no agent
 /// works in. The event with the words says which ones belong to it. An agent gets copies in its thread's
-/// folder, just before it is told about them.
+/// folder, just before it is told about them, and sees them in the message itself if it takes pictures.
 namespace muster
 
 /// The most pictures that go along with one message.
 const MOST_ATTACHED: u64 = 8
 /// Where the copies are in a thread's folder.
 const ATTACHED: str = ".attachments"
+/// The most that the pictures inside one message to an agent weigh together. In Base64 that is 20 MB, which
+/// the services behind the agents take, and [[MAX_LINE]] holds when an agent repeats it.
+const MOST_SHOWN: u64 = 15_000_000
+/// The longest side of a picture inside a message. The apps send at most 2000 dots, and once sent 2048. A
+/// conversation with many pictures is refused as a whole over one that is too large.
+const SHOWN_SIDE: i64 = 2_048
 /// How long a picture that nobody sent is kept.
 const UNSENT_MS: i64 = 86_400_000
 
@@ -91,13 +97,31 @@ fn attached_words(e: Event) -> str {
     let list: Vec<muster.wire.Attached> = muster.wire.attached(e.kind, e.detail)
     if list.len() == 0 { return "" }
     let files: str = std.text.join(["${a.path} (${a.w} by ${a.h})" for a in list], ", ")
-    "[${if list.len() == 1 { "A picture is" } else { "${list.len()} pictures are" }} attached to this message, in your folder: $files. Open ${if list.len() == 1 { "it" } else { "them" }} to see what ${e.who} means.]"
+    "[${if list.len() == 1 { "A picture is" } else { "${list.len()} pictures are" }} attached to this message, in your folder: $files. If you do not see ${if list.len() == 1 { "it" } else { "them all" }} in the message itself, open ${if list.len() == 1 { "the file" } else { "the files" }} to see what ${e.who} means.]"
 }
 
 /// The words of an event, with its pictures.
 fn body_and_pictures(e: Event) -> str {
     let more: str = attached_words(e)
     if more.len() == 0 { e.body.clone() } else if e.body.len() == 0 { more } else { "${e.body}\n$more" }
+}
+
+/// The pictures of `events`, to go to the agent inside a message. One that is too large, or gone, is left out:
+/// its name is in the words in any case.
+fn to_show(kept: str, events: [Event]) -> Vec<Shown> needs { std.sys.Fs } {
+    let out: Vec<Shown> = []
+    let room: u64 = MOST_SHOWN
+    for e in events {
+        for a in muster.wire.attached(e.kind, e.detail) {
+            if a.w > SHOWN_SIDE || a.h > SHOWN_SIDE { continue }
+            let .Some(file) = kept_file(kept, a.id) else { continue }
+            let bytes: Vec<u8> = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => continue }
+            if bytes.len() == 0 || bytes.len() > room { continue }
+            room -= bytes.len()
+            out.push(Shown { path: a.path.clone(), media: if file.ends_with(".png") { "image/png" } else { "image/jpeg" }, data: std.enc.base64_str(bytes, .Standard) })
+        }
+    }
+    out
 }
 
 /// Everything that has been attached in a thread.
@@ -159,7 +183,7 @@ priv fn lay_out_or_say(office: Office, thread: i64, folder: str, place: Option<P
         Adrift.Trouble { why } => why,
         _ => ?,
     }
-    if why.len() == 0 { "" } else { "[Muster] The attached pictures could not be put in your folder, so say that you have not seen them. The reason: ${one_line(why, 300)}" }
+    if why.len() == 0 { "" } else { "[Muster] The attached pictures could not be put in your folder. If you do not see them in the message itself either, say that you have not seen them. The reason: ${one_line(why, 300)}" }
 }
 
 /// The picture attached to thread `thread` that is called `path`, from where nobody can have changed it.

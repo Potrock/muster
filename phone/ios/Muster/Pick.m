@@ -4,7 +4,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 // The same as CLIP_SIDE, THUMB_SIDE and CLIP_BYTES in clips.blood.
-enum { Side = 2048, Thumb = 440, Most = 3000000 };
+enum { Side = 2000, Thumb = 440, Most = 3000000 };
 
 /// Makes a picture ready to be sent. It is in app/src/shrink.c, which the Mac uses too.
 extern uint64_t muster_shrink(const uint8_t *in, size_t in_len, bool by_name, uint32_t side, uint8_t *out, size_t out_len);

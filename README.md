@@ -219,9 +219,12 @@ You can show an agent something too. Press the picture button under what you wri
 photos or the camera, on the Mac a window to choose files. Or paste a screenshot, and on the Mac copied files as
 well. A message takes up to 8 pictures, and can do without words.
 
-- **The agent gets them as files** in `.attachments` in its thread's folder, and is told their names. Git does
+- **The agent sees them in the message itself**, also when you send it while it works: Claude Code, Codex, and
+  Antigravity when it says that it takes pictures. Any that would make one message larger than 20 MB it gets
+  only as files.
+- **It has them as files too,** in `.attachments` in its thread's folder, and is told their names. Git does
   not see that folder, so they never end up in a commit.
-- **A picture is made ready on your device:** upright, at most 2048 dots on its longer side and 3 MB. Where and
+- **A picture is made ready on your device:** upright, at most 2000 dots on its longer side and 3 MB. Where and
   with what it was taken is removed. Screenshots stay PNG while they are small enough; the rest becomes JPEG.
 - **Whoever can see the thread can see its pictures.** The server keeps them in `attachments` in the data folder,
   and removes what was attached but not sent after a day.

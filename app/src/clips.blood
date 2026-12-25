@@ -21,7 +21,7 @@ pub struct Clip {
 /// The most pictures in one message, as on the server.
 pub const MOST_CLIPS: u64 = 8
 /// The longer side of a picture that is sent, and of the small one that shows it, in dots.
-pub const CLIP_SIDE: u32 = 2048
+pub const CLIP_SIDE: u32 = 2000
 pub const THUMB_SIDE: u32 = 440
 /// The longest file the server takes.
 pub const CLIP_BYTES: u64 = 3_000_000
